@@ -19,13 +19,16 @@ pub fn render_activity_log(frame: &mut Frame<'_>, area: Rect, state: &AppState, 
     let total_events = state.activity_logs.len();
     if !state.activity_collapse.is_expanded() || area.height == 1 {
         fill_rect_bg(frame, area, theme.surface_style());
-        let status_word = if state.is_running() {
-            "running"
+        let label = if state.is_finished() {
+            format!(" ▸ Run Log (finished · {total_events} events) — press l to expand")
         } else {
-            "idle"
+            let status_word = if state.is_running() {
+                "running"
+            } else {
+                "idle"
+            };
+            format!(" ▸ Live Activity ({status_word} · {total_events} events) — press l to expand")
         };
-        let label =
-            format!(" ▸ Live Activity ({status_word} · {total_events} events) — press l to expand");
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 truncate_right(&label, area.width as usize),
@@ -51,7 +54,11 @@ pub fn render_activity_log(frame: &mut Frame<'_>, area: Rect, state: &AppState, 
         .border_style(theme.border_style(focused))
         .style(theme.log_style())
         .title(Span::styled(
-            " ▾ Live Activity ",
+            if state.is_finished() {
+                " ▾ Run Log (finished) "
+            } else {
+                " ▾ Live Activity "
+            },
             if focused {
                 theme.accent_style().add_modifier(Modifier::BOLD)
             } else {

@@ -1662,8 +1662,8 @@ fn tui_setup_shows_remove_badge_and_preview_for_disabled_managed_module_and_drop
     state.activity_collapse = CollapseState::PinnedExpanded;
     let sum_screen = render_to_string(&state, &theme, 130, 36);
     assert!(
-        sum_screen.contains("Removed: 1"),
-        "summary missing 'Removed: 1':\n{sum_screen}"
+        sum_screen.contains("1 removed"),
+        "summary missing '1 removed':\n{sum_screen}"
     );
     assert!(
         sum_screen.contains("-2 removed"),
@@ -2102,4 +2102,385 @@ fn mouse_toggle_key_m_and_hit_map_reverse_priority() {
     assert!(hit_map
         .rects_for(|t| matches!(t, HitTarget::ClearFilter))
         .is_empty());
+}
+
+fn render_with_buffer(
+    state: &AppState,
+    theme: &Theme,
+    width: u16,
+    height: u16,
+) -> (String, ratatui::buffer::Buffer) {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).expect("test terminal must construct");
+    terminal
+        .draw(|frame| render_ui(frame, state, theme))
+        .expect("draw must succeed");
+    let buf = terminal.backend().buffer().clone();
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    (out, buf)
+}
+
+fn make_finished_clean_state(mode: TuiMode) -> AppState {
+    let mut cfg = load_and_validate("{}").expect("empty config");
+    cfg.apt.enabled = true;
+    cfg.dns.enabled = true;
+    let mut state = AppState::new(
+        mode,
+        cfg,
+        "Ubuntu 24.04 LTS".to_string(),
+        sample_accounts(),
+        vec!["alice".to_string()],
+        Vec::new(),
+        Vec::new(),
+        Some(PathBuf::from("/opt/vm-init/logs/vm-init-test.log")),
+        Some(PathBuf::from("/opt/vm-init/config/vm-init.yml")),
+        "vm-init".to_string(),
+        Some(Duration::from_secs(120)),
+        Redactor::default(),
+    );
+    let phase = match mode {
+        TuiMode::Plan => RunPhase::Planning,
+        TuiMode::Status => RunPhase::Verifying,
+        _ => RunPhase::Applying,
+    };
+    let run_mode = mode.run_mode();
+    state.prepare_for_run(phase, None);
+    state.apply_summary(&dummy_summary(
+        run_mode,
+        vec![
+            ModuleRunRecord {
+                module: ModuleId::Apt,
+                status: ModuleStatus::Ok,
+                detail: "ready".to_string(),
+                elapsed_ms: 400,
+                last_outcome: "ok".to_string(),
+            },
+            ModuleRunRecord {
+                module: ModuleId::Dns,
+                status: ModuleStatus::Ok,
+                detail: "ready".to_string(),
+                elapsed_ms: 300,
+                last_outcome: "ok".to_string(),
+            },
+        ],
+        0,
+    ));
+    state
+}
+
+#[test]
+fn finished_state_renders_banner_header_pill_run_log_and_pinned_quit_across_outcomes_tiers_and_themes(
+) {
+    let theme = Theme::midnight_cobalt();
+
+    // 1. Clean Apply (Success): early sweep border pulse (t < 0.35), then settled theme.ok.
+    let mut success = make_finished_clean_state(TuiMode::Apply);
+    assert_eq!(success.finish_outcome(), FinishOutcome::Success);
+    let (_early_screen, early_buf) = render_with_buffer(&success, &theme, 130, 36);
+    assert_eq!(
+        early_buf[(0, 0)].fg,
+        theme.fg,
+        "header border must pulse with theme.fg during early sweep"
+    );
+    assert!(
+        early_buf[(0, 0)]
+            .modifier
+            .contains(ratatui::style::Modifier::BOLD),
+        "header border pulse must be BOLD during early sweep"
+    );
+
+    success.tick(Duration::from_millis(1600));
+    assert!(success.finish_anim.is_none());
+    success.activity_collapse = CollapseState::PinnedExpanded;
+    let (succ_screen, succ_buf) = render_with_buffer(&success, &theme, 130, 36);
+    assert!(
+        succ_screen.contains("✔ DONE"),
+        "expected '✔ DONE' in header:\n{succ_screen}"
+    );
+    assert_eq!(succ_buf[(0, 0)].fg, theme.ok);
+    assert!(
+        succ_screen.contains("Run Log (finished)"),
+        "expected expanded 'Run Log (finished)':\n{succ_screen}"
+    );
+    assert!(
+        succ_screen.contains("APPLY COMPLETE"),
+        "expected 'APPLY COMPLETE' in Finish Banner:\n{succ_screen}"
+    );
+    assert!(succ_screen.contains("M ") && succ_screen.contains("Mouse"));
+
+    // Collapsed Run Log shows `Run Log (finished ·`
+    success.activity_collapse = CollapseState::PinnedCollapsed;
+    let collapsed_screen = render_to_string(&success, &theme, 130, 36);
+    assert!(
+        collapsed_screen.contains("Run Log (finished ·"),
+        "expected collapsed 'Run Log (finished ·':\n{collapsed_screen}"
+    );
+
+    // Idle Setup still shows `Live Activity`
+    let idle_setup = make_state(TuiMode::Setup);
+    let idle_screen = render_to_string(&idle_setup, &theme, 130, 36);
+    assert!(
+        idle_screen.contains("Live Activity"),
+        "idle Setup must keep 'Live Activity':\n{idle_screen}"
+    );
+
+    // 2. Apply with drift (Attention): banner visible above BOTH drift diff and summary.
+    let mut drift = make_finished_clean_state(TuiMode::Apply);
+    let ufw_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::Ufw)
+        .expect("ufw index");
+    drift.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Ufw,
+        resource: "/etc/ufw/ufw.conf".to_string(),
+        expected: "IPV6=yes".to_string(),
+        observed: "IPV6=no".to_string(),
+        reason: "local change".to_string(),
+    });
+    drift.selected_module_idx = ufw_idx;
+    drift.tick(Duration::from_millis(1600));
+    assert_eq!(drift.finish_outcome(), FinishOutcome::Attention);
+    assert!(drift.is_showing_selected_drift());
+
+    let (drift_screen, drift_buf) = render_with_buffer(&drift, &theme, 130, 36);
+    assert!(
+        drift_screen.contains("▲ DONE · 1 DRIFT"),
+        "expected '▲ DONE · 1 DRIFT' in header:\n{drift_screen}"
+    );
+    assert_eq!(drift_buf[(0, 0)].fg, theme.warn);
+    assert!(
+        drift_screen.contains("Esc Summary"),
+        "expected '[ Esc Summary ]' in Finish Banner above drift view:\n{drift_screen}"
+    );
+    assert!(
+        drift_screen.contains("q Quit"),
+        "expected '[ q Quit ]' in Finish Banner above drift view:\n{drift_screen}"
+    );
+    assert!(
+        drift_screen.contains("- IPV6=yes") && drift_screen.contains("+ IPV6=no"),
+        "expected drift diff lines alongside Finish Banner:\n{drift_screen}"
+    );
+    let banner_pos = drift_screen
+        .find("Esc Summary")
+        .expect("Esc Summary present");
+    let diff_pos = drift_screen.find("- IPV6=yes").expect("- IPV6=yes present");
+    assert!(
+        banner_pos < diff_pos,
+        "Finish Banner must appear above drift diff"
+    );
+
+    // Dismiss drift view with Esc -> summary view still shows Finish Banner with `[ d Drift ]`.
+    drift.handle_key(key(KeyCode::Esc));
+    assert!(!drift.is_showing_selected_drift());
+    let drift_summary_screen = render_to_string(&drift, &theme, 130, 36);
+    assert!(drift_summary_screen.contains("APPLY COMPLETE (DRIFT)"));
+    assert!(drift_summary_screen.contains("d Drift"));
+    assert!(drift_summary_screen.contains("q Quit"));
+
+    // 3. Apply with failure (Failed) and --fail-fast (2/4 -> 50%, never 100%).
+    let mut ff_cfg = load_and_validate("{}").expect("empty config");
+    ff_cfg.apt.enabled = true;
+    ff_cfg.dns.enabled = true;
+    ff_cfg.ufw.enabled = true;
+    ff_cfg.shell.enabled = true;
+    let mut failed = AppState::new(
+        TuiMode::Apply,
+        ff_cfg,
+        "Ubuntu 24.04 LTS".to_string(),
+        sample_accounts(),
+        vec!["alice".to_string()],
+        Vec::new(),
+        Vec::new(),
+        Some(PathBuf::from("/opt/vm-init/logs/vm-init-test.log")),
+        Some(PathBuf::from("/opt/vm-init/config/vm-init.yml")),
+        "vm-init".to_string(),
+        None,
+        Redactor::default(),
+    );
+    failed.prepare_for_run(RunPhase::Applying, None);
+    let mut ff_sum = dummy_summary(
+        RunMode::Apply,
+        vec![
+            ModuleRunRecord {
+                module: ModuleId::Apt,
+                status: ModuleStatus::Ok,
+                detail: "ok".to_string(),
+                elapsed_ms: 100,
+                last_outcome: "ok".to_string(),
+            },
+            ModuleRunRecord {
+                module: ModuleId::Dns,
+                status: ModuleStatus::Failed,
+                detail: "dns failed".to_string(),
+                elapsed_ms: 120,
+                last_outcome: "failed".to_string(),
+            },
+            ModuleRunRecord {
+                module: ModuleId::Ufw,
+                status: ModuleStatus::NotRun,
+                detail: "fail-fast".to_string(),
+                elapsed_ms: 0,
+                last_outcome: String::new(),
+            },
+            ModuleRunRecord {
+                module: ModuleId::Shell,
+                status: ModuleStatus::NotRun,
+                detail: "fail-fast".to_string(),
+                elapsed_ms: 0,
+                last_outcome: String::new(),
+            },
+        ],
+        1,
+    );
+    ff_sum.failed_modules = vec![ModuleId::Dns];
+    failed.apply_summary(&ff_sum);
+    failed.tick(Duration::from_millis(1600));
+    assert_eq!(failed.completion_percent(), 50);
+    let (fail_screen, fail_buf) = render_with_buffer(&failed, &theme, 130, 36);
+    assert!(
+        fail_screen.contains("✘ FAILED"),
+        "expected '✘ FAILED' in header:\n{fail_screen}"
+    );
+    assert_eq!(fail_buf[(0, 0)].fg, theme.err);
+    assert!(
+        fail_screen.contains("50%"),
+        "expected '50%' for --fail-fast run:\n{fail_screen}"
+    );
+    assert!(
+        !fail_screen.contains("100%"),
+        "must never display '100%' for --fail-fast 2/4 run:\n{fail_screen}"
+    );
+    assert!(
+        fail_screen.contains("R Repair"),
+        "expected '[ R Repair ]' in Finish Banner:\n{fail_screen}"
+    );
+
+    // 4. Finished Plan (`✔ PLAN DONE`) and Status (`VERIFY COMPLETE`).
+    let mut plan = make_finished_clean_state(TuiMode::Plan);
+    plan.tick(Duration::from_millis(1600));
+    let plan_screen = render_to_string(&plan, &theme, 130, 36);
+    assert!(
+        plan_screen.contains("✔ PLAN DONE"),
+        "expected '✔ PLAN DONE' in header:\n{plan_screen}"
+    );
+
+    let mut status = make_finished_clean_state(TuiMode::Status);
+    status.tick(Duration::from_millis(1600));
+    let status_screen = render_to_string(&status, &theme, 130, 36);
+    assert!(
+        status_screen.contains("VERIFY COMPLETE"),
+        "expected 'VERIFY COMPLETE' in Finish Banner:\n{status_screen}"
+    );
+
+    // 5. Compact 40x12 footer pins q + Quit and shows M Copy when mouse disabled.
+    let mut copy_state = make_finished_clean_state(TuiMode::Apply).with_mouse_enabled(false);
+    copy_state.tick(Duration::from_millis(1600));
+    let compact_footer_screen = render_to_string(&copy_state, &theme, 40, 12);
+    let compact_footer_line = compact_footer_screen
+        .lines()
+        .last()
+        .expect("compact footer row");
+    assert!(
+        compact_footer_line.contains('q') && compact_footer_line.contains("Quit"),
+        "compact 40x12 footer must keep q Quit visible: {compact_footer_line:?}"
+    );
+    assert!(
+        compact_footer_line.contains('M') && compact_footer_line.contains("Copy"),
+        "footer must show M Copy when mouse_enabled == false: {compact_footer_line:?}"
+    );
+
+    // Also verify Medium 95x24 footer shows M Mouse when enabled and separate i Insp / l Log.
+    let med_screen = render_to_string(&success, &theme, 95, 24);
+    let med_footer_line = med_screen.lines().last().expect("medium footer row");
+    assert!(med_footer_line.contains("Insp") && med_footer_line.contains("Log"));
+    assert!(med_footer_line.contains('M') && med_footer_line.contains("Mouse"));
+
+    // 6. Sweep (t = 0.4) and settled renders across Ansi16 and NoColor at 130x36, 95x24, 40x12.
+    for test_theme in [Theme::ansi16(), Theme::no_color()] {
+        for &(w, h) in &[(130u16, 36u16), (95u16, 24u16), (40u16, 12u16)] {
+            let mut sweep_state = make_finished_clean_state(TuiMode::Apply);
+            sweep_state.tick(Duration::from_millis(600)); // t = 0.4
+            assert!(sweep_state.finish_anim.is_some());
+            let (s_sweep, buf_sweep) = render_with_buffer(&sweep_state, &test_theme, w, h);
+            assert_eq!(buf_sweep.area.width, w);
+            assert_eq!(buf_sweep.area.height, h);
+            assert!(!s_sweep.is_empty());
+
+            let mut settled_state = make_finished_clean_state(TuiMode::Apply);
+            settled_state.tick(Duration::from_millis(1600));
+            assert!(settled_state.finish_anim.is_none());
+            let (s_settled, buf_settled) = render_with_buffer(&settled_state, &test_theme, w, h);
+            assert_eq!(buf_settled.area.width, w);
+            assert_eq!(buf_settled.area.height, h);
+            assert!(!s_settled.is_empty());
+        }
+    }
+}
+
+#[test]
+fn inspector_scroll_clamps_to_exact_rendered_height() {
+    let theme = Theme::midnight_cobalt();
+    let mut state = make_finished_clean_state(TuiMode::Apply);
+    state.tick(Duration::from_millis(1600));
+
+    let expected_lines: Vec<String> = (1..=45)
+        .map(|i| format!("setting_{i}=expected_value_{i}_with_extra_padding"))
+        .collect();
+    let observed_lines: Vec<String> = (1..=45)
+        .map(|i| format!("setting_{i}=observed_value_{i}_with_extra_padding"))
+        .collect();
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Ufw,
+        resource: "/etc/ufw/long.conf".to_string(),
+        expected: expected_lines.join("\n"),
+        observed: observed_lines.join("\n"),
+        reason: "local change".to_string(),
+    });
+    state.selected_module_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::Ufw)
+        .expect("ufw index");
+    state.focus = FocusPane::Inspector;
+
+    // Initial render computes exact max_scroll for 80x20.
+    let _ = render_to_string(&state, &theme, 80, 20);
+    let max_scroll = state.last_inspector_max_scroll.get();
+    assert!(max_scroll > 0, "long drift diff must be scrollable");
+    assert!(
+        max_scroll < u16::MAX,
+        "render_inspector must record exact max_scroll, not sentinel u16::MAX"
+    );
+
+    // Force inspector_scroll way past the end and re-render.
+    state.inspector_scroll = 1000;
+    let scrolled_screen = render_to_string(&state, &theme, 80, 20);
+    assert_eq!(state.last_inspector_max_scroll.get(), max_scroll);
+    assert!(
+        scrolled_screen.contains("setting_45") || scrolled_screen.contains("Keep for session"),
+        "clamped scroll must keep tail of content visible:\n{scrolled_screen}"
+    );
+
+    // Subsequent scroll-down / PageDown clamps state.inspector_scroll <= last_inspector_max_scroll.
+    state.inspector_scroll = 1000;
+    state.handle_key(key(KeyCode::Down));
+    assert!(
+        state.inspector_scroll <= state.last_inspector_max_scroll.get(),
+        "Down must clamp inspector_scroll ({}) <= max_scroll ({})",
+        state.inspector_scroll,
+        state.last_inspector_max_scroll.get()
+    );
+    state.inspector_scroll = 1000;
+    state.handle_key(key(KeyCode::PageDown));
+    assert!(
+        state.inspector_scroll <= state.last_inspector_max_scroll.get(),
+        "PageDown must clamp inspector_scroll ({}) <= max_scroll ({})",
+        state.inspector_scroll,
+        state.last_inspector_max_scroll.get()
+    );
 }

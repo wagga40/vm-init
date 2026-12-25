@@ -5,9 +5,12 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::Frame;
 
 use crate::cli::VERSION;
-use crate::tui::state::{AppState, RunPhase, TuiMode};
+use crate::events::NoteKind;
+use crate::tui::state::{AppState, FinishOutcome, ModuleVisualStatus, RunPhase, TuiMode};
 use crate::tui::theme::Theme;
-use crate::tui::widgets::{fill_rect_bg, format_mm_ss, shimmer_bar_spans, truncate_right};
+use crate::tui::widgets::{
+    fill_rect_bg, finish_bar_spans, format_mm_ss, outcome_color, shimmer_bar_spans, truncate_right,
+};
 
 pub fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
     if area.width == 0 || area.height == 0 {
@@ -29,10 +32,31 @@ pub fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme:
     };
 
     if area.height >= 3 {
+        let border_style = if state.is_finished() {
+            let sweep_p = state
+                .finish_anim
+                .filter(|a| !a.is_setup_plan)
+                .map(|a| a.progress());
+            if sweep_p.is_some_and(|p| p < 0.35) {
+                if theme.is_no_color {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)
+                }
+            } else if theme.is_no_color {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(outcome_color(state.finish_outcome(), theme))
+            }
+        } else if state.phase == RunPhase::Stopping {
+            theme.warn_style()
+        } else {
+            theme.accent_style()
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(theme.accent_style())
+            .border_style(border_style)
             .style(theme.surface_style());
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -129,25 +153,36 @@ pub fn render_compact_progress(frame: &mut Frame<'_>, area: Rect, state: &AppSta
     }
     fill_rect_bg(frame, area, theme.bg_style());
     let (done, total) = state.completed_modules_count();
-    let pct: u8 = (done.saturating_mul(100))
-        .checked_div(total)
-        .unwrap_or(0)
-        .min(100) as u8;
+    let pct = state.completion_percent();
     let label = format!(" {done}/{total} · {pct:>3}% ");
     let bar_w = (area.width as usize).saturating_sub(label.chars().count() + 1);
     let mut spans = vec![Span::styled(label, theme.accent2_style())];
-    spans.extend(shimmer_bar_spans(
-        bar_w,
-        Some(pct),
-        if state.is_running() {
-            state.anim_frame
+    if state.is_finished() || state.finish_anim.is_some() {
+        let outcome = if state.is_finished() {
+            state.finish_outcome()
         } else {
-            0
-        },
-        theme.accent,
-        theme.accent2,
-        theme,
-    ));
+            state
+                .finish_anim
+                .map(|a| a.outcome)
+                .unwrap_or(FinishOutcome::Success)
+        };
+        let bar_color = outcome_color(outcome, theme);
+        let sweep_p = state.finish_anim.map(|a| a.progress());
+        spans.extend(finish_bar_spans(bar_w, pct, bar_color, sweep_p, theme));
+    } else {
+        spans.extend(shimmer_bar_spans(
+            bar_w,
+            Some(pct),
+            if state.is_running() {
+                state.anim_frame
+            } else {
+                0
+            },
+            theme.accent,
+            theme.accent2,
+            theme,
+        ));
+    }
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(theme.bg_style()),
         area,
@@ -161,6 +196,36 @@ fn status_pill(state: &AppState, theme: &Theme) -> (String, Color) {
         "●"
     };
     let unacked_drifts = state.unacknowledged_drift_count();
+
+    if state.is_finished() {
+        return match state.finish_outcome() {
+            FinishOutcome::Failed => (" ✘ FAILED ".to_string(), theme.err),
+            FinishOutcome::Attention => {
+                if unacked_drifts > 0 {
+                    (format!(" ▲ DONE · {unacked_drifts} DRIFT "), theme.warn)
+                } else {
+                    let has_action = state.firewall_countdown.is_some()
+                        || state
+                            .modules
+                            .iter()
+                            .any(|m| m.status == ModuleVisualStatus::NeedsAction)
+                        || state.notes.iter().any(|n| n.kind == NoteKind::Action);
+                    if has_action {
+                        (" ▲ DONE · ACTION ".to_string(), theme.warn)
+                    } else {
+                        (" ▲ DONE · WARN ".to_string(), theme.warn)
+                    }
+                }
+            }
+            FinishOutcome::Success => {
+                if state.mode == TuiMode::Plan {
+                    (" ✔ PLAN DONE ".to_string(), theme.ok)
+                } else {
+                    (" ✔ DONE ".to_string(), theme.ok)
+                }
+            }
+        };
+    }
 
     match state.phase {
         RunPhase::Setup => {
@@ -218,7 +283,7 @@ fn status_pill(state: &AppState, theme: &Theme) -> (String, Color) {
             } else if state.mode == TuiMode::Plan && state.finish_summary.is_none() {
                 (" ● PLAN READY ".to_string(), theme.accent2)
             } else {
-                (" ✔ COMPLETE ".to_string(), theme.ok)
+                (" ● READY ".to_string(), theme.accent)
             }
         }
         RunPhase::Failed => (" ✘ FAILED ".to_string(), theme.err),

@@ -5,10 +5,11 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::config::ModuleId;
-use crate::tui::state::{AppState, FocusPane, ModuleEntry, ModuleVisualStatus};
+use crate::tui::state::{AppState, FinishOutcome, FocusPane, ModuleEntry, ModuleVisualStatus};
 use crate::tui::theme::Theme;
 use crate::tui::widgets::{
-    braille_spinner, format_short_elapsed, shimmer_bar_spans, truncate_right,
+    braille_spinner, finish_bar_spans, format_short_elapsed, outcome_color, shimmer_bar_spans,
+    truncate_right,
 };
 
 pub fn render_modules_rail(
@@ -58,25 +59,36 @@ pub fn render_modules_rail(
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(14);
 
     // Overall mini progress bar at top of rail
-    let pct: u8 = (done.saturating_mul(100))
-        .checked_div(total)
-        .unwrap_or(0)
-        .min(100) as u8;
+    let pct = state.completion_percent();
     let meta = format!(" {done}/{total} · {pct:>3}% ");
     let bar_w = inner_w.saturating_sub(meta.chars().count() + 1);
     let mut bar_spans = vec![Span::styled(meta, theme.accent2_style())];
-    bar_spans.extend(shimmer_bar_spans(
-        bar_w,
-        Some(pct),
-        if state.is_running() {
-            state.anim_frame
+    if state.is_finished() || state.finish_anim.is_some() {
+        let outcome = if state.is_finished() {
+            state.finish_outcome()
         } else {
-            0
-        },
-        theme.accent,
-        theme.accent2,
-        theme,
-    ));
+            state
+                .finish_anim
+                .map(|a| a.outcome)
+                .unwrap_or(FinishOutcome::Success)
+        };
+        let bar_color = outcome_color(outcome, theme);
+        let sweep_p = state.finish_anim.map(|a| a.progress());
+        bar_spans.extend(finish_bar_spans(bar_w, pct, bar_color, sweep_p, theme));
+    } else {
+        bar_spans.extend(shimmer_bar_spans(
+            bar_w,
+            Some(pct),
+            if state.is_running() {
+                state.anim_frame
+            } else {
+                0
+            },
+            theme.accent,
+            theme.accent2,
+            theme,
+        ));
+    }
     lines.push(Line::from(bar_spans));
 
     if inner.height >= 13 {

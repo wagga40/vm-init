@@ -1,7 +1,7 @@
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::Frame;
 
 use crate::config::ModuleId;
@@ -10,13 +10,16 @@ use crate::modules::apt::configured_packages;
 use crate::modules::github_releases::desired_release_keys;
 use crate::modules::shell::shell_required_packages;
 use crate::modules::{is_pkg_protected, protected_apt_packages};
+use crate::tui::hit_map::{HitTarget, KeyAction};
 use crate::tui::state::{
-    AppState, BannerTone, DriftEntry, FocusPane, ModuleVisualStatus, RunPhase, TuiMode,
+    AppState, BannerTone, DriftEntry, FinishOutcome, FocusPane, ModuleVisualStatus, RunPhase,
+    TuiMode,
 };
 use crate::tui::theme::Theme;
 use crate::tui::widgets::{
-    braille_spinner, fill_rect_bg, format_rate_and_eta, format_short_elapsed, shimmer_bar_spans,
-    truncate_right,
+    braille_spinner, fill_rect_bg, finish_bar_spans, finish_glyph, format_mm_ss,
+    format_rate_and_eta, format_short_elapsed, layout_chip_lines, outcome_color, shimmer_bar_spans,
+    truncate_right, wrap_line_exact, ChipSpec,
 };
 
 pub fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
@@ -25,6 +28,7 @@ pub fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
     }
 
     if !state.inspector_collapse.is_expanded() || area.height == 1 {
+        state.last_inspector_max_scroll.set(0);
         fill_rect_bg(frame, area, theme.surface_style());
         let mod_name = state.selected_module_id().as_str();
         let text = format!(" ▸ Inspector (collapsed) — press i to expand  [{mod_name}]");
@@ -65,7 +69,29 @@ pub fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
     }
 
     let inner_w = inner.width as usize;
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    let selected_drifts = state.drifts_for_module(selected.id);
+    let show_drift = state.is_showing_selected_drift();
+
+    let (banner_area, body_area) = if state.is_finished() {
+        let banner_h = if inner.height >= 7 { 3 } else { 1 }.min(inner.height);
+        (
+            Some(Rect::new(inner.x, inner.y, inner.width, banner_h)),
+            Rect::new(
+                inner.x,
+                inner.y.saturating_add(banner_h),
+                inner.width,
+                inner.height.saturating_sub(banner_h),
+            ),
+        )
+    } else {
+        (None, inner)
+    };
+
+    if let Some(b_area) = banner_area {
+        render_finish_banner(frame, b_area, state, show_drift, theme);
+    }
+
+    let mut raw_lines: Vec<Line<'static>> = Vec::new();
 
     // Optional notice/error/read-only hint banner
     if let Some(ref banner) = state.banner {
@@ -75,16 +101,16 @@ pub fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
             BannerTone::Warn => ("▲ ", theme.warn_style().add_modifier(Modifier::BOLD)),
             BannerTone::Err => ("✘ ", theme.err_style().add_modifier(Modifier::BOLD)),
         };
-        lines.push(Line::from(vec![
+        raw_lines.push(Line::from(vec![
             Span::styled(icon, style),
             Span::styled(banner.message.clone(), style),
         ]));
-        lines.push(Line::default());
+        raw_lines.push(Line::default());
     }
 
     // Idle Setup timeout warning in final 60s
     if let Some(rem) = state.prompt_timeout_warning_remaining() {
-        lines.push(Line::from(Span::styled(
+        raw_lines.push(Line::from(Span::styled(
             format!(
                 "▲ Idle timeout in {}s — press any key to keep configuring",
                 rem.as_secs()
@@ -93,28 +119,25 @@ pub fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
         )));
     }
 
-    let selected_drifts = state.drifts_for_module(selected.id);
-    let show_drift = state.is_showing_selected_drift();
-
     if state.is_running() {
-        build_running_lines(&mut lines, state, inner_w, theme);
+        build_running_lines(&mut raw_lines, state, inner_w, theme);
     } else if show_drift {
-        build_drift_lines(&mut lines, state, &selected_drifts, inner_w, theme);
+        build_drift_lines(&mut raw_lines, state, &selected_drifts, inner_w, theme);
     } else if state.phase == RunPhase::Setup
         || (state.mode == TuiMode::Plan && state.finish_summary.is_none())
     {
-        build_setup_lines(&mut lines, state, inner_w, theme);
+        build_setup_lines(&mut raw_lines, state, inner_w, theme);
     } else {
-        build_summary_lines(&mut lines, state, inner_w, theme);
+        build_summary_lines(&mut raw_lines, state, inner_w, theme);
     }
 
     // Dedicated UFW SSH countdown bar renders whenever active (even after UFW finishes).
     if let Some(fw) = state.firewall_countdown {
-        if !lines.is_empty() {
-            lines.push(Line::default());
+        if !raw_lines.is_empty() {
+            raw_lines.push(Line::default());
         }
         push_firewall_countdown(
-            &mut lines,
+            &mut raw_lines,
             fw.seconds_remaining,
             fw.total_seconds,
             state.anim_frame,
@@ -123,12 +146,290 @@ pub fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
         );
     }
 
+    let mut body_lines: Vec<Line<'static>> = Vec::with_capacity(raw_lines.len());
+    for line in raw_lines {
+        body_lines.extend(wrap_line_exact(line, inner_w));
+    }
+
+    let max_scroll = body_lines
+        .len()
+        .saturating_sub(body_area.height as usize)
+        .min(u16::MAX as usize) as u16;
+    state.last_inspector_max_scroll.set(max_scroll);
+    let effective_scroll = state.inspector_scroll.min(max_scroll);
+
+    if body_area.width > 0 && body_area.height > 0 {
+        frame.render_widget(
+            Paragraph::new(body_lines)
+                .style(theme.bg_style())
+                .scroll((effective_scroll, 0)),
+            body_area,
+        );
+    }
+}
+
+struct ModuleCounts {
+    ready: usize,
+    removed: usize,
+    warned: usize,
+    actions: usize,
+    failed: usize,
+    not_run: usize,
+}
+
+fn count_modules(state: &AppState) -> ModuleCounts {
+    let mut counts = ModuleCounts {
+        ready: 0,
+        removed: 0,
+        warned: 0,
+        actions: 0,
+        failed: 0,
+        not_run: 0,
+    };
+    for m in &state.modules {
+        match m.status {
+            ModuleVisualStatus::Ok => counts.ready += 1,
+            ModuleVisualStatus::Removed => counts.removed += 1,
+            ModuleVisualStatus::Warned | ModuleVisualStatus::Drift => counts.warned += 1,
+            ModuleVisualStatus::NeedsAction | ModuleVisualStatus::PendingRemoval => {
+                counts.actions += 1
+            }
+            ModuleVisualStatus::Failed => counts.failed += 1,
+            ModuleVisualStatus::NotRun | ModuleVisualStatus::Blocked => counts.not_run += 1,
+            _ => {}
+        }
+    }
+    counts
+}
+
+fn render_finish_banner(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    show_drift: bool,
+    theme: &Theme,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let width = area.width as usize;
+    let outcome = state.finish_outcome();
+    let color = outcome_color(outcome, theme);
+    let sweep_p = state
+        .finish_anim
+        .filter(|a| !a.is_setup_plan)
+        .map(|a| a.progress());
+    let icon = finish_glyph(outcome, sweep_p, state.anim_frame);
+    let verb = state.finish_mode_verb();
+    let elapsed_str = format_mm_ss(state.run_elapsed);
+    let pct = state.completion_percent();
+    let accent_text_style = if theme.is_no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(color).add_modifier(Modifier::BOLD)
+    };
+    let quit_style = if outcome == FinishOutcome::Success {
+        theme.pill_style(color)
+    } else {
+        theme.key_pill_style()
+    };
+
+    if area.height < 3 {
+        let state_word = if outcome == FinishOutcome::Failed {
+            "FAILED"
+        } else {
+            "DONE"
+        };
+        let quit_chip = ChipSpec {
+            label: " q Quit ".to_string(),
+            style: quit_style,
+            gap_after: 0,
+            hit: Some(HitTarget::TriggerKey(KeyAction::Quit)),
+        };
+        let quit_w = quit_chip.label.chars().count();
+        let left_raw = format!("{icon} {verb} {state_word} · {elapsed_str}");
+        let left_budget = width.saturating_sub(quit_w + 1);
+        let left_shown = truncate_right(&left_raw, left_budget);
+        let left_len = left_shown.chars().count();
+        let pad = width.saturating_sub(left_len + quit_w);
+        let (_chip_lines, _hits) = layout_chip_lines(
+            None,
+            vec![quit_chip.clone()],
+            width.min(quit_w),
+            area.y,
+            area.x.saturating_add(left_len.saturating_add(pad) as u16),
+        );
+        let mut spans = vec![Span::styled(left_shown, accent_text_style)];
+        if pad > 0 {
+            spans.push(Span::styled(" ".repeat(pad), theme.bg_style()));
+        }
+        spans.push(Span::styled(quit_chip.label, quit_chip.style));
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(theme.bg_style()),
+            area,
+        );
+        return;
+    }
+
+    let status_word = match outcome {
+        FinishOutcome::Failed => "FAILED",
+        FinishOutcome::Attention => {
+            if state.unacknowledged_drift_count() > 0 {
+                "COMPLETE (DRIFT)"
+            } else {
+                let has_action = state.firewall_countdown.is_some()
+                    || state
+                        .modules
+                        .iter()
+                        .any(|m| m.status == ModuleVisualStatus::NeedsAction)
+                    || state.notes.iter().any(|n| n.kind == NoteKind::Action);
+                if has_action {
+                    "COMPLETE (ACTION)"
+                } else {
+                    "COMPLETE (WARNINGS)"
+                }
+            }
+        }
+        FinishOutcome::Success => "COMPLETE",
+    };
+
+    // Row 1: headline + finish bar + percent
+    let headline = format!("{icon} {verb} {status_word}");
+    let time_part = format!(" · {elapsed_str}");
+    let pct_str = format!(" {pct:>3}%");
+    let head_len = headline.chars().count() + time_part.chars().count();
+    let bar_w = width.saturating_sub(head_len + 2 + pct_str.chars().count());
+    let row1 = if bar_w >= 4 {
+        let mut spans = vec![
+            Span::styled(headline, accent_text_style),
+            Span::styled(time_part, theme.dim_style()),
+            Span::styled("  ", theme.bg_style()),
+        ];
+        spans.extend(finish_bar_spans(bar_w, pct, color, sweep_p, theme));
+        spans.push(Span::styled(pct_str, accent_text_style));
+        Line::from(spans)
+    } else {
+        Line::from(Span::styled(
+            truncate_right(&format!("{headline}{time_part}{pct_str}"), width),
+            accent_text_style,
+        ))
+    };
+
+    // Row 2: compact counts on the left + action pills on the right
+    let counts = count_modules(state);
+    let counts_text = if state.mode == TuiMode::Plan {
+        let mut parts = vec![format!("{} planned", counts.ready)];
+        if counts.removed > 0 {
+            parts.push(format!("{} removed", counts.removed));
+        }
+        if counts.warned > 0 {
+            parts.push(format!("{} warn", counts.warned));
+        }
+        if counts.actions > 0 {
+            parts.push(format!("{} action", counts.actions));
+        }
+        if counts.failed > 0 {
+            parts.push(format!("{} failed", counts.failed));
+        }
+        parts.join(" · ")
+    } else {
+        let mut parts = vec![format!("{} ready", counts.ready)];
+        if counts.removed > 0 {
+            parts.push(format!("{} removed", counts.removed));
+        }
+        parts.push(format!("{} warn", counts.warned));
+        if counts.actions > 0 {
+            parts.push(format!("{} action", counts.actions));
+        }
+        parts.push(format!("{} failed", counts.failed));
+        if counts.not_run > 0 {
+            parts.push(format!("{} not run", counts.not_run));
+        }
+        parts.join(" · ")
+    };
+
+    let mut action_chips: Vec<ChipSpec> = Vec::new();
+    if !state.failed_modules.is_empty() && !state.mode.is_readonly() {
+        action_chips.push(ChipSpec {
+            label: " R Repair ".to_string(),
+            style: theme.pill_style(theme.err),
+            gap_after: 1,
+            hit: Some(HitTarget::TriggerKey(KeyAction::RepairFailed)),
+        });
+    }
+    if !state.drifts.is_empty() {
+        if show_drift {
+            action_chips.push(ChipSpec {
+                label: " Esc Summary ".to_string(),
+                style: theme.key_pill_style(),
+                gap_after: 1,
+                hit: Some(HitTarget::ShowSummary),
+            });
+        } else {
+            action_chips.push(ChipSpec {
+                label: " d Drift ".to_string(),
+                style: theme.pill_style(theme.warn),
+                gap_after: 1,
+                hit: Some(HitTarget::TriggerKey(KeyAction::FocusDrift)),
+            });
+        }
+    }
+    action_chips.push(ChipSpec {
+        label: " q Quit ".to_string(),
+        style: quit_style,
+        gap_after: 0,
+        hit: Some(HitTarget::TriggerKey(KeyAction::Quit)),
+    });
+
+    let actions_w: usize = action_chips
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            c.label.chars().count()
+                + if i + 1 < action_chips.len() {
+                    c.gap_after
+                } else {
+                    0
+                }
+        })
+        .sum();
+    let left_budget = width.saturating_sub(actions_w + 1);
+    let left_shown = truncate_right(&counts_text, left_budget);
+    let left_len = left_shown.chars().count();
+    let pad = width.saturating_sub(left_len + actions_w);
+    let actions_x = area
+        .x
+        .saturating_add(left_len.saturating_add(pad).min(width) as u16);
+    let (action_lines, _hits) = layout_chip_lines(
+        None,
+        action_chips,
+        width.min(actions_w),
+        area.y.saturating_add(1),
+        actions_x,
+    );
+    let mut row2_spans = Vec::new();
+    if left_len > 0 {
+        row2_spans.push(Span::styled(left_shown, theme.dim_style()));
+    }
+    if pad > 0 {
+        row2_spans.push(Span::styled(" ".repeat(pad), theme.bg_style()));
+    }
+    if let Some(first_action_line) = action_lines.into_iter().next() {
+        row2_spans.extend(first_action_line.spans);
+    }
+
+    // Row 3: horizontal divider tinted by outcome color
+    let divider_style = if theme.is_no_color {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(color)
+    };
+    let row3 = Line::from(Span::styled("─".repeat(width), divider_style));
+
     frame.render_widget(
-        Paragraph::new(lines)
-            .style(theme.bg_style())
-            .wrap(Wrap { trim: false })
-            .scroll((state.inspector_scroll, 0)),
-        inner,
+        Paragraph::new(vec![row1, Line::from(row2_spans), row3]).style(theme.bg_style()),
+        area,
     );
 }
 
@@ -145,6 +446,17 @@ fn inspector_context_label(state: &AppState) -> String {
         };
     }
     let selected = state.selected_module_id();
+    if state.is_finished() {
+        let state_word = if state.finish_outcome() == FinishOutcome::Failed {
+            "failed"
+        } else {
+            "done"
+        };
+        if state.is_showing_selected_drift() {
+            return format!("{state_word} · {} · drift", selected.as_str());
+        }
+        return format!("{state_word} · {}", selected.as_str());
+    }
     if !state.drifts_for_module(selected).is_empty() {
         return format!("{} · drift", selected.as_str());
     }
@@ -294,36 +606,51 @@ fn push_firewall_countdown(
 fn build_setup_lines(
     lines: &mut Vec<Line<'static>>,
     state: &AppState,
-    _width: usize,
+    width: usize,
     theme: &Theme,
 ) {
     // Inline target account chips
-    let mut acct_spans = vec![Span::styled("Accounts [u]: ", theme.dim_style())];
     if state.available_accounts.is_empty() {
         let joined = if state.selected_users.is_empty() {
             "none".to_string()
         } else {
             state.selected_users.join(", ")
         };
-        acct_spans.push(Span::styled(joined, theme.accent2_style()));
+        lines.push(Line::from(vec![
+            Span::styled("Accounts [u]: ", theme.dim_style()),
+            Span::styled(joined, theme.accent2_style()),
+        ]));
     } else {
-        for acct in &state.available_accounts {
-            let is_sel = state.selected_users.iter().any(|u| u == &acct.name);
-            let chip = if is_sel {
-                format!(" ● {} ", acct.name)
-            } else {
-                format!(" ○ {} ", acct.name)
-            };
-            let style = if is_sel {
-                theme.pill_style(theme.accent)
-            } else {
-                theme.dim_style()
-            };
-            acct_spans.push(Span::styled(chip, style));
-            acct_spans.push(Span::raw(" "));
-        }
+        let chips: Vec<ChipSpec> = state
+            .available_accounts
+            .iter()
+            .map(|acct| {
+                let is_sel = state.selected_users.iter().any(|u| u == &acct.name);
+                ChipSpec {
+                    label: if is_sel {
+                        format!(" ● {} ", acct.name)
+                    } else {
+                        format!(" ○ {} ", acct.name)
+                    },
+                    style: if is_sel {
+                        theme.pill_style(theme.accent)
+                    } else {
+                        theme.dim_style()
+                    },
+                    gap_after: 1,
+                    hit: Some(HitTarget::ToggleAccount(acct.name.clone())),
+                }
+            })
+            .collect();
+        let (acct_lines, _hits) = layout_chip_lines(
+            Some(("Accounts [u]: ".to_string(), theme.dim_style())),
+            chips,
+            width,
+            0,
+            0,
+        );
+        lines.extend(acct_lines);
     }
-    lines.push(Line::from(acct_spans));
     lines.push(Line::default());
 
     // Selected module header + enabled badge + description
@@ -353,22 +680,35 @@ fn build_setup_lines(
     // Inline quick options
     let options = state.quick_options_for(entry.id);
     if !options.is_empty() {
-        let mut opt_spans = vec![Span::styled("Options [o / 1-5]: ", theme.dim_style())];
         let focused_idx = state.selected_option_idx % options.len();
-        for (idx, opt) in options.iter().enumerate() {
-            let marker = if idx == focused_idx { "▸" } else { " " };
-            let chip = format!("{marker}[{}] {}: {}", opt.key, opt.label, opt.value);
-            let style = if idx == focused_idx {
-                theme.accent2_style().add_modifier(Modifier::BOLD)
-            } else if opt.active {
-                theme.ok_style()
-            } else {
-                theme.dim_style()
-            };
-            opt_spans.push(Span::styled(chip, style));
-            opt_spans.push(Span::raw("  "));
-        }
-        lines.push(Line::from(opt_spans));
+        let opt_chips: Vec<ChipSpec> = options
+            .iter()
+            .enumerate()
+            .map(|(idx, opt)| {
+                let marker = if idx == focused_idx { "▸" } else { " " };
+                let style = if idx == focused_idx {
+                    theme.accent2_style().add_modifier(Modifier::BOLD)
+                } else if opt.active {
+                    theme.ok_style()
+                } else {
+                    theme.dim_style()
+                };
+                ChipSpec {
+                    label: format!("{marker}[{}] {}: {}", opt.key, opt.label, opt.value),
+                    style,
+                    gap_after: 2,
+                    hit: Some(HitTarget::ToggleQuickOption(idx)),
+                }
+            })
+            .collect();
+        let (opt_lines, _hits) = layout_chip_lines(
+            Some(("Options [o / 1-5]: ".to_string(), theme.dim_style())),
+            opt_chips,
+            width,
+            0,
+            0,
+        );
+        lines.extend(opt_lines);
     }
 
     // Live plan preview lines or config preview
@@ -426,14 +766,28 @@ fn build_setup_lines(
             ),
         ]));
     } else {
-        lines.push(Line::from(vec![
-            Span::styled(" p ", theme.key_pill_style()),
-            Span::styled(" Plan  ", theme.dim_style()),
-            Span::styled(" Enter ", theme.pill_style(theme.ok)),
-            Span::styled(" Save & Apply  ", theme.text_style()),
-            Span::styled(" e ", theme.key_pill_style()),
-            Span::styled(" Edit YAML in $EDITOR", theme.dim_style()),
-        ]));
+        let action_chips = vec![
+            ChipSpec {
+                label: " p Plan ".to_string(),
+                style: theme.key_pill_style(),
+                gap_after: 2,
+                hit: Some(HitTarget::TriggerKey(KeyAction::RunPlan)),
+            },
+            ChipSpec {
+                label: " Enter Save & Apply ".to_string(),
+                style: theme.pill_style(theme.ok),
+                gap_after: 2,
+                hit: Some(HitTarget::TriggerKey(KeyAction::SaveAndApply)),
+            },
+            ChipSpec {
+                label: " e Edit YAML in $EDITOR ".to_string(),
+                style: theme.key_pill_style(),
+                gap_after: 0,
+                hit: Some(HitTarget::TriggerKey(KeyAction::OpenEditor)),
+            },
+        ];
+        let (action_lines, _hits) = layout_chip_lines(None, action_chips, width, 0, 0);
+        lines.extend(action_lines);
     }
 }
 
@@ -441,7 +795,7 @@ fn build_drift_lines(
     lines: &mut Vec<Line<'static>>,
     state: &AppState,
     drifts: &[&DriftEntry],
-    _width: usize,
+    width: usize,
     theme: &Theme,
 ) {
     for (idx, drift) in drifts.iter().enumerate() {
@@ -493,13 +847,19 @@ fn build_drift_lines(
     lines.push(Line::default());
     let mid = state.selected_module_id();
     if state.mode.is_readonly() {
-        lines.push(Line::from(vec![
-            Span::styled(" k ", theme.key_pill_style()),
-            Span::styled(
-                " Keep for session (read-only; baselines unchanged)",
-                theme.dim_style(),
-            ),
-        ]));
+        let (action_lines, _hits) = layout_chip_lines(
+            None,
+            vec![ChipSpec {
+                label: " k Keep for session (read-only; baselines unchanged) ".to_string(),
+                style: theme.key_pill_style(),
+                gap_after: 0,
+                hit: Some(HitTarget::TriggerKey(KeyAction::KeepDrift)),
+            }],
+            width,
+            0,
+            0,
+        );
+        lines.extend(action_lines);
         lines.push(Line::from(vec![
             Span::styled("Restore outside read-only mode: ", theme.warn_style()),
             Span::styled(
@@ -508,12 +868,27 @@ fn build_drift_lines(
             ),
         ]));
     } else {
-        lines.push(Line::from(vec![
-            Span::styled(" r ", theme.pill_style(theme.warn)),
-            Span::styled(" Restore config (--restore-config)  ", theme.text_style()),
-            Span::styled(" k ", theme.key_pill_style()),
-            Span::styled(" Keep for session", theme.dim_style()),
-        ]));
+        let (action_lines, _hits) = layout_chip_lines(
+            None,
+            vec![
+                ChipSpec {
+                    label: " r Restore config (--restore-config) ".to_string(),
+                    style: theme.pill_style(theme.warn),
+                    gap_after: 2,
+                    hit: Some(HitTarget::TriggerKey(KeyAction::RestoreModule)),
+                },
+                ChipSpec {
+                    label: " k Keep for session ".to_string(),
+                    style: theme.key_pill_style(),
+                    gap_after: 0,
+                    hit: Some(HitTarget::TriggerKey(KeyAction::KeepDrift)),
+                },
+            ],
+            width,
+            0,
+            0,
+        );
+        lines.extend(action_lines);
     }
 }
 
@@ -523,53 +898,38 @@ fn build_summary_lines(
     _width: usize,
     theme: &Theme,
 ) {
-    let mut ready = 0usize;
-    let mut removed = 0usize;
-    let mut warned = 0usize;
-    let mut actions = 0usize;
-    let mut failed = 0usize;
-    let mut not_run = 0usize;
-    for m in &state.modules {
-        match m.status {
-            ModuleVisualStatus::Ok => ready += 1,
-            ModuleVisualStatus::Removed => removed += 1,
-            ModuleVisualStatus::Warned | ModuleVisualStatus::Drift => warned += 1,
-            ModuleVisualStatus::NeedsAction | ModuleVisualStatus::PendingRemoval => actions += 1,
-            ModuleVisualStatus::Failed => failed += 1,
-            ModuleVisualStatus::NotRun | ModuleVisualStatus::Blocked => not_run += 1,
-            _ => {}
+    if !state.is_finished() {
+        let counts = count_modules(state);
+        let heading_label = if state.mode == TuiMode::Plan {
+            "Planned"
+        } else {
+            "Ready"
+        };
+        let mut count_spans = vec![Span::styled(
+            format!("{heading_label}: {}  ", counts.ready),
+            theme.ok_style().add_modifier(Modifier::BOLD),
+        )];
+        if counts.removed > 0 {
+            count_spans.push(Span::styled(
+                format!("Removed: {}  ", counts.removed),
+                theme.accent2_style().add_modifier(Modifier::BOLD),
+            ));
         }
+        count_spans.extend([
+            Span::styled(format!("Warnings: {}  ", counts.warned), theme.warn_style()),
+            Span::styled(format!("Actions: {}  ", counts.actions), theme.warn_style()),
+            Span::styled(
+                format!("Failed: {}  ", counts.failed),
+                if counts.failed > 0 {
+                    theme.err_style().add_modifier(Modifier::BOLD)
+                } else {
+                    theme.dim_style()
+                },
+            ),
+            Span::styled(format!("Not run: {}", counts.not_run), theme.dim_style()),
+        ]);
+        lines.push(Line::from(count_spans));
     }
-
-    let heading_label = if state.mode == TuiMode::Plan {
-        "Planned"
-    } else {
-        "Ready"
-    };
-    let mut count_spans = vec![Span::styled(
-        format!("{heading_label}: {ready}  "),
-        theme.ok_style().add_modifier(Modifier::BOLD),
-    )];
-    if removed > 0 {
-        count_spans.push(Span::styled(
-            format!("Removed: {removed}  "),
-            theme.accent2_style().add_modifier(Modifier::BOLD),
-        ));
-    }
-    count_spans.extend([
-        Span::styled(format!("Warnings: {warned}  "), theme.warn_style()),
-        Span::styled(format!("Actions: {actions}  "), theme.warn_style()),
-        Span::styled(
-            format!("Failed: {failed}  "),
-            if failed > 0 {
-                theme.err_style().add_modifier(Modifier::BOLD)
-            } else {
-                theme.dim_style()
-            },
-        ),
-        Span::styled(format!("Not run: {not_run}"), theme.dim_style()),
-    ]);
-    lines.push(Line::from(count_spans));
 
     if state.tally.installed + state.tally.upgraded + state.tally.removed + state.tally.current > 0
     {
