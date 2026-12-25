@@ -57,6 +57,7 @@ pub enum UpdateAction {
     Upgrade,
     Check,
     Rollback,
+    FromFile(PathBuf),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +178,8 @@ struct RawCli {
     check: bool,
     #[arg(long = "rollback")]
     rollback: bool,
+    #[arg(long = "from-file")]
+    from_file: Option<PathBuf>,
 
     // Selection & UI options
     #[arg(long = "config", short = 'c')]
@@ -415,14 +418,21 @@ where
         return Ok(empty_args(Action::Version, &raw));
     }
 
-    if raw.check && raw.rollback {
+    let update_mode_count =
+        usize::from(raw.check) + usize::from(raw.rollback) + usize::from(raw.from_file.is_some());
+    if update_mode_count > 1 {
         return Err(CliError::Conflict(
-            "Choose either --check or --rollback".to_string(),
+            "Choose only one of --check, --rollback, or --from-file".to_string(),
         ));
     }
-    if (raw.check || raw.rollback) && command != Some(SelectedCommand::Update) {
+    if update_mode_count > 0 && command != Some(SelectedCommand::Update) {
         return Err(CliError::Conflict(
-            "--check and --rollback require update".to_string(),
+            "--check, --rollback, and --from-file require update".to_string(),
+        ));
+    }
+    if raw.from_file.is_some() && raw.forge_url.is_some() {
+        return Err(CliError::Conflict(
+            "--from-file cannot be combined with --forge-url".to_string(),
         ));
     }
 
@@ -470,6 +480,8 @@ where
                 UpdateAction::Check
             } else if raw.rollback {
                 UpdateAction::Rollback
+            } else if let Some(path) = raw.from_file {
+                UpdateAction::FromFile(path)
             } else {
                 UpdateAction::Upgrade
             };
@@ -825,6 +837,12 @@ pub fn render_help(use_color: bool, use_unicode: bool) -> String {
         &p,
         "update --rollback",
         "Restore the previous installed version",
+    );
+    push_opt(
+        &mut out,
+        &p,
+        "update --from-file <path>",
+        "Install or upgrade offline from a local binary",
     );
     push_opt(
         &mut out,

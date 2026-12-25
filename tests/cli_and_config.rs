@@ -174,6 +174,21 @@ fn cli_accepts_all_v1_actions_and_aliases() {
     assert_eq!(features.features, vec!["shell", "docker"]);
     assert!(features.yes);
 
+    // Offline update from local binary
+    for argv in [
+        &["update", "--from-file", "/tmp/vm-init-linux-amd64"][..],
+        &["--update", "--from-file", "/tmp/vm-init-linux-amd64"][..],
+        &["-u", "--from-file", "/tmp/vm-init-linux-amd64"][..],
+    ] {
+        let parsed = parse(argv).unwrap();
+        assert_eq!(
+            parsed.action,
+            Action::Update(UpdateAction::FromFile(PathBuf::from(
+                "/tmp/vm-init-linux-amd64"
+            )))
+        );
+    }
+
     // Hidden internal commands
     assert_eq!(
         parse(&["--internal-write-user-file", "/home/alice/.bashrc"])
@@ -199,6 +214,17 @@ fn cli_rejects_mutually_exclusive_combinations() {
         &["update", "--check", "--rollback"],
         &["--check"],
         &["--rollback"],
+        &["--from-file", "/tmp/vm-init"],
+        &["apply", "--from-file", "/tmp/vm-init"],
+        &["update", "--from-file", "/tmp/vm-init", "--check"],
+        &["update", "--from-file", "/tmp/vm-init", "--rollback"],
+        &[
+            "update",
+            "--from-file",
+            "/tmp/vm-init",
+            "--forge-url",
+            "https://github.com",
+        ],
         &["--restore-config", "status"],
         &["--restore-config", "update"],
         &["--restore-config", "list-modules"],
@@ -265,6 +291,7 @@ fn cli_help_matches_v1_sections_and_respects_no_color() {
         "completed with warnings",
         "module failed",
         "--update",
+        "update --from-file",
         "--forge-url",
         "--theme",
     ] {

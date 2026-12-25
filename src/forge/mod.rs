@@ -462,6 +462,47 @@ fn parse_checksum_text(
     Ok(Some(lower))
 }
 
+/// Verify `file` against a local `.sha256` sidecar file on disk.
+pub fn verify_sha256_from_file(
+    file: &Path,
+    sha_file: &Path,
+    target_file_name: Option<&str>,
+) -> Result<ChecksumOutcome, ForgeError> {
+    let reader = File::open(sha_file).map_err(|source| ForgeError::Io {
+        path: sha_file.to_path_buf(),
+        source,
+    })?;
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_CHECKSUM_BODY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| ForgeError::Io {
+            path: sha_file.to_path_buf(),
+            source,
+        })?;
+    if bytes.len() as u64 > MAX_CHECKSUM_BODY_BYTES {
+        return Err(ForgeError::InvalidChecksum(format!(
+            "checksum file {} exceeded {MAX_CHECKSUM_BODY_BYTES} byte limit",
+            sha_file.display()
+        )));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let Some(expected) = parse_checksum_text(&text, target_file_name)? else {
+        return Ok(ChecksumOutcome::Missing {
+            url: sha_file.display().to_string(),
+        });
+    };
+    let actual = sha256_file(file)?;
+    if actual != expected {
+        return Err(ForgeError::ChecksumMismatch {
+            file: file.to_path_buf(),
+            expected,
+            actual,
+        });
+    }
+    Ok(ChecksumOutcome::Verified { expected, actual })
+}
+
 #[derive(Clone)]
 pub struct ForgeClient {
     env: EnvConfig,

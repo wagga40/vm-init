@@ -1526,3 +1526,170 @@ fn verify_sha256_public_404_with_stale_or_rate_limited_token_returns_missing() {
         Err(ForgeError::HttpStatus { status: 401, .. })
     ));
 }
+
+#[test]
+fn self_update_from_file_upgrades_managed_and_standalone_offline_with_optional_sha256() {
+    let tmp = TempDir::new().expect("tempdir");
+    let client = ForgeClient::new(fast_env(), Cancellation::new(), Redactor::default());
+
+    // 1. Managed install with v1 legacy artifacts + adjacent matching .sha256 sidecar.
+    let prefix = tmp.path().join("opt-vm-init");
+    let bin_dir = tmp.path().join("usr-local-bin");
+    let layout = Layout::new(prefix.clone(), bin_dir.clone(), false, None);
+    let managed_bin = prefix.join("bin/vm-init");
+    write_executable(&managed_bin, &stub_vm_init_script("2.0.0"));
+    fs::create_dir_all(prefix.join("app")).expect("v1 app dir");
+    fs::create_dir_all(prefix.join(".app-previous")).expect("v1 prev dir");
+    fs::write(prefix.join("bin/yq"), b"legacy-yq").expect("v1 yq");
+    ManagedMeta {
+        bin_dir: bin_dir.clone(),
+        no_symlink: false,
+        forge_url: "https://github.com".to_string(),
+        repo: "wagga40/vm-init".to_string(),
+    }
+    .write_to(&prefix)
+    .expect("write meta");
+
+    let src_dir = tmp.path().join("offline-pkg");
+    let src_v21 = src_dir.join("vm-init-linux-amd64");
+    let v21_bytes = stub_vm_init_script("2.1.0");
+    write_executable(&src_v21, &v21_bytes);
+    let v21_sha = format!("{}  vm-init-linux-amd64\n", sha256_hex(&v21_bytes));
+    fs::write(src_dir.join("vm-init-linux-amd64.sha256"), v21_sha).expect("write sha256");
+
+    run_update(
+        &layout,
+        &client,
+        UpdateAction::FromFile(src_v21.clone()),
+        &managed_bin,
+        "2.0.0",
+        None,
+    )
+    .expect("offline managed update with matching .sha256 must succeed");
+
+    assert_eq!(run_stub_version(&managed_bin), "vm-init 2.1.0");
+    assert_eq!(
+        run_stub_version(&prefix.join(".bin-previous")),
+        "vm-init 2.0.0"
+    );
+    assert_eq!(
+        fs::read_link(bin_dir.join("vm-init")).expect("symlink"),
+        managed_bin
+    );
+    assert!(!prefix.join("app").exists(), "v1 app/ should be retired");
+    assert!(!prefix.join(".app-previous").exists());
+    assert!(!prefix.join("bin/yq").exists());
+
+    // Rollback restores 2.0.0 offline.
+    run_update(
+        &layout,
+        &client,
+        UpdateAction::Rollback,
+        &managed_bin,
+        "2.1.0",
+        None,
+    )
+    .expect("offline rollback must restore 2.0.0");
+    assert_eq!(run_stub_version(&managed_bin), "vm-init 2.0.0");
+
+    // 2. Managed install WITHOUT adjacent .sha256 (e.g. local cargo build --release, same version).
+    let local_build = tmp.path().join("target-release/vm-init");
+    write_executable(&local_build, &stub_vm_init_script("2.0.0"));
+    run_update(
+        &layout,
+        &client,
+        UpdateAction::FromFile(local_build),
+        &managed_bin,
+        "2.0.0",
+        None,
+    )
+    .expect("offline update without .sha256 sidecar must succeed even for same version");
+    assert_eq!(run_stub_version(&managed_bin), "vm-init 2.0.0");
+
+    // 3. Mismatched adjacent .sha256 MUST fail and preserve current binary.
+    let bad_sha_bin = tmp.path().join("bad-sha/vm-init-linux-amd64");
+    write_executable(&bad_sha_bin, &stub_vm_init_script("2.2.0"));
+    fs::write(
+        tmp.path().join("bad-sha/vm-init-linux-amd64.sha256"),
+        format!("{}  vm-init-linux-amd64\n", "0".repeat(64)),
+    )
+    .expect("write bad sha");
+    let bad_sha_err = run_update(
+        &layout,
+        &client,
+        UpdateAction::FromFile(bad_sha_bin),
+        &managed_bin,
+        "2.0.0",
+        None,
+    );
+    assert!(
+        matches!(
+            bad_sha_err,
+            Err(UpdateError::Forge(ForgeError::ChecksumMismatch { .. }))
+        ),
+        "expected ChecksumMismatch, got {bad_sha_err:?}"
+    );
+    assert_eq!(run_stub_version(&managed_bin), "vm-init 2.0.0");
+
+    // 4. Missing file, directory, and broken binary fail cleanly without altering target.
+    let missing_err = run_update(
+        &layout,
+        &client,
+        UpdateAction::FromFile(tmp.path().join("does-not-exist")),
+        &managed_bin,
+        "2.0.0",
+        None,
+    );
+    assert!(missing_err.is_err());
+
+    let dir_err = run_update(
+        &layout,
+        &client,
+        UpdateAction::FromFile(src_dir.clone()),
+        &managed_bin,
+        "2.0.0",
+        None,
+    );
+    assert!(matches!(dir_err, Err(UpdateError::UnmanagedPath(_))));
+
+    let broken_bin = tmp.path().join("broken/vm-init");
+    write_executable(&broken_bin, b"#!/bin/sh\necho broken\nexit 1\n");
+    let broken_err = run_update(
+        &layout,
+        &client,
+        UpdateAction::FromFile(broken_bin),
+        &managed_bin,
+        "2.0.0",
+        None,
+    );
+    assert!(matches!(
+        broken_err,
+        Err(UpdateError::ValidationFailed { .. })
+    ));
+    assert_eq!(run_stub_version(&managed_bin), "vm-init 2.0.0");
+
+    // 5. Standalone binary offline update + rollback.
+    let standalone_dir = tmp.path().join("standalone-offline");
+    let standalone_bin = standalone_dir.join("vm-init");
+    write_executable(&standalone_bin, &stub_vm_init_script("2.0.0"));
+    run_update(
+        &layout,
+        &client,
+        UpdateAction::FromFile(src_v21),
+        &standalone_bin,
+        "2.0.0",
+        None,
+    )
+    .expect("offline standalone update must succeed");
+    assert_eq!(run_stub_version(&standalone_bin), "vm-init 2.1.0");
+    run_update(
+        &layout,
+        &client,
+        UpdateAction::Rollback,
+        &standalone_bin,
+        "2.1.0",
+        None,
+    )
+    .expect("offline standalone rollback must succeed");
+    assert_eq!(run_stub_version(&standalone_bin), "vm-init 2.0.0");
+}

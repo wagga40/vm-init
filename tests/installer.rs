@@ -148,12 +148,14 @@ fn install_sh_help_flags_and_missing_value_errors() {
             "--forge-url",
             "--repo",
             "--version",
+            "--from-file",
             "--prefix",
             "--no-symlink",
             "--help, -h",
             "VM_INIT_FORGE_URL",
             "VM_INIT_REPO",
             "VM_INIT_VERSION",
+            "VM_INIT_FROM_FILE",
             "VM_INIT_PREFIX",
             "VM_INIT_BIN_DIR",
             "VM_INIT_NO_SYMLINK",
@@ -170,7 +172,13 @@ fn install_sh_help_flags_and_missing_value_errors() {
     assert_eq!(unknown.status.code(), Some(1));
 
     // Missing values (EOF or next flag) exit 1
-    for opt in ["--forge-url", "--repo", "--version", "--prefix"] {
+    for opt in [
+        "--forge-url",
+        "--repo",
+        "--version",
+        "--from-file",
+        "--prefix",
+    ] {
         let eof = run_bash(&[script_str, opt]);
         assert_eq!(eof.status.code(), Some(1), "expected exit 1 for bare {opt}");
         let dashed = run_bash(&[script_str, opt, "--no-symlink"]);
@@ -180,6 +188,10 @@ fn install_sh_help_flags_and_missing_value_errors() {
             "expected exit 1 for {opt} --no-symlink"
         );
     }
+
+    // --from-file and --version are mutually exclusive
+    let conflict = run_bash(&[script_str, "--from-file", "/tmp/bin", "--version", "v2.0.0"]);
+    assert_eq!(conflict.status.code(), Some(1));
 
     // Invalid forge URL rejected
     for bad_url in [
@@ -532,4 +544,120 @@ test -f "{prefix}/.bin-previous"
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(entries, vec!["vm-init".to_string()]);
+}
+
+#[test]
+fn install_sh_from_file_installs_offline_verifies_optional_sha256_and_retires_v1() {
+    let script = script_path();
+    let tmp = tempdir().unwrap();
+    let prefix = tmp.path().join("opt-vm-init");
+    let bin_dir = tmp.path().join("usr-local-bin");
+    let src_dir = tmp.path().join("offline");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(prefix.join("app")).unwrap();
+    fs::create_dir_all(prefix.join(".app-previous")).unwrap();
+    fs::create_dir_all(prefix.join("bin")).unwrap();
+    fs::write(prefix.join("bin/yq"), b"legacy-yq").unwrap();
+
+    let v20 = src_dir.join("vm-init-v20");
+    let v20_bytes =
+        b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'vm-init 2.0.0'; fi\nexit 0\n";
+    fs::write(&v20, v20_bytes).unwrap();
+
+    let v21 = src_dir.join("vm-init-linux-amd64");
+    let v21_bytes =
+        b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'vm-init 2.1.0'; fi\nexit 0\n";
+    fs::write(&v21, v21_bytes).unwrap();
+    let v21_sha = format!("{}  vm-init-linux-amd64\n", sha256_hex(v21_bytes));
+    fs::write(src_dir.join("vm-init-linux-amd64.sha256"), v21_sha).unwrap();
+
+    let bad_sha_bin = src_dir.join("vm-init-bad");
+    fs::write(&bad_sha_bin, v21_bytes).unwrap();
+    fs::write(
+        src_dir.join("vm-init-bad.sha256"),
+        format!("{}  vm-init-bad\n", "0".repeat(64)),
+    )
+    .unwrap();
+
+    let broken = src_dir.join("vm-init-broken");
+    fs::write(&broken, b"#!/bin/sh\necho nope\nexit 1\n").unwrap();
+
+    let snippet = format!(
+        r#"
+VM_INIT_PREFIX="{prefix}"
+VM_INIT_BIN_DIR="{bin_dir}"
+VM_INIT_NO_SYMLINK="0"
+VM_INIT_FORGE_URL="https://github.com"
+VM_INIT_REPO="wagga40/vm-init"
+
+# 1. Stage local binary WITHOUT adjacent .sha256 (e.g. target/release/vm-init)
+tmp1="$(mktemp -d)"
+stage_local_binary "{v20}" "$tmp1/staged"
+ver1="$(probe_binary_version "$tmp1/staged")"
+test "$ver1" = "2.0.0"
+validate_binary "$tmp1/staged" "$ver1"
+install_binary_atomically "$tmp1/staged" "$ver1"
+test "$("{prefix}/bin/vm-init" --version)" = "vm-init 2.0.0"
+test ! -e "{prefix}/app"
+test ! -e "{prefix}/.app-previous"
+test ! -e "{prefix}/bin/yq"
+rm -rf "$tmp1"
+
+# 2. Upgrade from local binary WITH matching adjacent .sha256
+tmp2="$(mktemp -d)"
+stage_local_binary "{v21}" "$tmp2/staged"
+ver2="$(probe_binary_version "$tmp2/staged")"
+test "$ver2" = "2.1.0"
+validate_binary "$tmp2/staged" "$ver2"
+install_binary_atomically "$tmp2/staged" "$ver2"
+test "$("{prefix}/bin/vm-init" --version)" = "vm-init 2.1.0"
+test "$("{prefix}/.bin-previous" --version)" = "vm-init 2.0.0"
+test -L "{bin_dir}/vm-init"
+rm -rf "$tmp2"
+
+# 3. Mismatched adjacent .sha256 must fail
+tmp3="$(mktemp -d)"
+if stage_local_binary "{bad_sha}" "$tmp3/staged" >/dev/null 2>&1; then
+  echo "expected mismatched sha256 to fail" >&2
+  exit 1
+fi
+rm -rf "$tmp3"
+
+# 4. Missing file and directory must fail
+tmp4="$(mktemp -d)"
+if stage_local_binary "{src_dir}/missing" "$tmp4/staged" >/dev/null 2>&1; then
+  echo "expected missing file to fail" >&2
+  exit 1
+fi
+if stage_local_binary "{src_dir}" "$tmp4/staged" >/dev/null 2>&1; then
+  echo "expected directory to fail" >&2
+  exit 1
+fi
+rm -rf "$tmp4"
+
+# 5. Broken binary fails probe_binary_version
+tmp5="$(mktemp -d)"
+stage_local_binary "{broken}" "$tmp5/staged"
+if probe_binary_version "$tmp5/staged" >/dev/null 2>&1; then
+  echo "expected broken binary to fail version probe" >&2
+  exit 1
+fi
+rm -rf "$tmp5"
+"#,
+        prefix = prefix.display(),
+        bin_dir = bin_dir.display(),
+        src_dir = src_dir.display(),
+        v20 = v20.display(),
+        v21 = v21.display(),
+        bad_sha = bad_sha_bin.display(),
+        broken = broken.display(),
+    );
+
+    let out = source_and_run(&script, &snippet, &[]);
+    assert!(
+        out.status.success(),
+        "offline install.sh checks failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

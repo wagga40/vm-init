@@ -12,6 +12,15 @@ task build-musl
 task verify
 ```
 
+To test a local build on a machine without publishing a release:
+
+```bash
+cargo build --release --locked
+sudo vm-init update --from-file target/release/vm-init
+# Or for a fresh install from the checkout:
+sudo bash scripts/install.sh --from-file target/release/vm-init
+```
+
 ## Architecture
 
 vm-init v2.0.0 is a Rust crate compiling into a single static musl binary for

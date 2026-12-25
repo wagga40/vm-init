@@ -13,6 +13,7 @@ configuration. No runtime dependencies (`yq`, `jq`, `python3`, or Bash 4+) are n
 | --- | --- | --- |
 | `--repo <owner/repo>` | `VM_INIT_REPO` | `wagga40/vm-init` |
 | `--version <tag>` | `VM_INIT_VERSION` | `latest` |
+| `--from-file <path>` | `VM_INIT_FROM_FILE` | *(unset; online download)* |
 | `--prefix <dir>` | `VM_INIT_PREFIX` | `/opt/vm-init` |
 | `--no-symlink` | `VM_INIT_NO_SYMLINK` | `0` |
 
@@ -33,6 +34,7 @@ across redirects) and are redacted from logs and diagnostics.
 ```bash
 vm-init update --check
 sudo vm-init update
+sudo vm-init update --from-file ./vm-init-linux-amd64
 sudo vm-init update --rollback
 ```
 
@@ -52,6 +54,76 @@ beside the resolved executable.
 A failed swap restores `<prefix>/.bin-pending` automatically; an interrupted update
 is recovered on the next `update` or installer run. Rollback restores the binary
 only and never reverts packages or system settings.
+
+### Offline and source upgrades
+
+Both `vm-init update --from-file <path>` and `scripts/install.sh --from-file <path>`
+install or upgrade from a local binary with **zero network access** (`scripts/install.sh`
+does not even require `curl` in `--from-file` mode):
+
+- **Checksum verification:** if an adjacent `<path>.sha256` file exists beside the
+  binary, its SHA-256 digest is verified against the staged copy before activation
+  (a mismatched or corrupt sidecar aborts the upgrade). If no `.sha256` file is
+  present (for example, a local `cargo build --release` binary), the binary is
+  validated directly via `--version` and `--help`.
+- **Safe atomic swap and rollback:** the binary is staged on the target filesystem,
+  validated before and after swapping into `<prefix>/bin/vm-init`, the previous
+  binary is saved to `<prefix>/.bin-previous` (so `sudo vm-init update --rollback`
+  works offline), the command symlink is verified, and any legacy v1 artifacts
+  (`app/`, `.app-previous`, `bin/yq`) are retired.
+- **Same-version and rebuild support:** `--from-file` always installs the provided
+  binary even if its version string matches the installed version, making it suitable
+  for testing local rebuilds.
+
+#### Upgrade an existing v2 installation offline
+
+```bash
+# Copy vm-init-linux-amd64 (and optionally vm-init-linux-amd64.sha256) to the VM, then:
+sudo vm-init update --from-file ./vm-init-linux-amd64
+```
+
+`--from-file` works for both managed installations (`/opt/vm-init/bin/vm-init`) and
+standalone executables (preserving rollback history in `.<filename>.rollback/previous`).
+
+#### Fresh air-gapped install or v1.x offline upgrade
+
+```bash
+sudo bash scripts/install.sh --from-file ./vm-init-linux-amd64
+```
+
+`--from-file` cannot be combined with `--version`, and supports `--prefix` and
+`--no-symlink` just like online installs. Alternatively, running a standalone v2
+binary directly on a fresh or v1.x VM (`sudo VM_INIT_UPDATE_CHECK=0 ./vm-init-linux-amd64`)
+self-installs it into `/opt/vm-init/bin/vm-init` on its first normal run.
+
+#### Build and upgrade from a git repository only
+
+**On the target Ubuntu machine** (requires Rust, `cmake`, and `build-essential`):
+
+```bash
+git pull --ff-only
+cargo build --release --locked
+sudo vm-init update --from-file target/release/vm-init
+# Or for a fresh install / v1.x upgrade:
+sudo bash scripts/install.sh --from-file target/release/vm-init
+```
+
+For completely air-gapped hosts with no crates.io access, run `cargo vendor` once on
+a connected machine, copy the repository along with `vendor/` and `.cargo/config.toml`
+to the target host, and build with `cargo build --release --locked --offline`.
+
+**Cross-compiling static binaries from a workstation** (requires `zig` and
+`cargo-zigbuild`):
+
+```bash
+task build-musl   # builds dist/vm-init-linux-{amd64,arm64} and .sha256 sidecars
+task verify
+scp dist/vm-init-linux-amd64 dist/vm-init-linux-amd64.sha256 user@vm:/tmp/
+ssh user@vm 'sudo vm-init update --from-file /tmp/vm-init-linux-amd64'
+```
+
+On air-gapped VMs, export `VM_INIT_UPDATE_CHECK=0` to skip the non-fatal 4-second
+passive update check on normal runs.
 
 ### Upgrading from v1.x
 
@@ -137,6 +209,7 @@ needed, and resume with `sudo vm-init repair failed`.
 | `VM_INIT_BIN_DIR` | `/usr/local/bin` |
 | `VM_INIT_NO_SYMLINK` | `0`; `1` skips command symlink |
 | `VM_INIT_NO_SELF_INSTALL` | `0`; `1` skips standalone self-install |
+| `VM_INIT_FROM_FILE` | Local binary path for offline `scripts/install.sh` installs |
 | `VM_INIT_REPO` | `wagga40/vm-init` |
 | `VM_INIT_THEME` | `midnight` (`catppuccin`, `nord`, `ansi`) |
 | `VM_INIT_MIN_DISK_MB` | `2048`; `0` disables the disk preflight |

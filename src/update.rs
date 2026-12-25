@@ -11,8 +11,8 @@ use thiserror::Error;
 
 use crate::events::LogLevel;
 use crate::forge::{
-    normalize_forge_url, release_download_url, validate_repo, ChecksumOutcome, ForgeClient,
-    ForgeError,
+    normalize_forge_url, release_download_url, validate_repo, verify_sha256_from_file,
+    ChecksumOutcome, ForgeClient, ForgeError,
 };
 use crate::layout::{
     validate_prefix, Layout, LayoutError, ManagedMeta, DEFAULT_FORGE_URL, DEFAULT_REPO,
@@ -56,11 +56,12 @@ pub enum UpdateError {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateAction {
     Check,
     Apply,
     Rollback,
+    FromFile(PathBuf),
 }
 
 impl From<crate::cli::UpdateAction> for UpdateAction {
@@ -69,6 +70,7 @@ impl From<crate::cli::UpdateAction> for UpdateAction {
             crate::cli::UpdateAction::Check => UpdateAction::Check,
             crate::cli::UpdateAction::Upgrade => UpdateAction::Apply,
             crate::cli::UpdateAction::Rollback => UpdateAction::Rollback,
+            crate::cli::UpdateAction::FromFile(path) => UpdateAction::FromFile(path),
         }
     }
 }
@@ -498,6 +500,10 @@ fn run_managed_update(
             validate_binary(&staged, &version, forge.cancel())?;
             (version, true, None)
         }
+        UpdateAction::FromFile(ref source_path) => {
+            let version = stage_local_binary(source_path, &staged, 0o755, forge)?;
+            (version, false, None)
+        }
         UpdateAction::Apply => {
             let (forge_url, repo) = resolve_forge_and_repo(layout, forge_override)?;
             forge.emit_log(
@@ -712,6 +718,10 @@ fn run_standalone_update(
             validate_binary(&staged, &version, forge.cancel())?;
             (version, true)
         }
+        UpdateAction::FromFile(ref source_path) => {
+            let version = stage_local_binary(source_path, &staged, orig_mode, forge)?;
+            (version, false)
+        }
         UpdateAction::Apply => {
             let (forge_url, repo) = resolve_forge_and_repo(layout, forge_override)?;
             forge.emit_log(
@@ -923,6 +933,65 @@ fn restore_after_failed_swap(
             );
         }
     }
+}
+
+fn stage_local_binary(
+    source_path: &Path,
+    staged: &Path,
+    mode: u32,
+    forge: &ForgeClient,
+) -> Result<String, UpdateError> {
+    let meta = fs::metadata(source_path).map_err(|source| UpdateError::Io {
+        path: source_path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(UpdateError::UnmanagedPath(source_path.to_path_buf()));
+    }
+
+    forge.emit_log(
+        LogLevel::Step,
+        format!("Staging local binary from {}", source_path.display()),
+    );
+    copy_and_sync(source_path, staged, mode)?;
+
+    let mut sha_os = source_path.as_os_str().to_os_string();
+    sha_os.push(".sha256");
+    let sha_path = PathBuf::from(sha_os);
+    match fs::metadata(&sha_path) {
+        Ok(sha_meta) => {
+            if !sha_meta.is_file() {
+                return Err(UpdateError::UnmanagedPath(sha_path));
+            }
+            forge.emit_log(
+                LogLevel::Step,
+                format!("Verifying checksum against {}", sha_path.display()),
+            );
+            let target_name = source_path.file_name().and_then(|n| n.to_str());
+            match verify_sha256_from_file(staged, &sha_path, target_name)? {
+                ChecksumOutcome::Verified { .. } => {}
+                ChecksumOutcome::Missing { url } => {
+                    return Err(UpdateError::ChecksumRequired(url));
+                }
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            forge.emit_log(
+                LogLevel::Info,
+                "No adjacent .sha256 file found; validating binary directly",
+            );
+        }
+        Err(source) => {
+            return Err(UpdateError::Io {
+                path: sha_path,
+                source,
+            });
+        }
+    }
+
+    let version = probe_binary_version(staged, forge.cancel())?;
+    validate_binary(staged, &version, forge.cancel())?;
+    Ok(version)
 }
 
 fn copy_and_sync(src: &Path, dst: &Path, mode: u32) -> Result<(), UpdateError> {

@@ -8,6 +8,7 @@ set -euo pipefail
 : "${VM_INIT_FORGE_URL:=https://github.com}"
 : "${VM_INIT_REPO:=${VM_INIT_UPDATE_REPO:-wagga40/vm-init}}"
 : "${VM_INIT_VERSION:=latest}"
+: "${VM_INIT_FROM_FILE:=}"
 : "${VM_INIT_PREFIX:=/opt/vm-init}"
 : "${VM_INIT_BIN_DIR:=/usr/local/bin}"
 : "${VM_INIT_NO_SYMLINK:=0}"
@@ -74,6 +75,7 @@ usage() {
   _opt "--forge-url <url>"      "Forge base URL (default: https://github.com)"
   _opt "--repo <owner/repo>"     "Repository path (default: wagga40/vm-init)"
   _opt "--version <tag>"         "Release tag to install (default: latest)"
+  _opt "--from-file <path>"      "Install or upgrade offline from a local binary"
   _opt "--prefix <dir>"          "Install directory (default: /opt/vm-init)"
   _opt "--no-symlink"            "Skip creating symlink under /usr/local/bin"
   _opt "--help, -h"              "Show this help"
@@ -82,6 +84,7 @@ usage() {
   _env "VM_INIT_FORGE_URL"       "Forge base URL (default: https://github.com)"
   _env "VM_INIT_REPO"            "Repository path (default: wagga40/vm-init)"
   _env "VM_INIT_VERSION"         "Release tag (default: latest)"
+  _env "VM_INIT_FROM_FILE"       "Local binary path for offline install"
   _env "VM_INIT_PREFIX"          "Install directory (default: /opt/vm-init)"
   _env "VM_INIT_BIN_DIR"         "Symlink directory (default: /usr/local/bin)"
   _env "VM_INIT_NO_SYMLINK"      "Set to 1 to skip symlinks"
@@ -92,8 +95,8 @@ usage() {
   echo "  ${_C_DIM}# Install the latest release from GitHub${_C_RESET}"
   echo "  ${_C_CYAN}curl -fsSL https://raw.githubusercontent.com/${VM_INIT_REPO}/main/scripts/install.sh | sudo bash${_C_RESET}"
   echo ""
-  echo "  ${_C_DIM}# Install from a Forgejo instance${_C_RESET}"
-  echo "  ${_C_CYAN}sudo bash scripts/install.sh --forge-url https://codeberg.org --repo owner/vm-init${_C_RESET}"
+  echo "  ${_C_DIM}# Install or upgrade offline from a local binary${_C_RESET}"
+  echo "  ${_C_CYAN}sudo bash scripts/install.sh --from-file ./vm-init-linux-amd64${_C_RESET}"
   echo ""
 }
 
@@ -593,14 +596,58 @@ write_managed_meta() {
   mv -f "$tmp_meta" "${VM_INIT_PREFIX}/.vm-init-managed"
 }
 
+stage_local_binary() {
+  local src="$1" dest="$2"
+  if [[ -z "$src" || ! -f "$src" ]]; then
+    err "Local binary not found or not a regular file: ${src}" || return 1
+  fi
+  cp "$src" "$dest" || { err "Failed to copy local binary: ${src}" || return 1; }
+  chmod 0755 "$dest" || { err "Failed to set permissions on staged binary" || return 1; }
+
+  local sha_file="${src}.sha256"
+  if [[ -e "$sha_file" || -L "$sha_file" ]]; then
+    if [[ ! -f "$sha_file" ]]; then
+      rm -f "$dest"
+      err "Checksum path is not a regular file: ${sha_file}" || return 1
+    fi
+    if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+      rm -f "$dest"
+      err "Missing required tool: sha256sum" || return 1
+    fi
+    local src_name="" expected="" actual=""
+    src_name="$(basename "$src")"
+    if ! expected="$(parse_expected_checksum "$sha_file" "$src_name")" \
+       || ! actual="$(compute_sha256 "$dest")"; then
+      rm -f "$dest"
+      return 1
+    fi
+    if [[ "$actual" != "$expected" ]]; then
+      rm -f "$dest"
+      err "Checksum mismatch for ${src_name}" || return 1
+    fi
+  fi
+  return 0
+}
+
+probe_binary_version() {
+  local bin="$1" version_out=""
+  version_out="$(VM_INIT_UPDATE_CHECK=0 "$bin" --version)" ||
+    { err "Binary failed --version check" || return 1; }
+  if [[ "$version_out" =~ ^vm-init\ ([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  else
+    err "Unexpected binary version '${version_out}' (expected 'vm-init X.Y.Z')" || return 1
+  fi
+}
+
 validate_binary() {
   local bin="$1" expected_version="$2" version_out=""
   version_out="$(VM_INIT_UPDATE_CHECK=0 "$bin" --version)" ||
-    { err "Downloaded binary failed --version check" || return 1; }
+    { err "Binary failed --version check" || return 1; }
   [[ "$version_out" == "vm-init ${expected_version}" ]] ||
     { err "Unexpected binary version '${version_out}' (expected 'vm-init ${expected_version}')" || return 1; }
   VM_INIT_UPDATE_CHECK=0 "$bin" --help >/dev/null ||
-    { err "Downloaded binary failed --help check" || return 1; }
+    { err "Binary failed --help check" || return 1; }
 }
 
 create_command_symlink() {
@@ -738,11 +785,13 @@ install_binary_atomically() {
 main() {
   _install_detect_ui
 
+  local explicit_version=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --forge-url)  require_option_value "$1" "${2-}"; VM_INIT_FORGE_URL="$2"; shift 2 ;;
       --repo)       require_option_value "$1" "${2-}"; VM_INIT_REPO="$2"; shift 2 ;;
-      --version)    require_option_value "$1" "${2-}"; VM_INIT_VERSION="$2"; shift 2 ;;
+      --version)    require_option_value "$1" "${2-}"; VM_INIT_VERSION="$2"; explicit_version=1; shift 2 ;;
+      --from-file)  require_option_value "$1" "${2-}"; VM_INIT_FROM_FILE="$2"; shift 2 ;;
       --prefix)     require_option_value "$1" "${2-}"; VM_INIT_PREFIX="$2"; shift 2 ;;
       --no-symlink) VM_INIT_NO_SYMLINK=1; shift ;;
       --help|-h)    usage; exit 0 ;;
@@ -752,6 +801,10 @@ main() {
                     exit 1 ;;
     esac
   done
+
+  if [[ -n "$VM_INIT_FROM_FILE" && "$explicit_version" -eq 1 ]]; then
+    err "--from-file cannot be combined with --version" || exit 1
+  fi
 
   VM_INIT_FORGE_URL="$(normalize_forge_url "$VM_INIT_FORGE_URL")" || exit 1
   VM_INIT_REPO="$(validate_repo "$VM_INIT_REPO")" || exit 1
@@ -770,47 +823,71 @@ main() {
     err "This installer supports Ubuntu" || exit 1
   fi
 
-  if ! command -v curl >/dev/null 2>&1; then
-    err "Missing required tool: curl" || exit 1
-  fi
-  if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
-    err "Missing required tool: sha256sum" || exit 1
-  fi
-
-  local arch="" asset_name=""
-  arch="$(detect_arch "$(uname -m)")" || exit 1
-  asset_name="vm-init-linux-${arch}"
-
-  echo ""
-  echo "${_C_BOLD}${_C_CYAN}vm-init installer${_C_RESET}"
-  printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Forge:"   "${VM_INIT_FORGE_URL}"
-  printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Repo:"    "${VM_INIT_REPO}"
-  printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Version:" "${VM_INIT_VERSION}"
-  printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Arch:"    "${arch}"
-  printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Prefix:"  "${VM_INIT_PREFIX}"
-  echo ""
-
-  if [[ "$VM_INIT_VERSION" == "latest" ]]; then
-    log_step "Resolving latest stable release"
-    VM_INIT_VERSION="$(resolve_latest_tag "$VM_INIT_FORGE_URL" "$VM_INIT_REPO")" || exit 1
-  fi
-  [[ "$VM_INIT_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
-    { err "Expected a stable tag such as v2.0.0" || exit 1; }
-
-  local expected_version="${VM_INIT_VERSION#v}"
   local tmp_dir=""
   tmp_dir="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '$tmp_dir'" EXIT
-  local staged="${tmp_dir}/${asset_name}"
+  local staged="" expected_version=""
 
-  log_step "Downloading and verifying ${asset_name} (${VM_INIT_VERSION})"
-  download_and_verify_asset "$VM_INIT_FORGE_URL" "$VM_INIT_REPO" "$VM_INIT_VERSION" "$asset_name" "$staged" || exit 1
-  log_ok "Checksum matches"
+  if [[ -n "$VM_INIT_FROM_FILE" ]]; then
+    echo ""
+    echo "${_C_BOLD}${_C_CYAN}vm-init installer${_C_RESET}"
+    printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Source:"  "${VM_INIT_FROM_FILE}"
+    printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Prefix:"  "${VM_INIT_PREFIX}"
+    echo ""
 
-  log_step "Validating binary"
-  validate_binary "$staged" "$expected_version" || exit 1
-  log_ok "Validated vm-init ${expected_version}"
+    staged="${tmp_dir}/vm-init"
+    log_step "Staging local binary ${VM_INIT_FROM_FILE}"
+    stage_local_binary "$VM_INIT_FROM_FILE" "$staged" || exit 1
+    if [[ -f "${VM_INIT_FROM_FILE}.sha256" ]]; then
+      log_ok "Checksum matches (${VM_INIT_FROM_FILE}.sha256)"
+    else
+      log_info "No adjacent .sha256 file found; validating binary directly"
+    fi
+
+    log_step "Validating binary"
+    expected_version="$(probe_binary_version "$staged")" || exit 1
+    validate_binary "$staged" "$expected_version" || exit 1
+    log_ok "Validated vm-init ${expected_version}"
+  else
+    if ! command -v curl >/dev/null 2>&1; then
+      err "Missing required tool: curl" || exit 1
+    fi
+    if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+      err "Missing required tool: sha256sum" || exit 1
+    fi
+
+    local arch="" asset_name=""
+    arch="$(detect_arch "$(uname -m)")" || exit 1
+    asset_name="vm-init-linux-${arch}"
+
+    echo ""
+    echo "${_C_BOLD}${_C_CYAN}vm-init installer${_C_RESET}"
+    printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Forge:"   "${VM_INIT_FORGE_URL}"
+    printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Repo:"    "${VM_INIT_REPO}"
+    printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Version:" "${VM_INIT_VERSION}"
+    printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Arch:"    "${arch}"
+    printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Prefix:"  "${VM_INIT_PREFIX}"
+    echo ""
+
+    if [[ "$VM_INIT_VERSION" == "latest" ]]; then
+      log_step "Resolving latest stable release"
+      VM_INIT_VERSION="$(resolve_latest_tag "$VM_INIT_FORGE_URL" "$VM_INIT_REPO")" || exit 1
+    fi
+    [[ "$VM_INIT_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+      { err "Expected a stable tag such as v2.0.0" || exit 1; }
+
+    expected_version="${VM_INIT_VERSION#v}"
+    staged="${tmp_dir}/${asset_name}"
+
+    log_step "Downloading and verifying ${asset_name} (${VM_INIT_VERSION})"
+    download_and_verify_asset "$VM_INIT_FORGE_URL" "$VM_INIT_REPO" "$VM_INIT_VERSION" "$asset_name" "$staged" || exit 1
+    log_ok "Checksum matches"
+
+    log_step "Validating binary"
+    validate_binary "$staged" "$expected_version" || exit 1
+    log_ok "Validated vm-init ${expected_version}"
+  fi
 
   log_step "Installing to ${VM_INIT_PREFIX}"
   install_binary_atomically "$staged" "$expected_version" || exit 1
