@@ -484,17 +484,30 @@ where
         });
     }
 
-    let mut child = match cmd.spawn() {
-        Ok(child) => {
-            after_spawn();
-            child
-        }
-        Err(source) => {
-            after_spawn();
-            return Err(RuntimeError::Io {
-                path: Path::new(label).to_path_buf(),
-                source,
-            });
+    // Retry transient ETXTBSY on Linux, where a concurrent thread's `fork()` before `exec()`
+    // can briefly hold a duplicated write fd to a freshly-staged executable.
+    let mut spawn_attempt = 0u32;
+    let mut child = loop {
+        match cmd.spawn() {
+            Ok(child) => {
+                after_spawn();
+                break child;
+            }
+            Err(source)
+                if source.raw_os_error() == Some(libc::ETXTBSY)
+                    && spawn_attempt < 8
+                    && !cancel.is_cancelled() =>
+            {
+                spawn_attempt += 1;
+                thread::sleep(Duration::from_millis(10 * u64::from(spawn_attempt)));
+            }
+            Err(source) => {
+                after_spawn();
+                return Err(RuntimeError::Io {
+                    path: Path::new(label).to_path_buf(),
+                    source,
+                });
+            }
         }
     };
 

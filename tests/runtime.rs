@@ -722,10 +722,17 @@ fn inherit_fd_clears_cloexec_only_for_child_status_pipe() {
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
     // SAFETY: both descriptors are newly created and uniquely owned here.
     let read_file = unsafe { fs::File::from_raw_fd(fds[0]) };
-    // SAFETY: write end is uniquely owned by `write_file`.
-    let write_file = unsafe { fs::File::from_raw_fd(fds[1]) };
+    // Duplicate the write end to fd >= 12 with FD_CLOEXEC to verify multi-digit fds work
+    // reliably even on Linux systems where /bin/sh is dash (which rejects >&10+).
+    // SAFETY: `fds[1]` is a valid open descriptor owned by this test.
+    let high_fd = unsafe { libc::fcntl(fds[1], libc::F_DUPFD_CLOEXEC, 12) };
+    assert!(high_fd >= 12, "expected duplicated fd >= 12, got {high_fd}");
+    // SAFETY: `fds[1]` is no longer needed after duplication.
+    unsafe { libc::close(fds[1]) };
+    // SAFETY: `high_fd` is newly created and uniquely owned by `write_file`.
+    let write_file = unsafe { fs::File::from_raw_fd(high_fd) };
     let write_fd = write_file.as_raw_fd();
-    // Set FD_CLOEXEC on both ends like `create_cloexec_pipe`.
+    // Set FD_CLOEXEC on read end too like `create_cloexec_pipe`.
     for fd in [read_file.as_raw_fd(), write_fd] {
         // SAFETY: `fd` is a valid open descriptor owned by this test.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
@@ -740,7 +747,7 @@ fn inherit_fd_clears_cloexec_only_for_child_status_pipe() {
     let script = format!("printf 'pmstatus:curl:50.0:Installing curl\\n' >&{write_fd}");
     let out = run_supervised_with_options(
         &SpawnSpec {
-            program: "sh",
+            program: "bash",
             args: &["-c", &script],
             timeout: Some(Duration::from_secs(5)),
             stop_grace: Duration::from_secs(1),
@@ -950,4 +957,47 @@ fn write_user_file_as_reaps_child_and_surfaces_stderr_on_early_exit() {
     let ok_dest = dir.path().join("ok/file.txt");
     write_user_file_as_with_exe(&bin, &account, &ok_dest, b"hello\n").expect("normal write");
     assert_eq!(fs::read_to_string(&ok_dest).expect("read"), "hello\n");
+}
+
+#[test]
+fn run_supervised_retries_transient_etxtbsy() {
+    let dir = TempDir::new().expect("tempdir");
+    let script = dir.path().join("transient-busy.sh");
+    fs::write(&script, "#!/bin/sh\necho busy-recovered\n").expect("write script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    // Hold a writable fd open briefly (simulating another thread's fork-before-exec window
+    // on Linux, which causes execve to return ETXTBSY until the fd closes).
+    let writer = OpenOptions::new()
+        .write(true)
+        .open(&script)
+        .expect("open writable fd");
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(35));
+        drop(writer);
+    });
+
+    let program = script.to_string_lossy().into_owned();
+    let out = run_supervised(
+        &SpawnSpec {
+            program: &program,
+            args: &[],
+            timeout: Some(Duration::from_secs(5)),
+            stop_grace: Duration::from_secs(1),
+            env: &[],
+            extra_env_remove: &[],
+            current_dir: None,
+            inherit_fd: None,
+            label: "etxtbsy-test",
+            module: None,
+            verbose: false,
+        },
+        &Cancellation::new(),
+        &Redactor::default(),
+        None,
+    )
+    .expect("run_supervised must retry transient ETXTBSY");
+    releaser.join().expect("join releaser");
+    assert!(out.success());
+    assert_eq!(out.stdout.trim(), "busy-recovered");
 }

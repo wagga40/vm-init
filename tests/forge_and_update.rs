@@ -107,10 +107,17 @@ fn write_executable(path: &Path, content: &[u8]) {
 }
 
 fn run_stub_version(path: &Path) -> String {
-    let out = std::process::Command::new(path)
-        .arg("--version")
-        .output()
-        .expect("run stub --version");
+    let mut attempt = 0u32;
+    let out = loop {
+        match std::process::Command::new(path).arg("--version").output() {
+            Ok(out) => break out,
+            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempt < 8 => {
+                attempt += 1;
+                thread::sleep(Duration::from_millis(10 * u64::from(attempt)));
+            }
+            Err(err) => panic!("run stub --version: {err}"),
+        }
+    };
     assert!(out.status.success(), "stub failed: {:?}", out);
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
