@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,7 +16,7 @@ use vm_init::modules::{
     apt_remove_packages, blocked_reason, parse_apt_simulated_removals, protected_apt_packages,
     registry, ModuleCtx, ModuleFlags, ModuleOutcome,
 };
-use vm_init::reconcile::{CmdExec, CmdOutput, ReconcileOptions, Reconciler};
+use vm_init::reconcile::{CmdExec, CmdOutput, ReconcileOptions, Reconciler, ResourceState};
 use vm_init::runtime::{CommandRunner, RuntimeError};
 use vm_init::state::StateStore;
 
@@ -1747,4 +1747,957 @@ fn module_ctx_record_removed_increments_tally_and_emits_removed_event() {
             message,
         } if message == "btop removed (purged)"
     )));
+}
+
+#[test]
+fn apt_records_newly_installed_and_removes_dropped_or_disabled_without_touching_preexisting() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let apt_mod = module_by_id(ModuleId::Apt);
+
+    //curl is pre-installed; btop is absent.
+    let installed = std::rc::Rc::new(RefCell::new(BTreeMap::from([(
+        "curl".to_string(),
+        "8.5.0".to_string(),
+    )])));
+    let probe_map = installed.clone();
+    let apt_map = installed.clone();
+    let sys = FakeSystem::new(&["apt-get", "dpkg-query", "apt-cache"])
+        .with_probe(move |prog, args| match prog {
+            "apt-cache" if args.first() == Some(&"policy") => ok_out(
+                "\
+btop:
+  Candidate: 1.3.0
+curl:
+  Candidate: 8.5.0
+",
+            ),
+            "apt-cache" if args.first() == Some(&"showpkg") => ok_out("Reverse Provides:\n"),
+            "dpkg-query" => {
+                let pkg = args.last().copied().unwrap_or("");
+                let fmt = args.get(1).copied().unwrap_or("");
+                if let Some(ver) = probe_map.borrow().get(pkg) {
+                    if fmt.contains("Version") {
+                        ok_out(&format!("install ok installed\t{ver}\n"))
+                    } else {
+                        ok_out("install ok installed")
+                    }
+                } else {
+                    fail_out(1, "not installed")
+                }
+            }
+            "apt-get" if args.first() == Some(&"-s") => {
+                let mut out = String::new();
+                for pkg in args.iter().skip(2) {
+                    if !pkg.starts_with('-') {
+                        out.push_str(&format!("Remv {pkg} [1.3.0]\n"));
+                    }
+                }
+                ok_out(&out)
+            }
+            _ => ok_out(""),
+        })
+        .with_apt(move |args| {
+            if args.first() == Some(&"install") {
+                let mut map = apt_map.borrow_mut();
+                for pkg in args {
+                    if *pkg == "btop" {
+                        map.insert("btop".to_string(), "1.3.0".to_string());
+                    }
+                }
+            } else if matches!(args.first(), Some(&"remove" | &"purge")) {
+                let mut map = apt_map.borrow_mut();
+                for pkg in args {
+                    if *pkg == "btop" || *pkg == "curl" {
+                        map.remove(*pkg);
+                    }
+                }
+            }
+            ok_out("")
+        });
+
+    let cfg_install = load_and_validate(
+        r#"
+apt:
+  enabled: true
+  packages:
+    core: [curl, btop]
+"#,
+    )
+    .expect("cfg");
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
+    {
+        let mut ctx = make_ctx(
+            &cfg_install,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            apt_mod.apply(&mut ctx).expect("apt apply"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(inv.apt.managed);
+    assert_eq!(
+        inv.apt.installed_packages,
+        BTreeSet::from(["btop".to_string()])
+    );
+
+    // Drop both curl and btop while enabled -> inspect/plan/verify flag btop pending removal.
+    let cfg_empty = load_and_validate("apt:\n  enabled: true\n  packages: {}\n").expect("cfg");
+    {
+        let mut rec_ro = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                ..ReconcileOptions::default()
+            },
+        );
+        let mut ctx = make_ctx(
+            &cfg_empty,
+            &layout,
+            &state,
+            &mut rec_ro,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                dry_run: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        apt_mod.inspect(&mut ctx).expect("apt inspect");
+        assert!(ctx.reconciler.rows().iter().any(|r| {
+            r.state == ResourceState::Pending
+                && r.expected == "absent"
+                && r.observed == "present"
+                && r.reason == "pending removal"
+                && r.resource.contains("btop")
+        }));
+        let plan = apt_mod.plan(&mut ctx).expect("apt plan");
+        assert!(
+            plan.iter()
+                .any(|l| l.starts_with("- Remove") && l.contains("btop")),
+            "expected Remove line for btop, got: {plan:?}"
+        );
+        assert!(!plan.iter().any(|l| l.contains("curl")));
+        assert!(!apt_mod.verify(&mut ctx).expect("apt verify must fail"));
+    }
+
+    // Apply with empty packages removes btop only (never curl) and clears installed_packages.
+    {
+        let mut rec2 = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_empty,
+            &layout,
+            &state,
+            &mut rec2,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            apt_mod.apply(&mut ctx).expect("apt drop apply"),
+            ModuleOutcome::Ok
+        );
+        assert_eq!(ctx.tally.removed, 1);
+    }
+    assert!(installed.borrow().contains_key("curl"));
+    assert!(!installed.borrow().contains_key("btop"));
+    assert!(inv.apt.installed_packages.is_empty());
+    assert!(!inv.apt.managed);
+
+    // Whole-module removal keeps protected and cascade-blocked packages in inventory.
+    installed
+        .borrow_mut()
+        .insert("pipx".to_string(), "1.4.3".to_string());
+    installed
+        .borrow_mut()
+        .insert("helper".to_string(), "1.0.0".to_string());
+    inv.apt.managed = true;
+    inv.apt.installed_packages = BTreeSet::from(["pipx".to_string(), "helper".to_string()]);
+    let cfg_disabled_py_on = load_and_validate(
+        r#"
+apt:
+  enabled: false
+python:
+  enabled: true
+"#,
+    )
+    .expect("cfg");
+    let cascade_map = installed.clone();
+    let cascade_sys =
+        FakeSystem::new(&["apt-get", "dpkg-query"]).with_probe(move |prog, args| match prog {
+            "dpkg-query" => {
+                let pkg = args.last().copied().unwrap_or("");
+                if cascade_map.borrow().contains_key(pkg) {
+                    ok_out("install ok installed")
+                } else {
+                    fail_out(1, "not installed")
+                }
+            }
+            "apt-get" if args.first() == Some(&"-s") => {
+                ok_out("Remv helper [1.0.0]\nRemv pipx [1.4.3]\n")
+            }
+            _ => ok_out(""),
+        });
+    {
+        let mut rec_block = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_disabled_py_on,
+            &layout,
+            &state,
+            &mut rec_block,
+            &mut inv,
+            &cascade_sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = apt_mod.remove(&mut ctx).expect("apt remove blocked");
+        assert_eq!(outcome, ModuleOutcome::Warned);
+        assert!(
+            !apt_mod
+                .verify_absent(&mut ctx)
+                .expect("cascade-blocked helper is still non-protected and installed"),
+            "verify_absent reports non-protected cascade-blocked package still present"
+        );
+    }
+    assert_eq!(
+        inv.apt.installed_packages,
+        BTreeSet::from(["pipx".to_string(), "helper".to_string()])
+    );
+    assert!(inv.apt.managed);
+    assert!(!cascade_sys.recorded().iter().any(|c| c.kind == "run_apt"));
+
+    // When only directly-protected pipx remains, verify_absent returns true.
+    inv.apt.installed_packages.remove("helper");
+    {
+        let mut rec_prot = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_disabled_py_on,
+            &layout,
+            &state,
+            &mut rec_prot,
+            &mut inv,
+            &cascade_sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert!(apt_mod
+            .verify_absent(&mut ctx)
+            .expect("verify_absent skips directly protected package"));
+    }
+
+    // Legacy untracked APT with apt.enabled=false warns and clears managed without apt-get remove.
+    let legacy_sys = FakeSystem::new(&["apt-get", "dpkg-query"]);
+    let mut legacy_inv = Inventory::default();
+    legacy_inv.apt.managed = true;
+    legacy_inv.apt.legacy_untracked = true;
+    let cfg_disabled = load_and_validate("apt:\n  enabled: false\n").expect("cfg");
+    let mut rec_legacy = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout,
+            &state,
+            &mut rec_legacy,
+            &mut legacy_inv,
+            &legacy_sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = apt_mod.remove(&mut ctx).expect("legacy apt remove");
+        assert_eq!(outcome, ModuleOutcome::Warned);
+        assert!(ctx
+            .notes
+            .iter()
+            .any(|n| n.kind == NoteKind::Warning && n.message.contains("not tracked")));
+        assert!(apt_mod
+            .verify_absent(&mut ctx)
+            .expect("legacy verify_absent"));
+    }
+    assert!(!legacy_inv.apt.managed);
+    assert!(!legacy_inv.apt.legacy_untracked);
+    assert!(!legacy_sys.recorded().iter().any(|c| c.kind == "run_apt"));
+}
+
+#[test]
+fn python_removes_dropped_pipx_tool_and_whole_module_cleans_opt_pipx() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let python_mod = module_by_id(ModuleId::Python);
+
+    let pipx_dir = tmp.path().join("opt/pipx/venvs");
+    let bin_dir = tmp.path().join("usr/local/bin");
+    fs::create_dir_all(&pipx_dir).expect("mkdir venvs");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    fs::write(bin_dir.join("uv"), b"uv").expect("write uv");
+    fs::write(bin_dir.join("pre-commit"), b"pc").expect("write pre-commit");
+
+    let tools_state = std::rc::Rc::new(RefCell::new(BTreeMap::from([
+        ("uv".to_string(), "0.5.0".to_string()),
+        ("pre-commit".to_string(), "3.7.0".to_string()),
+    ])));
+    let probe_tools = tools_state.clone();
+    let run_tools = tools_state.clone();
+    let bin_dir_run = bin_dir.clone();
+    let sys = FakeSystem::new(&["pipx", "uv", "pre-commit"])
+        .with_probe(move |prog, args| {
+            if prog == "env" && args.contains(&"list") {
+                let mut out = String::new();
+                for (name, ver) in probe_tools.borrow().iter() {
+                    out.push_str(&format!("{name} {ver}\n"));
+                }
+                return ok_out(&out);
+            }
+            ok_out("")
+        })
+        .with_run(move |prog, args| {
+            if prog == "env" && args.contains(&"uninstall") {
+                if let Some(tool) = args.last() {
+                    run_tools.borrow_mut().remove(*tool);
+                    let _ = fs::remove_file(bin_dir_run.join(tool));
+                }
+            }
+            ok_out("")
+        });
+
+    let mut inv = Inventory::default();
+    inv.python.managed = true;
+    inv.python.tools = BTreeSet::from(["uv".to_string(), "pre-commit".to_string()]);
+    let cfg_uv_only = load_and_validate(
+        r#"
+python:
+  enabled: true
+  tools: [uv]
+"#,
+    )
+    .expect("cfg");
+
+    // Forward inspect/plan/verify report pre-commit pending removal.
+    {
+        let mut rec_ro = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                ..ReconcileOptions::default()
+            },
+        );
+        let mut ctx = make_ctx(
+            &cfg_uv_only,
+            &layout,
+            &state,
+            &mut rec_ro,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                dry_run: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        python_mod.inspect(&mut ctx).expect("python inspect");
+        assert!(ctx.reconciler.rows().iter().any(|r| {
+            r.state == ResourceState::Pending
+                && r.expected == "absent"
+                && r.observed == "present"
+                && r.resource.contains("pre-commit")
+        }));
+        let plan = python_mod.plan(&mut ctx).expect("python plan");
+        assert!(
+            plan.iter()
+                .any(|l| l.starts_with("- Remove") && l.contains("pre-commit")),
+            "expected Remove line for pre-commit, got: {plan:?}"
+        );
+        assert!(!python_mod.verify(&mut ctx).expect("python verify fails"));
+    }
+
+    // Apply uninstalls pre-commit while keeping uv.
+    {
+        let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_uv_only,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                no_upgrade: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            python_mod.apply(&mut ctx).expect("python apply"),
+            ModuleOutcome::Ok
+        );
+        assert_eq!(ctx.tally.removed, 1);
+    }
+    assert!(sys.recorded().iter().any(|c| {
+        c.kind == "run_quiet"
+            && c.program == "env"
+            && c.args
+                == vec![
+                    "PIPX_HOME=/opt/pipx",
+                    "PIPX_BIN_DIR=/usr/local/bin",
+                    "pipx",
+                    "uninstall",
+                    "pre-commit",
+                ]
+    }));
+    assert_eq!(inv.python.tools, BTreeSet::from(["uv".to_string()]));
+    assert!(inv.python.managed);
+
+    // Whole-module remove uninstalls uv and removes empty /opt/pipx.
+    let cfg_off = load_and_validate("python:\n  enabled: false\n").expect("cfg");
+    {
+        let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            python_mod.remove(&mut ctx).expect("python remove"),
+            ModuleOutcome::Ok
+        );
+        assert_eq!(ctx.tally.removed, 1);
+        assert!(python_mod.verify_absent(&mut ctx).expect("verify_absent"));
+    }
+    assert!(!tmp.path().join("opt/pipx").exists());
+    assert!(inv.python.tools.is_empty());
+    assert!(!inv.python.managed);
+
+    // When pipx is absent and venvs is non-empty, remove warns and preserves /opt/pipx unless --purge.
+    fs::create_dir_all(pipx_dir.join("black")).expect("mkdir black venv");
+    let no_pipx_sys = FakeSystem::new(&[]);
+    let mut inv2 = Inventory::default();
+    inv2.python.managed = true;
+    inv2.python.tools = BTreeSet::from(["black".to_string()]);
+    {
+        let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv2,
+            &no_pipx_sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            python_mod
+                .remove(&mut ctx)
+                .expect("python remove without pipx"),
+            ModuleOutcome::Warned
+        );
+    }
+    assert!(tmp.path().join("opt/pipx").exists());
+    assert!(!inv2.python.managed);
+
+    // With --purge, /opt/pipx is deleted even when venvs is non-empty.
+    inv2.python.managed = true;
+    inv2.python.tools = BTreeSet::from(["black".to_string()]);
+    {
+        let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv2,
+            &no_pipx_sys,
+            &[],
+            ModuleFlags {
+                purge: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let _ = python_mod
+            .remove(&mut ctx)
+            .expect("python purge without pipx");
+    }
+    assert!(!tmp.path().join("opt/pipx").exists());
+}
+
+#[test]
+fn yazi_remove_respects_repo_drift_and_cleans_package_repo_and_baseline() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let yazi_mod = module_by_id(ModuleId::Yazi);
+    let cfg_on = load_and_validate("yazi:\n  enabled: true\n").expect("cfg");
+    let cfg_off = load_and_validate("yazi:\n  enabled: false\n").expect("cfg");
+
+    let yazi_installed = std::rc::Rc::new(RefCell::new(false));
+    let probe_inst = yazi_installed.clone();
+    let apt_inst = yazi_installed.clone();
+    let sys = FakeSystem::new(&["apt-get", "dpkg", "dpkg-query", "gpg"])
+        .with_probe(move |prog, args| match prog {
+            "dpkg-query" => {
+                let pkg = args.last().copied().unwrap_or("");
+                let fmt = args.get(1).copied().unwrap_or("");
+                if pkg == "yazi" && !*probe_inst.borrow() {
+                    return fail_out(1, "not installed");
+                }
+                if fmt.contains("Version") {
+                    ok_out("install ok installed\t0.4.0\n")
+                } else {
+                    ok_out("install ok installed")
+                }
+            }
+            "apt-get" if args.first() == Some(&"-s") => ok_out("Remv yazi [0.4.0]\n"),
+            _ => ok_out(""),
+        })
+        .with_apt(move |args| {
+            if args.first() == Some(&"install") && args.contains(&"yazi") {
+                *apt_inst.borrow_mut() = true;
+            } else if matches!(args.first(), Some(&"remove" | &"purge")) && args.contains(&"yazi") {
+                *apt_inst.borrow_mut() = false;
+            }
+            ok_out("")
+        })
+        .with_download(|url, dest| {
+            assert_eq!(url, "https://yazi-rs.github.io/builds/yazi-keyring.gpg");
+            fs::write(dest, b"FAKE-YAZI-KEY").expect("write yazi key");
+            Ok(())
+        });
+
+    let mut inv = Inventory::default();
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    {
+        let mut ctx = make_ctx(
+            &cfg_on,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            yazi_mod.apply(&mut ctx).expect("yazi apply"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(inv.yazi.managed);
+    assert!(inv.yazi.installed_package);
+    assert!(inv.yazi.repo_managed);
+
+    // Re-running apply when yazi is now installed must preserve installed_package = true.
+    {
+        let mut ctx = make_ctx(
+            &cfg_on,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            yazi_mod.apply(&mut ctx).expect("yazi re-apply"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(inv.yazi.installed_package);
+
+    let list_path = tmp.path().join("etc/apt/sources.list.d/yazi.list");
+    let keyring_path = tmp.path().join("usr/share/keyrings/yazi-keyring.gpg");
+    let saved_list = fs::read_to_string(&list_path).expect("read list");
+
+    // Drifted yazi.list without --restore-config returns Drift and leaves package & repo intact.
+    fs::write(&list_path, "deb https://example.invalid/ custom main\n").expect("drift list");
+    {
+        let mut rec_drift = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec_drift,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            yazi_mod.remove(&mut ctx).expect("yazi remove drift"),
+            ModuleOutcome::Drift
+        );
+        assert!(!yazi_mod.verify_absent(&mut ctx).expect("still present"));
+    }
+    assert!(
+        *yazi_installed.borrow(),
+        "yazi package must remain on drift"
+    );
+    assert!(list_path.is_file());
+    assert!(keyring_path.is_file());
+    assert!(inv.yazi.managed);
+
+    // Restore clean yazi.list -> remove deletes package, repo files, and baseline.
+    fs::write(&list_path, saved_list).expect("restore list");
+    {
+        let mut rec_clean = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec_clean,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let plan = yazi_mod.plan_remove(&mut ctx).expect("yazi plan_remove");
+        assert!(plan.iter().any(|l| l.contains("yazi")));
+        assert_eq!(
+            yazi_mod.remove(&mut ctx).expect("yazi remove"),
+            ModuleOutcome::Ok
+        );
+        assert!(yazi_mod
+            .verify_absent(&mut ctx)
+            .expect("yazi verify_absent"));
+    }
+    assert!(!*yazi_installed.borrow());
+    assert!(!list_path.exists());
+    assert!(!keyring_path.exists());
+    assert!(!rec
+        .baseline_path("yazi.repository")
+        .expect("baseline path")
+        .exists());
+    assert!(!inv.yazi.managed);
+    assert!(!inv.yazi.installed_package);
+    assert!(!inv.yazi.repo_managed);
+}
+
+#[test]
+fn github_tools_removes_gh_and_act_individually_and_on_module_disable() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let gh_mod = module_by_id(ModuleId::GithubTools);
+
+    let act_path = tmp.path().join("usr/local/bin/act");
+    fs::create_dir_all(act_path.parent().expect("parent")).expect("mkdir bin");
+    let gh_installed = std::rc::Rc::new(RefCell::new(false));
+    let probe_gh = gh_installed.clone();
+    let apt_gh = gh_installed.clone();
+    let act_path_run = act_path.clone();
+
+    let sys = FakeSystem::new(&["apt-get", "dpkg", "dpkg-query", "gpg", "bash", "gh", "act"])
+        .with_probe(move |prog, args| match (prog, args.first().copied()) {
+            ("dpkg-query", _) => {
+                let pkg = args.last().copied().unwrap_or("");
+                let fmt = args.get(1).copied().unwrap_or("");
+                if pkg == "gh" && !*probe_gh.borrow() {
+                    return fail_out(1, "not installed");
+                }
+                if fmt.contains("Version") {
+                    ok_out("install ok installed\t2.60.0\n")
+                } else {
+                    ok_out("install ok installed")
+                }
+            }
+            ("apt-get", Some("-s")) => ok_out("Remv gh [2.60.0]\n"),
+            ("gh", Some("--version")) => ok_out("gh version 2.60.0\n"),
+            ("act", Some("--version")) => ok_out("act version 0.2.68\n"),
+            _ => ok_out(""),
+        })
+        .with_run(move |prog, _| {
+            if prog == "bash" {
+                fs::write(&act_path_run, b"act-bin").expect("write act");
+            }
+            ok_out("")
+        })
+        .with_apt(move |args| {
+            if args.first() == Some(&"install") && args.contains(&"gh") {
+                *apt_gh.borrow_mut() = true;
+            } else if matches!(args.first(), Some(&"remove" | &"purge")) && args.contains(&"gh") {
+                *apt_gh.borrow_mut() = false;
+            }
+            ok_out("")
+        })
+        .with_download(|url, dest| match url {
+            "https://cli.github.com/packages/githubcli-archive-keyring.gpg" => {
+                fs::write(dest, b"FAKE-GH-KEY").expect("write gh key");
+                Ok(())
+            }
+            "https://raw.githubusercontent.com/nektos/act/master/install.sh" => {
+                fs::write(dest, b"#!/usr/bin/env bash\n").expect("write act script");
+                Ok(())
+            }
+            other => panic!("unexpected download url: {other}"),
+        });
+
+    let cfg_both = load_and_validate(
+        r#"
+github_tools:
+  enabled: true
+  gh: true
+  act: true
+"#,
+    )
+    .expect("cfg");
+    let mut inv = Inventory::default();
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    {
+        let mut ctx = make_ctx(
+            &cfg_both,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            gh_mod.apply(&mut ctx).expect("apply both"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(inv.github_tools.managed);
+    assert!(inv.github_tools.gh_managed);
+    assert!(inv.github_tools.gh_installed_package);
+    assert!(inv.github_tools.act_managed);
+    assert_eq!(
+        inv.github_tools.act_path.as_deref(),
+        Some("/usr/local/bin/act")
+    );
+    assert!(act_path.is_file());
+
+    let list_path = tmp.path().join("etc/apt/sources.list.d/github-cli.list");
+    let keyring_path = tmp
+        .path()
+        .join("usr/share/keyrings/githubcli-archive-keyring.gpg");
+    assert!(list_path.is_file());
+    assert!(keyring_path.is_file());
+
+    // gh: true -> false: inspect/plan/verify detect dropped gh before apply removes only gh.
+    let cfg_act_only = load_and_validate(
+        r#"
+github_tools:
+  enabled: true
+  gh: false
+  act: true
+"#,
+    )
+    .expect("cfg");
+    {
+        let mut rec_ro = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                ..ReconcileOptions::default()
+            },
+        );
+        let mut ctx = make_ctx(
+            &cfg_act_only,
+            &layout,
+            &state,
+            &mut rec_ro,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                dry_run: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        gh_mod.inspect(&mut ctx).expect("inspect dropped gh");
+        assert!(ctx.reconciler.rows().iter().any(|r| {
+            r.state == ResourceState::Pending && r.expected == "absent" && r.observed == "present"
+        }));
+        let plan = gh_mod.plan(&mut ctx).expect("plan dropped gh");
+        assert!(plan
+            .iter()
+            .any(|l| l.starts_with("- Remove") && l.contains("gh")));
+        assert!(!gh_mod
+            .verify(&mut ctx)
+            .expect("verify fails for dropped gh"));
+    }
+    {
+        let mut rec2 = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_act_only,
+            &layout,
+            &state,
+            &mut rec2,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                no_upgrade: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            gh_mod.apply(&mut ctx).expect("apply drop gh"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(!*gh_installed.borrow());
+    assert!(!list_path.exists());
+    assert!(!keyring_path.exists());
+    assert!(!rec
+        .baseline_path("github_tools.repository")
+        .expect("path")
+        .exists());
+    assert!(!inv.github_tools.gh_managed);
+    assert!(!inv.github_tools.gh_installed_package);
+    assert!(inv.github_tools.act_managed);
+    assert!(inv.github_tools.managed);
+    assert!(
+        act_path.is_file(),
+        "act must stay intact when only gh disabled"
+    );
+
+    // act: true -> false: verify fails while binary exists, then apply removes /usr/local/bin/act.
+    let cfg_none = load_and_validate(
+        r#"
+github_tools:
+  enabled: true
+  gh: false
+  act: false
+"#,
+    )
+    .expect("cfg");
+    {
+        let mut rec_ro = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                ..ReconcileOptions::default()
+            },
+        );
+        let mut ctx = make_ctx(
+            &cfg_none,
+            &layout,
+            &state,
+            &mut rec_ro,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                dry_run: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert!(!gh_mod
+            .verify(&mut ctx)
+            .expect("verify fails for dropped act"));
+    }
+    {
+        let mut rec3 = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_none,
+            &layout,
+            &state,
+            &mut rec3,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            gh_mod.apply(&mut ctx).expect("apply drop act"),
+            ModuleOutcome::Ok
+        );
+        assert_eq!(ctx.tally.removed, 1);
+    }
+    assert!(!act_path.exists());
+    assert!(!inv.github_tools.act_managed);
+    assert!(!inv.github_tools.managed);
+
+    // Whole-module disable cleans up both gh and act and passes verify_absent.
+    fs::write(&act_path, b"act-bin").expect("recreate act");
+    inv.github_tools.managed = true;
+    inv.github_tools.act_managed = true;
+    inv.github_tools.act_path = Some("/usr/local/bin/act".to_string());
+    let cfg_off = load_and_validate("github_tools:\n  enabled: false\n").expect("cfg");
+    {
+        let mut rec4 = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec4,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert!(!gh_mod
+            .verify_absent(&mut ctx)
+            .expect("absent false before remove"));
+        assert_eq!(
+            gh_mod.remove(&mut ctx).expect("module remove"),
+            ModuleOutcome::Ok
+        );
+        assert!(gh_mod
+            .verify_absent(&mut ctx)
+            .expect("absent true after remove"));
+    }
+    assert!(!act_path.exists());
+    assert!(!inv.github_tools.managed);
 }

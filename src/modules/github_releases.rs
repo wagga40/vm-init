@@ -1,13 +1,21 @@
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::Result;
 use tempfile::{tempdir, Builder};
 
-use crate::config::{GenericRelease, ModuleId};
+use crate::config::{Config, GenericRelease, ModuleId};
 use crate::events::LogLevel;
 use crate::forge::{sha256_file, ChecksumOutcome, ForgeClient};
-use crate::modules::{require_commands, Module, ModuleCtx, ModuleError, ModuleOutcome};
+use crate::inventory::{ManagedReleaseItem, ReleaseInstallKind};
+use crate::modules::{
+    apt_is_installed, apt_remove_packages, protected_apt_packages, require_commands, Module,
+    ModuleCtx, ModuleError, ModuleOutcome,
+};
+use crate::reconcile::ResourceState;
 
 pub const DEFAULT_GITHUB_URL: &str = "https://github.com";
 
@@ -31,7 +39,9 @@ impl Module for GithubReleasesModule {
         "Install prebuilt binaries from GitHub and Forgejo releases"
     }
 
-    fn inspect(&self, _ctx: &mut ModuleCtx<'_>) -> Result<()> {
+    fn inspect(&self, ctx: &mut ModuleCtx<'_>) -> Result<()> {
+        let desired = desired_release_keys(ctx.config);
+        inspect_dropped_items(ctx, &desired);
         Ok(())
     }
 
@@ -55,14 +65,16 @@ impl Module for GithubReleasesModule {
                 items.push(format!("{binary} (custom: {key})"));
             }
         }
-        if items.is_empty() {
-            Ok(vec!["No release binaries configured".to_string()])
-        } else {
-            Ok(vec![format!(
-                "Configured release binaries: {}",
-                items.join(", ")
-            )])
+        let desired = desired_release_keys(ctx.config);
+        let dropped_lines = dropped_plan_lines(ctx, &desired);
+        let mut lines = Vec::new();
+        if !items.is_empty() {
+            lines.push(format!("Configured release binaries: {}", items.join(", ")));
+        } else if dropped_lines.is_empty() {
+            lines.push("No release binaries configured".to_string());
         }
+        lines.extend(dropped_lines);
+        Ok(lines)
     }
 
     fn apply(&self, ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome> {
@@ -104,6 +116,10 @@ impl Module for GithubReleasesModule {
             }
         }
 
+        let desired = desired_release_keys(ctx.config);
+        let stale = stale_release_keys(ctx, &desired);
+        let mut ok = true;
+
         if !missing.is_empty() {
             ctx.emit_log(
                 Some(ModuleId::GithubReleases),
@@ -114,6 +130,21 @@ impl Module for GithubReleasesModule {
                     missing.join(" ")
                 ),
             );
+            ok = false;
+        }
+        if !stale.is_empty() {
+            ctx.emit_log(
+                Some(ModuleId::GithubReleases),
+                LogLevel::Fail,
+                format!(
+                    "{} dropped release item(s) still present: {}",
+                    stale.len(),
+                    stale.join(" ")
+                ),
+            );
+            ok = false;
+        }
+        if !ok {
             return Ok(false);
         }
 
@@ -130,6 +161,68 @@ impl Module for GithubReleasesModule {
             Some(ModuleId::GithubReleases),
             LogLevel::Ok,
             format!("{present} release binary/binaries on PATH"),
+        );
+        Ok(true)
+    }
+
+    fn inspect_remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<()> {
+        let desired = BTreeSet::new();
+        inspect_dropped_items(ctx, &desired);
+        Ok(())
+    }
+
+    fn plan_remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
+        let desired = BTreeSet::new();
+        let mut lines = dropped_plan_lines(ctx, &desired);
+        if lines.is_empty() {
+            lines.push("No tracked GitHub release items to remove".to_string());
+        }
+        Ok(lines)
+    }
+
+    fn remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome> {
+        let note_start = ctx.notes.len();
+        let keys: Vec<String> = ctx
+            .inventory
+            .github_releases
+            .items
+            .keys()
+            .cloned()
+            .collect();
+        let res = remove_release_items(ctx, &keys);
+        ctx.inventory.github_releases.managed = !ctx.inventory.github_releases.items.is_empty();
+        res?;
+        Ok(ctx.outcome_since(ModuleId::GithubReleases, note_start))
+    }
+
+    fn verify_absent(&self, ctx: &mut ModuleCtx<'_>) -> Result<bool> {
+        let has_deb = ctx
+            .inventory
+            .github_releases
+            .items
+            .values()
+            .any(|item| matches!(item.kind, ReleaseInstallKind::Deb { .. }));
+        if has_deb {
+            require_commands(ctx, ModuleId::GithubReleases, &["dpkg-query"])?;
+        }
+        let desired = BTreeSet::new();
+        let stale = stale_release_keys(ctx, &desired);
+        if !stale.is_empty() {
+            ctx.emit_log(
+                Some(ModuleId::GithubReleases),
+                LogLevel::Fail,
+                format!(
+                    "{} tracked release item(s) still present: {}",
+                    stale.len(),
+                    stale.join(" ")
+                ),
+            );
+            return Ok(false);
+        }
+        ctx.emit_log(
+            Some(ModuleId::GithubReleases),
+            LogLevel::Ok,
+            "All tracked GitHub release items absent",
         );
         Ok(true)
     }
@@ -296,11 +389,17 @@ pub fn apply_with_github_base(
     default_forge_url: &str,
 ) -> Result<ModuleOutcome> {
     let note_start = ctx.notes.len();
-    require_commands(ctx, ModuleId::GithubReleases, &["dpkg"])?;
-
-    let mut first_err: Option<anyhow::Error> = None;
     let generic_entries = ctx.config.github_releases.generic.clone();
     let custom_map = ctx.config.github_releases.custom.clone();
+    let has_installs = !generic_entries.is_empty()
+        || CUSTOM_BINARIES
+            .iter()
+            .any(|&(key, _)| custom_map.get(key).copied().unwrap_or(false));
+    if has_installs {
+        require_commands(ctx, ModuleId::GithubReleases, &["dpkg"])?;
+    }
+
+    let mut first_err: Option<anyhow::Error> = None;
 
     for entry in &generic_entries {
         if let Err(err) = install_generic_entry(ctx, entry, default_forge_url) {
@@ -330,10 +429,196 @@ pub fn apply_with_github_base(
         }
     }
 
+    let desired = desired_release_keys(ctx.config);
+    let dropped: Vec<String> = ctx
+        .inventory
+        .github_releases
+        .items
+        .keys()
+        .filter(|key| !desired.contains(*key))
+        .cloned()
+        .collect();
+    if !dropped.is_empty() {
+        if let Err(err) = remove_release_items(ctx, &dropped) {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    }
+
+    ctx.inventory.github_releases.managed = !ctx.inventory.github_releases.items.is_empty();
+
     if let Some(err) = first_err {
         return Err(err);
     }
     Ok(ctx.outcome_since(ModuleId::GithubReleases, note_start))
+}
+
+fn desired_release_keys(config: &Config) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    for entry in &config.github_releases.generic {
+        if !entry.binary.is_empty() {
+            keys.insert(entry.binary.clone());
+        }
+    }
+    for &(key, binary) in &CUSTOM_BINARIES {
+        if config
+            .github_releases
+            .custom
+            .get(key)
+            .copied()
+            .unwrap_or(false)
+        {
+            keys.insert(binary.to_string());
+        }
+    }
+    keys
+}
+
+fn record_release_inventory(
+    ctx: &mut ModuleCtx<'_>,
+    key: &str,
+    kind: ReleaseInstallKind,
+    source: &str,
+) {
+    ctx.inventory.github_releases.items.insert(
+        key.to_string(),
+        ManagedReleaseItem {
+            kind,
+            source: source.to_string(),
+        },
+    );
+    ctx.inventory.github_releases.managed = true;
+}
+
+fn record_release_if_state_present(
+    ctx: &mut ModuleCtx<'_>,
+    key: &str,
+    kind: ReleaseInstallKind,
+    source: &str,
+) {
+    if ctx.state.get(&format!("github_release.{key}")).is_some() {
+        record_release_inventory(ctx, key, kind, source);
+    }
+}
+
+fn release_item_present(ctx: &ModuleCtx<'_>, item: &ManagedReleaseItem) -> bool {
+    match &item.kind {
+        ReleaseInstallKind::Binary { path } => fs::symlink_metadata(ctx.system_path(path)).is_ok(),
+        ReleaseInstallKind::Deb { package } => {
+            ctx.runner.is_installed("dpkg-query")
+                && apt_is_installed(ctx.runner, package).unwrap_or(false)
+        }
+    }
+}
+
+fn stale_release_keys(ctx: &ModuleCtx<'_>, desired: &BTreeSet<String>) -> Vec<String> {
+    ctx.inventory
+        .github_releases
+        .items
+        .iter()
+        .filter(|(key, item)| !desired.contains(*key) && release_item_present(ctx, item))
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+fn inspect_dropped_items(ctx: &mut ModuleCtx<'_>, desired: &BTreeSet<String>) {
+    for key in stale_release_keys(ctx, desired) {
+        ctx.reconciler.report(
+            ModuleId::GithubReleases,
+            &format!("github_release.{key}"),
+            None,
+            ResourceState::Pending,
+            "absent",
+            "present",
+            "pending removal",
+            false,
+        );
+    }
+}
+
+fn dropped_plan_lines(ctx: &ModuleCtx<'_>, desired: &BTreeSet<String>) -> Vec<String> {
+    let deb_verb = if ctx.flags.purge { "Purge" } else { "Remove" };
+    let mut lines = Vec::new();
+    for (key, item) in &ctx.inventory.github_releases.items {
+        if desired.contains(key) {
+            continue;
+        }
+        match &item.kind {
+            ReleaseInstallKind::Binary { path } => {
+                lines.push(format!("- Remove binary: {key} ({path})"));
+            }
+            ReleaseInstallKind::Deb { package } => {
+                lines.push(format!("- {deb_verb} package: {key} ({package})"));
+            }
+        }
+    }
+    lines
+}
+
+fn remove_release_items(ctx: &mut ModuleCtx<'_>, keys: &[String]) -> Result<()> {
+    let protected = protected_apt_packages(ctx.config);
+    let mut first_err: Option<anyhow::Error> = None;
+
+    for key in keys {
+        let Some(item) = ctx.inventory.github_releases.items.get(key).cloned() else {
+            continue;
+        };
+        let result: Result<bool> = match &item.kind {
+            ReleaseInstallKind::Binary { path } => {
+                let full_path = ctx.system_path(path);
+                match fs::remove_file(&full_path) {
+                    Ok(()) => {
+                        ctx.record_removed(ModuleId::GithubReleases, key, None);
+                        Ok(true)
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => Ok(true),
+                    Err(source) => Err(ModuleError::Io {
+                        path: full_path,
+                        source,
+                    }
+                    .into()),
+                }
+            }
+            ReleaseInstallKind::Deb { package } => {
+                match require_commands(ctx, ModuleId::GithubReleases, &["apt-get", "dpkg-query"]) {
+                    Ok(()) => apt_remove_packages(
+                        ctx,
+                        ModuleId::GithubReleases,
+                        std::slice::from_ref(package),
+                        &protected,
+                    )
+                    .map(|report| {
+                        report.protected_blocked.is_empty() && report.cascade_blocked.is_empty()
+                    }),
+                    Err(err) => Err(err),
+                }
+            }
+        };
+
+        match result {
+            Ok(true) => {
+                // Persist removal per item immediately so a later failure cannot lose progress.
+                ctx.inventory.github_releases.items.remove(key);
+                if let Err(err) = ctx.state.remove(&format!("github_release.{key}")) {
+                    if first_err.is_none() {
+                        first_err = Some(err.into());
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 fn release_skip_installed(ctx: &ModuleCtx<'_>, binary: &str) -> bool {
@@ -536,6 +821,14 @@ fn install_generic_entry(
         format!("{} from {}", entry.binary, entry.repo),
     );
     if release_skip_installed(ctx, &entry.binary) {
+        record_release_if_state_present(
+            ctx,
+            &entry.binary,
+            ReleaseInstallKind::Binary {
+                path: format!("/usr/local/bin/{}", entry.binary),
+            },
+            "generic",
+        );
         return Ok(());
     }
 
@@ -544,6 +837,14 @@ fn install_generic_entry(
     let tag = fetch_latest_tag(ctx, forge, forge_url, &entry.repo)?;
     let action = decide_for_binary(ctx, &entry.binary, &tag);
     if let ReleaseAction::Current { tag: current } = action {
+        record_release_if_state_present(
+            ctx,
+            &entry.binary,
+            ReleaseInstallKind::Binary {
+                path: format!("/usr/local/bin/{}", entry.binary),
+            },
+            "generic",
+        );
         ctx.record_current(ModuleId::GithubReleases, &entry.binary, Some(&current));
         return Ok(());
     }
@@ -606,12 +907,28 @@ fn install_generic_entry(
 
     ctx.state
         .set(&format!("github_release.{}", entry.binary), &tag)?;
+    record_release_inventory(
+        ctx,
+        &entry.binary,
+        ReleaseInstallKind::Binary {
+            path: format!("/usr/local/bin/{}", entry.binary),
+        },
+        "generic",
+    );
     record_release_outcome(ctx, &entry.binary, &action, &tag);
     Ok(())
 }
 
 fn install_bandwhich(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
     if release_skip_installed(ctx, "bandwhich") {
+        record_release_if_state_present(
+            ctx,
+            "bandwhich",
+            ReleaseInstallKind::Binary {
+                path: "/usr/local/bin/bandwhich".to_string(),
+            },
+            "custom:bandwhich",
+        );
         return Ok(());
     }
     ctx.emit_step(Some(ModuleId::GithubReleases), "bandwhich");
@@ -621,6 +938,14 @@ fn install_bandwhich(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
     let tag = fetch_latest_tag(ctx, forge, forge_url, repo)?;
     let action = decide_for_binary(ctx, "bandwhich", &tag);
     if let ReleaseAction::Current { tag: current } = action {
+        record_release_if_state_present(
+            ctx,
+            "bandwhich",
+            ReleaseInstallKind::Binary {
+                path: "/usr/local/bin/bandwhich".to_string(),
+            },
+            "custom:bandwhich",
+        );
         ctx.record_current(ModuleId::GithubReleases, "bandwhich", Some(&current));
         return Ok(());
     }
@@ -672,12 +997,28 @@ fn install_bandwhich(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
         })?;
 
     ctx.state.set("github_release.bandwhich", &tag)?;
+    record_release_inventory(
+        ctx,
+        "bandwhich",
+        ReleaseInstallKind::Binary {
+            path: "/usr/local/bin/bandwhich".to_string(),
+        },
+        "custom:bandwhich",
+    );
     record_release_outcome(ctx, "bandwhich", &action, &tag);
     Ok(())
 }
 
 fn install_vortix(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
     if release_skip_installed(ctx, "vortix") {
+        record_release_if_state_present(
+            ctx,
+            "vortix",
+            ReleaseInstallKind::Binary {
+                path: "/usr/local/bin/vortix".to_string(),
+            },
+            "custom:vortix",
+        );
         return Ok(());
     }
     ctx.emit_step(Some(ModuleId::GithubReleases), "vortix");
@@ -687,6 +1028,14 @@ fn install_vortix(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
     let tag = fetch_latest_tag(ctx, forge, forge_url, repo)?;
     let action = decide_for_binary(ctx, "vortix", &tag);
     if let ReleaseAction::Current { tag: current } = action {
+        record_release_if_state_present(
+            ctx,
+            "vortix",
+            ReleaseInstallKind::Binary {
+                path: "/usr/local/bin/vortix".to_string(),
+            },
+            "custom:vortix",
+        );
         ctx.record_current(ModuleId::GithubReleases, "vortix", Some(&current));
         return Ok(());
     }
@@ -747,12 +1096,28 @@ fn install_vortix(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
     }
 
     ctx.state.set("github_release.vortix", &tag)?;
+    record_release_inventory(
+        ctx,
+        "vortix",
+        ReleaseInstallKind::Binary {
+            path: "/usr/local/bin/vortix".to_string(),
+        },
+        "custom:vortix",
+    );
     record_release_outcome(ctx, "vortix", &action, &tag);
     Ok(())
 }
 
 fn install_somo(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
     if release_skip_installed(ctx, "somo") {
+        record_release_if_state_present(
+            ctx,
+            "somo",
+            ReleaseInstallKind::Deb {
+                package: "somo".to_string(),
+            },
+            "custom:somo",
+        );
         return Ok(());
     }
     let sys_arch = ctx.runner.dpkg_arch()?;
@@ -809,6 +1174,14 @@ fn install_somo(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
 
     let action = decide_for_binary(ctx, "somo", &tag);
     if let ReleaseAction::Current { tag: current } = action {
+        record_release_if_state_present(
+            ctx,
+            "somo",
+            ReleaseInstallKind::Deb {
+                package: "somo".to_string(),
+            },
+            "custom:somo",
+        );
         ctx.record_current(ModuleId::GithubReleases, "somo", Some(&current));
         return Ok(());
     }
@@ -838,6 +1211,14 @@ fn install_somo(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
     install_dpkg_deb(ctx, deb_tmp.path(), "somo")?;
 
     ctx.state.set("github_release.somo", &tag)?;
+    record_release_inventory(
+        ctx,
+        "somo",
+        ReleaseInstallKind::Deb {
+            package: "somo".to_string(),
+        },
+        "custom:somo",
+    );
     record_release_outcome(ctx, "somo", &action, &tag);
     Ok(())
 }
@@ -845,6 +1226,14 @@ fn install_somo(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
 fn install_systemd_manager_tui(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
     let binary = "systemd-manager-tui";
     if release_skip_installed(ctx, binary) {
+        record_release_if_state_present(
+            ctx,
+            binary,
+            ReleaseInstallKind::Deb {
+                package: "systemd-manager-tui".to_string(),
+            },
+            "custom:systemd_manager_tui",
+        );
         return Ok(());
     }
     let sys_arch = ctx.runner.dpkg_arch()?;
@@ -863,6 +1252,14 @@ fn install_systemd_manager_tui(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Resu
     let tag = fetch_latest_tag(ctx, forge, forge_url, repo)?;
     let action = decide_for_binary(ctx, binary, &tag);
     if let ReleaseAction::Current { tag: current } = action {
+        record_release_if_state_present(
+            ctx,
+            binary,
+            ReleaseInstallKind::Deb {
+                package: "systemd-manager-tui".to_string(),
+            },
+            "custom:systemd_manager_tui",
+        );
         ctx.record_current(ModuleId::GithubReleases, binary, Some(&current));
         return Ok(());
     }
@@ -893,12 +1290,28 @@ fn install_systemd_manager_tui(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Resu
     install_dpkg_deb(ctx, deb_tmp.path(), binary)?;
 
     ctx.state.set("github_release.systemd-manager-tui", &tag)?;
+    record_release_inventory(
+        ctx,
+        binary,
+        ReleaseInstallKind::Deb {
+            package: "systemd-manager-tui".to_string(),
+        },
+        "custom:systemd_manager_tui",
+    );
     record_release_outcome(ctx, binary, &action, &tag);
     Ok(())
 }
 
 fn install_bat(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
     if release_skip_installed(ctx, "bat") {
+        record_release_if_state_present(
+            ctx,
+            "bat",
+            ReleaseInstallKind::Binary {
+                path: "/usr/local/bin/bat".to_string(),
+            },
+            "custom:bat",
+        );
         return Ok(());
     }
     let sys_arch = ctx.runner.dpkg_arch()?;
@@ -921,6 +1334,14 @@ fn install_bat(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
     let tag = fetch_latest_tag(ctx, forge, forge_url, repo)?;
     let action = decide_for_binary(ctx, "bat", &tag);
     if let ReleaseAction::Current { tag: current } = action {
+        record_release_if_state_present(
+            ctx,
+            "bat",
+            ReleaseInstallKind::Binary {
+                path: "/usr/local/bin/bat".to_string(),
+            },
+            "custom:bat",
+        );
         ctx.record_current(ModuleId::GithubReleases, "bat", Some(&current));
         return Ok(());
     }
@@ -960,12 +1381,28 @@ fn install_bat(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
         })?;
 
     ctx.state.set("github_release.bat", &tag)?;
+    record_release_inventory(
+        ctx,
+        "bat",
+        ReleaseInstallKind::Binary {
+            path: "/usr/local/bin/bat".to_string(),
+        },
+        "custom:bat",
+    );
     record_release_outcome(ctx, "bat", &action, &tag);
     Ok(())
 }
 
 fn install_fresh(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
     if release_skip_installed(ctx, "fresh") {
+        record_release_if_state_present(
+            ctx,
+            "fresh",
+            ReleaseInstallKind::Deb {
+                package: "fresh-editor".to_string(),
+            },
+            "custom:fresh",
+        );
         return Ok(());
     }
     let sys_arch = ctx.runner.dpkg_arch()?;
@@ -984,6 +1421,14 @@ fn install_fresh(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
     let tag = fetch_latest_tag(ctx, forge, forge_url, repo)?;
     let action = decide_for_binary(ctx, "fresh", &tag);
     if let ReleaseAction::Current { tag: current } = action {
+        record_release_if_state_present(
+            ctx,
+            "fresh",
+            ReleaseInstallKind::Deb {
+                package: "fresh-editor".to_string(),
+            },
+            "custom:fresh",
+        );
         ctx.record_current(ModuleId::GithubReleases, "fresh", Some(&current));
         return Ok(());
     }
@@ -1014,6 +1459,14 @@ fn install_fresh(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
     install_dpkg_deb(ctx, deb_tmp.path(), "fresh")?;
 
     ctx.state.set("github_release.fresh", &tag)?;
+    record_release_inventory(
+        ctx,
+        "fresh",
+        ReleaseInstallKind::Deb {
+            package: "fresh-editor".to_string(),
+        },
+        "custom:fresh",
+    );
     record_release_outcome(ctx, "fresh", &action, &tag);
     Ok(())
 }

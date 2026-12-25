@@ -20,7 +20,7 @@ use vm_init::config::accounts::TargetAccount;
 use vm_init::config::{load_and_validate, Config, ModuleId, ShellConfig};
 use vm_init::events::{AppEvent, LogLevel, NoteKind};
 use vm_init::forge::{ForgeClient, ForgeKind};
-use vm_init::inventory::Inventory;
+use vm_init::inventory::{Inventory, ManagedReleaseItem, ReleaseInstallKind};
 use vm_init::layout::Layout;
 use vm_init::modules::github_releases::{
     apply_with_github_base, decide_release_action, render_asset_name, version_lt,
@@ -30,7 +30,9 @@ use vm_init::modules::shell::{
     apply_with_fisher_url, fish_plugin_fingerprint, render_shell_config, ShellModule,
 };
 use vm_init::modules::{registry, Module, ModuleCtx, ModuleFlags, ModuleOutcome};
-use vm_init::reconcile::{CmdExec, CmdOutput, ReconcileError, ReconcileOptions, Reconciler};
+use vm_init::reconcile::{
+    CmdExec, CmdOutput, ReconcileError, ReconcileOptions, Reconciler, ResourceState,
+};
 use vm_init::runtime::{Cancellation, CommandRunner, EnvConfig, Redactor, RuntimeError};
 use vm_init::state::StateStore;
 
@@ -104,6 +106,14 @@ impl FakeSystem {
         f: impl Fn(&TargetAccount, &str, &[&str]) -> Result<CmdOutput, RuntimeError> + 'static,
     ) -> Self {
         self.run_as_user_fn = Box::new(f);
+        self
+    }
+
+    fn with_apt(
+        mut self,
+        f: impl Fn(&[&str]) -> Result<CmdOutput, RuntimeError> + 'static,
+    ) -> Self {
+        self.apt_fn = Box::new(f);
         self
     }
 
@@ -2020,4 +2030,184 @@ github_releases:
         );
     }
     assert_eq!(somo_deb_hits.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn github_releases_removes_binary_and_deb_items_and_persists_partial_progress_on_error() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_dir.join("state"));
+
+    let bat_path = tmp.path().join("usr/local/bin/bat");
+    fs::create_dir_all(bat_path.parent().expect("parent")).expect("mkdir bin");
+    fs::write(&bat_path, b"bat-binary").expect("write bat");
+
+    let mut inv = Inventory::default();
+    inv.github_releases.managed = true;
+    inv.github_releases.items.insert(
+        "bat".to_string(),
+        ManagedReleaseItem {
+            kind: ReleaseInstallKind::Binary {
+                path: "/usr/local/bin/bat".to_string(),
+            },
+            source: "custom:bat".to_string(),
+        },
+    );
+    inv.github_releases.items.insert(
+        "somo".to_string(),
+        ManagedReleaseItem {
+            kind: ReleaseInstallKind::Deb {
+                package: "somo".to_string(),
+            },
+            source: "custom:somo".to_string(),
+        },
+    );
+    state.set("github_release.bat", "v0.25.0").expect("set bat");
+    state
+        .set("github_release.somo", "v1.1.0")
+        .expect("set somo");
+
+    let somo_installed = Arc::new(AtomicBool::new(true));
+    let fail_somo = Arc::new(AtomicBool::new(true));
+    let probe_somo = somo_installed.clone();
+    let apt_somo = somo_installed.clone();
+    let apt_fail = fail_somo.clone();
+
+    let sys = FakeSystem::new(&["apt-get", "dpkg-query"])
+        .with_probe(move |prog, args| match prog {
+            "dpkg-query" => {
+                let pkg = args.last().copied().unwrap_or("");
+                if pkg == "somo" && probe_somo.load(Ordering::Acquire) {
+                    ok_out("install ok installed")
+                } else {
+                    fail_out(1, "not installed")
+                }
+            }
+            "apt-get" if args.first() == Some(&"-s") => ok_out("Remv somo [1.1.0]\n"),
+            _ => ok_out(""),
+        })
+        .with_apt(move |args| {
+            if matches!(args.first(), Some(&"remove" | &"purge")) && args.contains(&"somo") {
+                if apt_fail.load(Ordering::Acquire) {
+                    return fail_out(100, "E: dpkg lock unavailable");
+                }
+                apt_somo.store(false, Ordering::Release);
+            }
+            ok_out("")
+        });
+
+    let cfg_off = load_and_validate("github_releases:\n  enabled: false\n").expect("cfg");
+    let cfg_enabled_empty = load_and_validate("github_releases:\n  enabled: true\n").expect("cfg");
+
+    // Forward inspect/plan/verify surface both dropped items while enabled.
+    {
+        let mut rec_ro = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                ..ReconcileOptions::default()
+            },
+        );
+        let mut ctx = make_ctx(
+            &cfg_enabled_empty,
+            &layout,
+            &state,
+            &mut rec_ro,
+            &mut inv,
+            &sys,
+            None,
+            &[],
+            ModuleFlags {
+                dry_run: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        GithubReleasesModule
+            .inspect(&mut ctx)
+            .expect("inspect dropped releases");
+        assert!(ctx.reconciler.rows().iter().any(|r| {
+            r.state == ResourceState::Pending
+                && r.expected == "absent"
+                && r.observed == "present"
+                && r.resource.contains("bat")
+        }));
+        assert!(ctx.reconciler.rows().iter().any(|r| {
+            r.state == ResourceState::Pending
+                && r.expected == "absent"
+                && r.observed == "present"
+                && r.resource.contains("somo")
+        }));
+        let plan = GithubReleasesModule.plan(&mut ctx).expect("plan");
+        assert!(plan
+            .iter()
+            .any(|l| l.starts_with("- Remove") && l.contains("bat")));
+        assert!(plan
+            .iter()
+            .any(|l| l.starts_with("- Remove") && l.contains("somo")));
+        assert!(!GithubReleasesModule.verify(&mut ctx).expect("verify fails"));
+    }
+
+    // Review Focus #1: apt-get remove for "somo" fails after "bat" binary was already deleted ->
+    // "bat" is gone from inventory and StateStore, while "somo" remains in both.
+    {
+        let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            None,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let err = GithubReleasesModule
+            .remove(&mut ctx)
+            .expect_err("somo failure must error");
+        assert!(err.to_string().contains("dpkg lock unavailable"));
+        assert!(!GithubReleasesModule
+            .verify_absent(&mut ctx)
+            .expect("somo still installed"));
+    }
+    assert!(!bat_path.exists());
+    assert!(!inv.github_releases.items.contains_key("bat"));
+    assert_eq!(state.get("github_release.bat"), None);
+    assert!(inv.github_releases.items.contains_key("somo"));
+    assert_eq!(state.get("github_release.somo").as_deref(), Some("v1.1.0"));
+    assert!(inv.github_releases.managed);
+
+    // Retry with succeeding apt-get -> removes "somo", clears state key, verify_absent returns true.
+    fail_somo.store(false, Ordering::Release);
+    {
+        let mut rec2 = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec2,
+            &mut inv,
+            &sys,
+            None,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            GithubReleasesModule.remove(&mut ctx).expect("retry remove"),
+            ModuleOutcome::Ok
+        );
+        assert!(GithubReleasesModule
+            .verify_absent(&mut ctx)
+            .expect("verify_absent true"));
+    }
+    assert!(!somo_installed.load(Ordering::Acquire));
+    assert!(inv.github_releases.items.is_empty());
+    assert_eq!(state.get("github_release.somo"), None);
+    assert!(!inv.github_releases.managed);
 }

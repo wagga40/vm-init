@@ -1,3 +1,6 @@
+use std::fs;
+use std::io::ErrorKind;
+
 use anyhow::Result;
 use tempfile::NamedTempFile;
 
@@ -5,11 +8,14 @@ use crate::config::ModuleId;
 use crate::events::LogLevel;
 use crate::forge::sha256_file;
 use crate::modules::{
-    apt_install_with_report, ensure_apt_packages, require_commands, Module, ModuleCtx, ModuleError,
+    apt_install_with_report, apt_installed_version, apt_is_installed, apt_remove_packages,
+    ensure_apt_packages, protected_apt_packages, require_commands, Module, ModuleCtx, ModuleError,
     ModuleOutcome,
 };
-use crate::reconcile::repository::{RepositoryMode, RepositorySpec};
-use crate::reconcile::{ReconcileAction, ReconcileError};
+use crate::reconcile::repository::{
+    remove_repository, RepositoryMode, RepositoryRemoveSpec, RepositorySpec,
+};
+use crate::reconcile::{ReconcileAction, ReconcileError, ResourceState};
 
 pub(crate) const GH_PREREQS: [&str; 3] = ["ca-certificates", "curl", "gnupg"];
 const GH_LIST_PATH: &str = "/etc/apt/sources.list.d/github-cli.list";
@@ -30,20 +36,32 @@ impl Module for GithubToolsModule {
     }
 
     fn inspect(&self, ctx: &mut ModuleCtx<'_>) -> Result<()> {
-        if !ctx.config.github_tools.gh {
-            return Ok(());
+        if ctx.config.github_tools.gh {
+            match gh_repository(ctx, RepositoryMode::Inspect) {
+                Ok(_) | Err(ReconcileError::Drift { .. }) => {}
+                Err(err) => return Err(err.into()),
+            }
+        } else if ctx.inventory.github_tools.gh_managed {
+            inspect_dropped_gh(ctx)?;
         }
-        match gh_repository(ctx, RepositoryMode::Inspect) {
-            Ok(_) | Err(ReconcileError::Drift { .. }) => Ok(()),
-            Err(err) => Err(err.into()),
+        if !ctx.config.github_tools.act && ctx.inventory.github_tools.act_managed {
+            inspect_dropped_act(ctx);
         }
+        Ok(())
     }
 
     fn plan(&self, ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
-        Ok(vec![format!(
+        let mut lines = vec![format!(
             "Selected software: gh={}, act={}",
             ctx.config.github_tools.gh, ctx.config.github_tools.act
-        )])
+        )];
+        if !ctx.config.github_tools.gh && ctx.inventory.github_tools.gh_managed {
+            lines.extend(gh_remove_plan_lines(ctx));
+        }
+        if !ctx.config.github_tools.act && ctx.inventory.github_tools.act_managed {
+            lines.push(act_remove_plan_line(ctx));
+        }
+        Ok(lines)
     }
 
     fn apply(&self, ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome> {
@@ -56,14 +74,29 @@ impl Module for GithubToolsModule {
                 Ok(drifted) => gh_drifted = drifted,
                 Err(err) => first_err = Some(err),
             }
+        } else if ctx.inventory.github_tools.gh_managed {
+            match remove_gh(ctx) {
+                Ok(drifted) => gh_drifted = drifted,
+                Err(err) => first_err = Some(err),
+            }
         }
+
         if ctx.config.github_tools.act {
             if let Err(err) = install_act(ctx) {
                 if first_err.is_none() {
                     first_err = Some(err);
                 }
             }
+        } else if ctx.inventory.github_tools.act_managed {
+            if let Err(err) = remove_act(ctx) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
+
+        ctx.inventory.github_tools.managed =
+            ctx.inventory.github_tools.gh_managed || ctx.inventory.github_tools.act_managed;
 
         if let Some(err) = first_err {
             return Err(err);
@@ -77,6 +110,8 @@ impl Module for GithubToolsModule {
     fn verify(&self, ctx: &mut ModuleCtx<'_>) -> Result<bool> {
         let gh_enabled = ctx.config.github_tools.gh;
         let act_enabled = ctx.config.github_tools.act;
+        let dropped_gh = !gh_enabled && ctx.inventory.github_tools.gh_managed;
+        let dropped_act = !act_enabled && ctx.inventory.github_tools.act_managed;
         let mut ok = true;
 
         if gh_enabled {
@@ -110,6 +145,8 @@ impl Module for GithubToolsModule {
                 );
                 ok = false;
             }
+        } else if dropped_gh && !verify_dropped_gh_absent(ctx, false)? {
+            ok = false;
         }
 
         if act_enabled {
@@ -127,9 +164,11 @@ impl Module for GithubToolsModule {
                 );
                 ok = false;
             }
+        } else if dropped_act && !verify_dropped_act_absent(ctx) {
+            ok = false;
         }
 
-        if !gh_enabled && !act_enabled {
+        if !gh_enabled && !act_enabled && !dropped_gh && !dropped_act {
             ctx.emit_log(
                 Some(ModuleId::GithubTools),
                 LogLevel::Skip,
@@ -137,6 +176,79 @@ impl Module for GithubToolsModule {
             );
         }
 
+        Ok(ok)
+    }
+
+    fn inspect_remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<()> {
+        if ctx.inventory.github_tools.gh_managed {
+            inspect_dropped_gh(ctx)?;
+        }
+        if ctx.inventory.github_tools.act_managed {
+            inspect_dropped_act(ctx);
+        }
+        Ok(())
+    }
+
+    fn plan_remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
+        let mut lines = Vec::new();
+        if ctx.inventory.github_tools.gh_managed {
+            lines.extend(gh_remove_plan_lines(ctx));
+        }
+        if ctx.inventory.github_tools.act_managed {
+            lines.push(act_remove_plan_line(ctx));
+        }
+        if lines.is_empty() {
+            lines.push("Nothing to remove for github_tools".to_string());
+        }
+        Ok(lines)
+    }
+
+    fn remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome> {
+        let note_start = ctx.notes.len();
+        let mut gh_drifted = false;
+        let mut first_err: Option<anyhow::Error> = None;
+
+        if ctx.inventory.github_tools.gh_managed {
+            match remove_gh(ctx) {
+                Ok(drifted) => gh_drifted = drifted,
+                Err(err) => first_err = Some(err),
+            }
+        }
+        if ctx.inventory.github_tools.act_managed {
+            if let Err(err) = remove_act(ctx) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+
+        ctx.inventory.github_tools.managed =
+            ctx.inventory.github_tools.gh_managed || ctx.inventory.github_tools.act_managed;
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        if gh_drifted {
+            return Ok(ModuleOutcome::Drift);
+        }
+        Ok(ctx.outcome_since(ModuleId::GithubTools, note_start))
+    }
+
+    fn verify_absent(&self, ctx: &mut ModuleCtx<'_>) -> Result<bool> {
+        let mut ok = true;
+        if ctx.inventory.github_tools.gh_managed && !verify_dropped_gh_absent(ctx, true)? {
+            ok = false;
+        }
+        if ctx.inventory.github_tools.act_managed && !verify_dropped_act_absent(ctx) {
+            ok = false;
+        }
+        if ok {
+            ctx.emit_log(
+                Some(ModuleId::GithubTools),
+                LogLevel::Ok,
+                "All tracked GitHub tools absent",
+            );
+        }
         Ok(ok)
     }
 }
@@ -164,6 +276,23 @@ fn gh_repository(
     ctx.reconcile_repository(&spec)
 }
 
+fn gh_remove_repository(
+    ctx: &mut ModuleCtx<'_>,
+    mode: RepositoryMode,
+) -> std::result::Result<ReconcileAction, ReconcileError> {
+    let list_path = ctx.system_path(GH_LIST_PATH);
+    let keyring_path = ctx.system_path(GH_KEYRING_PATH);
+    let legacy = ctx.is_legacy(ModuleId::GithubTools);
+    let spec = RepositoryRemoveSpec {
+        module: ModuleId::GithubTools,
+        list_path: &list_path,
+        keyring_path: &keyring_path,
+        legacy,
+        mode,
+    };
+    remove_repository(ctx.reconciler, ctx.runner.as_cmd_exec(), &spec)
+}
+
 fn install_gh(ctx: &mut ModuleCtx<'_>) -> Result<bool> {
     require_commands(ctx, ModuleId::GithubTools, &["apt-get", "dpkg"])?;
     ensure_apt_packages(ctx, &GH_PREREQS)?;
@@ -172,8 +301,162 @@ fn install_gh(ctx: &mut ModuleCtx<'_>) -> Result<bool> {
         Err(ReconcileError::Drift { .. }) => return Ok(true),
         Err(err) => return Err(err.into()),
     }
+    ctx.inventory.github_tools.gh_managed = true;
+    ctx.inventory.github_tools.managed = true;
+
+    let was_installed = apt_installed_version(ctx.runner, "gh")?.is_some();
     apt_install_with_report(ctx, ModuleId::GithubTools, "gh", "gh")?;
+    ctx.inventory.github_tools.gh_installed_package |= !was_installed;
     Ok(false)
+}
+
+fn act_rel_path(ctx: &ModuleCtx<'_>) -> String {
+    ctx.inventory
+        .github_tools
+        .act_path
+        .clone()
+        .unwrap_or_else(|| format!("{ACT_BIN_DIR}/act"))
+}
+
+fn gh_remove_plan_lines(ctx: &ModuleCtx<'_>) -> Vec<String> {
+    let mut lines = Vec::new();
+    let verb = if ctx.flags.purge { "Purge" } else { "Remove" };
+    if ctx.inventory.github_tools.gh_installed_package {
+        lines.push(format!("- {verb} package: gh"));
+    }
+    lines.push(format!(
+        "- Remove APT repository: {GH_LIST_PATH} and {GH_KEYRING_PATH}"
+    ));
+    lines
+}
+
+fn act_remove_plan_line(ctx: &ModuleCtx<'_>) -> String {
+    format!("- Remove binary: {}", act_rel_path(ctx))
+}
+
+fn inspect_dropped_gh(ctx: &mut ModuleCtx<'_>) -> Result<()> {
+    if ctx.inventory.github_tools.gh_installed_package
+        && ctx.runner.is_installed("dpkg-query")
+        && apt_is_installed(ctx.runner, "gh")?
+    {
+        ctx.reconciler.report(
+            ModuleId::GithubTools,
+            "github_tools.gh",
+            None,
+            ResourceState::Pending,
+            "absent",
+            "present",
+            "pending removal",
+            false,
+        );
+    }
+    match gh_remove_repository(ctx, RepositoryMode::Inspect) {
+        Ok(_) | Err(ReconcileError::Drift { .. }) => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn inspect_dropped_act(ctx: &mut ModuleCtx<'_>) {
+    let rel = act_rel_path(ctx);
+    if fs::symlink_metadata(ctx.system_path(&rel)).is_ok() {
+        ctx.reconciler.report(
+            ModuleId::GithubTools,
+            "github_tools.act",
+            None,
+            ResourceState::Pending,
+            "absent",
+            "present",
+            "pending removal",
+            false,
+        );
+    }
+}
+
+fn verify_dropped_gh_absent(ctx: &mut ModuleCtx<'_>, require_dpkg_query: bool) -> Result<bool> {
+    let mut ok = true;
+    if ctx.inventory.github_tools.gh_installed_package {
+        let check = if require_dpkg_query {
+            require_commands(ctx, ModuleId::GithubTools, &["dpkg-query"])?;
+            true
+        } else {
+            ctx.runner.is_installed("dpkg-query")
+        };
+        if check && apt_is_installed(ctx.runner, "gh")? {
+            ctx.emit_log(
+                Some(ModuleId::GithubTools),
+                LogLevel::Fail,
+                "gh package is still installed",
+            );
+            ok = false;
+        }
+    }
+    if fs::symlink_metadata(ctx.system_path(GH_LIST_PATH)).is_ok()
+        || fs::symlink_metadata(ctx.system_path(GH_KEYRING_PATH)).is_ok()
+    {
+        ctx.emit_log(
+            Some(ModuleId::GithubTools),
+            LogLevel::Fail,
+            "gh apt repository files are still present",
+        );
+        ok = false;
+    }
+    Ok(ok)
+}
+
+fn verify_dropped_act_absent(ctx: &ModuleCtx<'_>) -> bool {
+    let rel = act_rel_path(ctx);
+    if fs::symlink_metadata(ctx.system_path(&rel)).is_ok() {
+        ctx.emit_log(
+            Some(ModuleId::GithubTools),
+            LogLevel::Fail,
+            format!("{rel} is still present"),
+        );
+        false
+    } else {
+        true
+    }
+}
+
+fn remove_gh(ctx: &mut ModuleCtx<'_>) -> Result<bool> {
+    match gh_remove_repository(ctx, RepositoryMode::Inspect) {
+        Ok(_) => {}
+        Err(ReconcileError::Drift { .. }) => return Ok(true),
+        Err(err) => return Err(err.into()),
+    }
+
+    if ctx.inventory.github_tools.gh_installed_package {
+        require_commands(ctx, ModuleId::GithubTools, &["apt-get", "dpkg-query"])?;
+        let protected = protected_apt_packages(ctx.config);
+        let report =
+            apt_remove_packages(ctx, ModuleId::GithubTools, &["gh".to_string()], &protected)?;
+        if report.protected_blocked.is_empty() && report.cascade_blocked.is_empty() {
+            ctx.inventory.github_tools.gh_installed_package = false;
+        }
+    }
+
+    match gh_remove_repository(ctx, RepositoryMode::Apply) {
+        Ok(_) => {}
+        Err(ReconcileError::Drift { .. }) => return Ok(true),
+        Err(err) => return Err(err.into()),
+    }
+
+    if !ctx.inventory.github_tools.gh_installed_package {
+        ctx.inventory.github_tools.gh_managed = false;
+    }
+    Ok(false)
+}
+
+fn remove_act(ctx: &mut ModuleCtx<'_>) -> Result<()> {
+    let rel = act_rel_path(ctx);
+    let full = ctx.system_path(&rel);
+    match fs::remove_file(&full) {
+        Ok(()) => ctx.record_removed(ModuleId::GithubTools, "act", None),
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(source) => return Err(ModuleError::Io { path: full, source }.into()),
+    }
+    ctx.inventory.github_tools.act_managed = false;
+    ctx.inventory.github_tools.act_path = None;
+    Ok(())
 }
 
 /// `act --version` prints `"act version 0.2.68"`. `act` is a plain CLI so probing it is safe.
@@ -199,6 +482,9 @@ fn install_act(ctx: &mut ModuleCtx<'_>) -> Result<()> {
         pre = act_version(ctx);
         if !ctx.flags.should_force() && !ctx.flags.should_upgrade() {
             let ver = format!("v{}", pre.as_deref().unwrap_or("unknown"));
+            ctx.inventory.github_tools.act_managed = true;
+            ctx.inventory.github_tools.act_path = Some(format!("{ACT_BIN_DIR}/act"));
+            ctx.inventory.github_tools.managed = true;
             ctx.record_current(ModuleId::GithubTools, "act", Some(&ver));
             return Ok(());
         }
@@ -242,6 +528,9 @@ fn install_act(ctx: &mut ModuleCtx<'_>) -> Result<()> {
     }
 
     let post = act_version(ctx);
+    ctx.inventory.github_tools.act_managed = true;
+    ctx.inventory.github_tools.act_path = Some(format!("{ACT_BIN_DIR}/act"));
+    ctx.inventory.github_tools.managed = true;
     match (pre.as_deref(), post.as_deref()) {
         (None, post_ver) => {
             let ver = format!("v{}", post_ver.unwrap_or("unknown"));
