@@ -657,6 +657,8 @@ fn build_setup_lines(
     width: usize,
     theme: &Theme,
 ) {
+    let editable = !state.mode.is_readonly() && state.phase == RunPhase::Setup;
+
     // Inline target account chips (`Accounts [u]: ` prefix cycles accounts)
     if state.available_accounts.is_empty() {
         let joined = if state.selected_users.is_empty() {
@@ -672,7 +674,7 @@ fn build_setup_lines(
                         label: "Accounts [u]: ".to_string(),
                         style: theme.dim_style(),
                         gap_after: 0,
-                        hit: Some(HitTarget::CycleAccounts),
+                        hit: editable.then_some(HitTarget::CycleAccounts),
                     },
                     ChipSpec {
                         label: joined,
@@ -702,7 +704,7 @@ fn build_setup_lines(
             label: "Accounts [u]: ".to_string(),
             style: theme.dim_style(),
             gap_after: 0,
-            hit: Some(HitTarget::CycleAccounts),
+            hit: editable.then_some(HitTarget::CycleAccounts),
         }];
         chips.extend(state.available_accounts.iter().map(|acct| {
             let is_sel = state.selected_users.iter().any(|u| u == &acct.name);
@@ -718,7 +720,7 @@ fn build_setup_lines(
                     theme.dim_style()
                 },
                 gap_after: 1,
-                hit: Some(HitTarget::ToggleAccount(acct.name.clone())),
+                hit: editable.then(|| HitTarget::ToggleAccount(acct.name.clone())),
             }
         }));
         if let Ok(start_y) = u16::try_from(body_lines.len()) {
@@ -737,27 +739,27 @@ fn build_setup_lines(
         (
             " ON ",
             theme.pill_style(theme.ok),
-            Some(HitTarget::ToggleSelectedModule),
+            editable.then_some(HitTarget::ToggleSelectedModule),
         )
     } else if entry.status == ModuleVisualStatus::PendingRemoval {
         if state.purge {
             (
                 " PURGE ",
                 theme.pill_style(theme.err),
-                Some(HitTarget::ToggleSelectedModule),
+                editable.then_some(HitTarget::ToggleSelectedModule),
             )
         } else {
             (
                 " REMOVE ",
                 theme.pill_style(theme.warn),
-                Some(HitTarget::ToggleSelectedModule),
+                editable.then_some(HitTarget::ToggleSelectedModule),
             )
         }
     } else {
         (
             " OFF ",
             theme.pill_style(theme.dim),
-            Some(HitTarget::ToggleSelectedModule),
+            editable.then_some(HitTarget::ToggleSelectedModule),
         )
     };
     let header_start_y = u16::try_from(body_lines.len()).unwrap_or(u16::MAX);
@@ -836,7 +838,7 @@ fn build_setup_lines(
                     label: format!("{marker}[{}] {}: {}", opt.key, opt.label, opt.value),
                     style,
                     gap_after: 2,
-                    hit: Some(HitTarget::ToggleQuickOption(idx)),
+                    hit: editable.then_some(HitTarget::ToggleQuickOption(idx)),
                 }
             })
             .collect();

@@ -2968,6 +2968,50 @@ fn hit_map_registers_exact_rects_for_rail_headers_footer_and_setup_chips() {
 }
 
 #[test]
+fn hit_map_omits_config_toggles_in_readonly_pre_run_plan_mode() {
+    let theme = Theme::midnight_cobalt();
+    let mut plan = make_state(TuiMode::Plan);
+    plan.selected_module_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::Shell)
+        .expect("shell index");
+    assert!(plan.mode.is_readonly());
+    assert!(plan.finish_summary.is_none());
+    assert!(!plan.is_running());
+
+    let (screen, _buf) = render_with_buffer(&plan, &theme, 130, 36);
+    assert!(
+        screen.contains("Accounts [u]:")
+            && screen.contains("Options [o / 1-5]:")
+            && screen.contains("Read-only mode"),
+        "expected pre-run Plan mode to render build_setup_lines:\n{screen}"
+    );
+
+    let hm = plan.hit_map.borrow();
+    assert!(
+        hm.rects_for(|t| matches!(
+            t,
+            HitTarget::CycleAccounts
+                | HitTarget::ToggleAccount(_)
+                | HitTarget::ToggleSelectedModule
+                | HitTarget::ToggleQuickOption(_)
+        ))
+        .is_empty(),
+        "read-only Plan mode must not register config-toggle hit targets"
+    );
+    assert!(
+        hm.rects_for(|t| matches!(
+            t,
+            HitTarget::TriggerKey(
+                KeyAction::RunPlan | KeyAction::SaveAndApply | KeyAction::OpenEditor
+            )
+        ))
+        .is_empty(),
+        "read-only Plan mode must not register mutating setup action hit targets"
+    );
+}
+
+#[test]
 fn hit_map_handles_wrapped_and_scrolled_inspector_body_and_pinned_banner() {
     let theme = Theme::midnight_cobalt();
     let mut state = make_finished_clean_state(TuiMode::Apply);
