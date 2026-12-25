@@ -10,7 +10,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::config::accounts::TargetAccount;
 use crate::config::{Config, ModuleId};
 use crate::events::{AppEvent, LogLevel, NoteKind};
-use crate::modules::{registry, NoteRecord, ToolTally};
+use crate::inventory::{Inventory, InventoryLoadState};
+use crate::modules::{protected_apt_packages, registry, NoteRecord, ToolTally};
 use crate::orchestrator::{RunMode, RunSummary};
 use crate::output::strip_ansi;
 use crate::reconcile::report::ModuleStatus;
@@ -100,6 +101,8 @@ pub enum ModuleVisualStatus {
     Failed,
     Blocked,
     NotRun,
+    PendingRemoval,
+    Removed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +209,9 @@ pub struct AppState {
     pub phase: RunPhase,
     pub config: Config,
     pub config_dirty: bool,
+    pub inventory: Inventory,
+    pub inventory_error: Option<String>,
+    pub purge: bool,
     pub os_label: String,
     pub available_accounts: Vec<TargetAccount>,
     pub selected_users: Vec<String>,
@@ -333,6 +339,9 @@ impl AppState {
             phase: initial_phase,
             config,
             config_dirty: false,
+            inventory: Inventory::default(),
+            inventory_error: None,
+            purge: false,
             os_label,
             available_accounts,
             selected_users: resolved_selected_users,
@@ -384,6 +393,63 @@ impl AppState {
             state.config.users = state.selected_users.clone();
         }
         state
+    }
+
+    pub fn with_inventory(mut self, load_state: InventoryLoadState) -> Self {
+        self.set_inventory(load_state);
+        self
+    }
+
+    pub fn with_purge(mut self, purge: bool) -> Self {
+        self.purge = purge;
+        self
+    }
+
+    pub fn set_inventory(&mut self, load_state: InventoryLoadState) {
+        match load_state {
+            InventoryLoadState::Loaded(inv) => {
+                self.inventory = inv;
+                self.inventory_error = None;
+            }
+            InventoryLoadState::Unreadable(reason) => {
+                self.inventory = Inventory::default();
+                self.inventory_error = Some(reason.clone());
+                self.set_banner(
+                    BannerTone::Err,
+                    format!("Inventory unreadable: {reason} — run with sudo or fix inventory.json"),
+                );
+            }
+        }
+        if !self.is_running()
+            && (self.phase == RunPhase::Setup
+                || (self.mode == TuiMode::Plan && self.finish_summary.is_none()))
+        {
+            self.refresh_setup_statuses();
+        }
+    }
+
+    fn refresh_setup_statuses(&mut self) {
+        let protected = protected_apt_packages(&self.config);
+        for entry in &mut self.modules {
+            entry.enabled = self.config.is_enabled(entry.id);
+            entry.status = if entry.excluded {
+                ModuleVisualStatus::Excluded
+            } else if entry.enabled {
+                ModuleVisualStatus::Queued
+            } else if self
+                .inventory
+                .has_actionable_removal(entry.id, &self.config, &protected)
+            {
+                ModuleVisualStatus::PendingRemoval
+            } else {
+                ModuleVisualStatus::Disabled
+            };
+        }
+        self.total_active = self
+            .modules
+            .iter()
+            .filter(|m| m.enabled && !m.excluded)
+            .count();
     }
 
     pub fn is_running(&self) -> bool {
@@ -754,6 +820,12 @@ impl AppState {
         };
         if changed {
             self.config_dirty = true;
+            if !self.is_running()
+                && (self.phase == RunPhase::Setup
+                    || (self.mode == TuiMode::Plan && self.finish_summary.is_none()))
+            {
+                self.refresh_setup_statuses();
+            }
         }
         changed
     }
@@ -858,23 +930,18 @@ impl AppState {
         if !self.config.users.is_empty() {
             self.selected_users = self.config.users.clone();
         }
-        for entry in &mut self.modules {
-            entry.enabled = self.config.is_enabled(entry.id);
-            if !running {
-                entry.status = if entry.excluded {
-                    ModuleVisualStatus::Excluded
-                } else if entry.enabled {
-                    ModuleVisualStatus::Queued
-                } else {
-                    ModuleVisualStatus::Disabled
-                };
+        if !running {
+            self.refresh_setup_statuses();
+        } else {
+            for entry in &mut self.modules {
+                entry.enabled = self.config.is_enabled(entry.id);
             }
+            self.total_active = self
+                .modules
+                .iter()
+                .filter(|m| m.enabled && !m.excluded)
+                .count();
         }
-        self.total_active = self
-            .modules
-            .iter()
-            .filter(|m| m.enabled && !m.excluded)
-            .count();
     }
 
     pub fn prepare_for_run(&mut self, phase: RunPhase, only_override: Option<&[ModuleId]>) {
@@ -899,6 +966,7 @@ impl AppState {
                 self.failed_modules.clear();
                 self.tally = ToolTally::default();
 
+                let protected = protected_apt_packages(&self.config);
                 for entry in &mut self.modules {
                     let excluded = (!self.only.is_empty() && !self.only.contains(&entry.id))
                         || self.skip.contains(&entry.id);
@@ -914,6 +982,12 @@ impl AppState {
                         ModuleVisualStatus::Excluded
                     } else if entry.enabled {
                         ModuleVisualStatus::Queued
+                    } else if self.inventory.has_actionable_removal(
+                        entry.id,
+                        &self.config,
+                        &protected,
+                    ) {
+                        ModuleVisualStatus::PendingRemoval
                     } else {
                         ModuleVisualStatus::Disabled
                     };
@@ -930,6 +1004,7 @@ impl AppState {
                 self.notes.retain(|n| !targets.contains(&n.module));
                 self.failed_modules.retain(|m| !targets.contains(m));
 
+                let protected = protected_apt_packages(&self.config);
                 let mut active = 0usize;
                 for entry in &mut self.modules {
                     if targets.contains(&entry.id) && !self.skip.contains(&entry.id) {
@@ -943,6 +1018,12 @@ impl AppState {
                         if entry.enabled {
                             entry.status = ModuleVisualStatus::Queued;
                             active += 1;
+                        } else if self.inventory.has_actionable_removal(
+                            entry.id,
+                            &self.config,
+                            &protected,
+                        ) {
+                            entry.status = ModuleVisualStatus::PendingRemoval;
                         } else {
                             entry.status = ModuleVisualStatus::Disabled;
                         }
@@ -1079,6 +1160,8 @@ impl AppState {
                     "needs_action" => ModuleVisualStatus::NeedsAction,
                     "failed" => ModuleVisualStatus::Failed,
                     "skipped" => ModuleVisualStatus::Disabled,
+                    "pending_removal" => ModuleVisualStatus::PendingRemoval,
+                    "removed" => ModuleVisualStatus::Removed,
                     "not_run" => {
                         if clean_detail.to_ascii_lowercase().contains("blocked") {
                             ModuleVisualStatus::Blocked
@@ -1103,7 +1186,9 @@ impl AppState {
                     ModuleVisualStatus::Warned
                     | ModuleVisualStatus::Drift
                     | ModuleVisualStatus::NeedsAction
-                    | ModuleVisualStatus::Blocked => LogLevel::Warn,
+                    | ModuleVisualStatus::Blocked
+                    | ModuleVisualStatus::PendingRemoval => LogLevel::Warn,
+                    ModuleVisualStatus::Removed => LogLevel::Removed,
                     ModuleVisualStatus::Disabled | ModuleVisualStatus::Excluded => LogLevel::Skip,
                     _ => LogLevel::Ok,
                 };
@@ -1373,8 +1458,8 @@ impl AppState {
                             ModuleVisualStatus::NotRun
                         }
                     }
-                    ModuleStatus::PendingRemoval => ModuleVisualStatus::NeedsAction,
-                    ModuleStatus::Removed => ModuleVisualStatus::Ok,
+                    ModuleStatus::PendingRemoval => ModuleVisualStatus::PendingRemoval,
+                    ModuleStatus::Removed => ModuleVisualStatus::Removed,
                 };
             }
         }
@@ -1541,22 +1626,20 @@ impl AppState {
                     && (self.phase == RunPhase::Setup || self.mode == TuiMode::Plan)
                 {
                     let idx = self.selected_module_idx;
-                    if let Some(entry) = self.modules.get_mut(idx) {
+                    let toggled = if let Some(entry) = self.modules.get_mut(idx) {
                         if !entry.excluded {
                             entry.enabled = !entry.enabled;
                             self.config.set_enabled(entry.id, entry.enabled);
-                            entry.status = if entry.enabled {
-                                ModuleVisualStatus::Queued
-                            } else {
-                                ModuleVisualStatus::Disabled
-                            };
-                            self.config_dirty = true;
-                            self.total_active = self
-                                .modules
-                                .iter()
-                                .filter(|m| m.enabled && !m.excluded)
-                                .count();
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        false
+                    };
+                    if toggled {
+                        self.config_dirty = true;
+                        self.refresh_setup_statuses();
                     }
                 }
             }

@@ -153,7 +153,7 @@ pub fn render_activity_log(frame: &mut Frame<'_>, area: Rect, state: &AppState, 
             }
             let msg_style = match entry.level {
                 LogLevel::Fail => theme.err_style(),
-                LogLevel::Warn => theme.warn_style(),
+                LogLevel::Warn | LogLevel::Removed => theme.warn_style(),
                 LogLevel::Debug | LogLevel::Skip => theme.dim_style(),
                 _ => theme.text_style(),
             };

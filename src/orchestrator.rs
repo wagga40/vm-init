@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -15,14 +16,18 @@ use crate::config::accounts::{resolve_accounts, AccountSelection, TargetAccount}
 use crate::config::{default_yaml, validate_forge_url, Config, ConfigError, ModuleId};
 use crate::events::{AppEvent, LogLevel, NoteKind};
 use crate::forge::ForgeClient;
-use crate::inventory::Inventory;
+use crate::inventory::{Inventory, InventoryLoadState};
 use crate::layout::{write_atomic_file, Layout, LayoutError, ManagedMeta, DEFAULT_REPO};
 use crate::modules::ufw::detect_ssh_connection;
 use crate::modules::{
-    blocked_reason, registry, Module, ModuleCtx, ModuleFlags, ModuleOutcome, NoteRecord, ToolTally,
+    blocked_reason, is_pkg_protected, protected_apt_packages, registry, Module, ModuleCtx,
+    ModuleFlags, ModuleOutcome, NoteRecord, ToolTally,
 };
 use crate::reconcile::report::{ModuleReportInput, ModuleStatus, StatusMessage};
-use crate::reconcile::{has_failure, ReconcileError, ReconcileOptions, Reconciler, StatusJson};
+use crate::reconcile::{
+    has_failure, has_failure_for_mode, ReconcileError, ReconcileOptions, Reconciler, ResourceState,
+    StatusJson,
+};
 use crate::runtime::{run_preflight, Cancellation, CommandRunner, EnvConfig, RuntimeError};
 use crate::state::{FailedRun, StateError, StateStore};
 
@@ -42,6 +47,8 @@ pub enum OrchestratorError {
     Runtime(#[from] RuntimeError),
     #[error(transparent)]
     Reconcile(#[from] ReconcileError),
+    #[error("Inventory error: {0}")]
+    Inventory(String),
     #[error("I/O error at {path}: {source}")]
     Io {
         path: PathBuf,
@@ -277,6 +284,8 @@ pub struct Orchestrator<'a> {
     env_config: EnvConfig,
     modules_override: Option<Vec<Box<dyn Module>>>,
     previous_config_users: Option<Vec<String>>,
+    inventory_override: Option<InventoryLoadState>,
+    passwd_entries: Vec<TargetAccount>,
 }
 
 impl<'a> Orchestrator<'a> {
@@ -316,6 +325,8 @@ impl<'a> Orchestrator<'a> {
             env_config: EnvConfig::default(),
             modules_override: None,
             previous_config_users: None,
+            inventory_override: None,
+            passwd_entries: Vec::new(),
         }
     }
 
@@ -369,6 +380,32 @@ impl<'a> Orchestrator<'a> {
         self
     }
 
+    pub fn with_inventory(mut self, state: InventoryLoadState) -> Self {
+        self.inventory_override = Some(state);
+        self
+    }
+
+    pub fn with_passwd_entries(mut self, entries: Vec<TargetAccount>) -> Self {
+        self.passwd_entries = entries;
+        self
+    }
+
+    fn resolve_inventory(&self) -> InventoryLoadState {
+        if let Some(ref ov) = self.inventory_override {
+            return ov.clone();
+        }
+        match Inventory::load_or_bootstrap(
+            &self.layout.state_dir,
+            &self.state,
+            Some(self.runner),
+            &self.passwd_entries,
+            self.system_root.as_deref(),
+        ) {
+            Ok(inv) => InventoryLoadState::Loaded(inv),
+            Err(err) => InventoryLoadState::Unreadable(err.to_string()),
+        }
+    }
+
     pub fn run_apply(&mut self) -> Result<RunSummary, OrchestratorError> {
         let start = Instant::now();
         let config_sha256 = compute_config_sha256(&self.config)?;
@@ -380,13 +417,26 @@ impl<'a> Orchestrator<'a> {
                 RunMode::Apply,
                 &config_sha256,
                 Vec::new(),
+                &BTreeMap::new(),
                 Vec::new(),
+                &[],
                 ToolTally::default(),
                 &reconciler,
                 start,
                 code,
             ));
         }
+
+        let mut inventory = match self.resolve_inventory() {
+            InventoryLoadState::Loaded(inv) => inv,
+            InventoryLoadState::Unreadable(reason) => {
+                return Err(OrchestratorError::Inventory(format!(
+                    "{reason} — refusing to guess ownership; fix {} or inspect permissions",
+                    Inventory::path(&self.layout.state_dir).display()
+                )));
+            }
+        };
+        let protected = protected_apt_packages(&self.config);
 
         self.emit(AppEvent::PhaseChanged {
             phase: "apply".to_string(),
@@ -401,10 +451,59 @@ impl<'a> Orchestrator<'a> {
             run_preflight(self.runner, &self.env_config, false, self.events.as_ref())?;
         }
 
-        let selected: Vec<ModuleId> = modules
+        let mut to_remove_idx: Vec<usize> = Vec::new();
+        let mut to_apply_idx: Vec<usize> = Vec::new();
+        let mut records: Vec<ModuleRunRecord> = Vec::with_capacity(modules.len());
+        let mut desired_overrides: BTreeMap<ModuleId, String> = BTreeMap::new();
+
+        for (i, module) in modules.iter().enumerate() {
+            let id = module.id();
+            let last_outcome = self
+                .state
+                .get(&format!("module.{}.status", id.as_str()))
+                .unwrap_or_default();
+            if self.is_excluded(id) {
+                if self.flags.verbose {
+                    self.emit_log(
+                        Some(id),
+                        LogLevel::Skip,
+                        format!("{id}: excluded by --only/--skip"),
+                    );
+                }
+                records.push(ModuleRunRecord {
+                    module: id,
+                    status: ModuleStatus::Skipped,
+                    detail: "excluded by filter".to_string(),
+                    elapsed_ms: 0,
+                    last_outcome,
+                });
+            } else if self.config.is_enabled(id) {
+                to_apply_idx.push(i);
+            } else if inventory.has_actionable_removal(id, &self.config, &protected) {
+                to_remove_idx.push(i);
+            } else {
+                let detail = disabled_skip_detail(&inventory, id, &protected);
+                if self.flags.verbose {
+                    self.emit_log(Some(id), LogLevel::Skip, format!("{id}: {detail}"));
+                }
+                records.push(ModuleRunRecord {
+                    module: id,
+                    status: ModuleStatus::Skipped,
+                    detail,
+                    elapsed_ms: 0,
+                    last_outcome,
+                });
+            }
+        }
+
+        // Removals run first in reverse canonical order; forward applies follow in canonical order.
+        to_remove_idx.sort_by_key(|&i| std::cmp::Reverse(module_order_index(modules[i].id())));
+        to_apply_idx.sort_by_key(|&i| module_order_index(modules[i].id()));
+
+        let mut selected: Vec<ModuleId> = to_remove_idx
             .iter()
-            .map(|m| m.id())
-            .filter(|id| !self.is_excluded(*id) && self.config.is_enabled(*id))
+            .map(|&i| modules[i].id())
+            .chain(to_apply_idx.iter().map(|&i| modules[i].id()))
             .collect();
         let total = selected.len();
 
@@ -426,75 +525,38 @@ impl<'a> Orchestrator<'a> {
             .clone()
             .or_else(|| read_users_from_config_file(snapshot.previous_config.as_deref()));
 
-        let mut remaining_pending = selected;
-        let mut records = Vec::with_capacity(modules.len());
         let mut notes = Vec::new();
         let mut tally = ToolTally::default();
-        let mut inventory = Inventory::default();
         let mut apt_blocked = false;
         let mut apt_failed = false;
         let mut aborted = false;
         let mut index = 0usize;
         let mut cancel_code: Option<i32> = None;
 
-        for module in &modules {
+        let schedule: Vec<(usize, bool)> = to_remove_idx
+            .iter()
+            .map(|&i| (i, true))
+            .chain(to_apply_idx.iter().map(|&i| (i, false)))
+            .collect();
+
+        for (mod_idx, is_removal) in schedule {
+            let module = &modules[mod_idx];
             let id = module.id();
             let last_outcome = self
                 .state
                 .get(&format!("module.{}.status", id.as_str()))
                 .unwrap_or_default();
 
-            if let Some(code) = self.cancel.exit_code() {
-                cancel_code = Some(code);
-                if !self.is_excluded(id) && self.config.is_enabled(id) {
-                    records.push(ModuleRunRecord {
-                        module: id,
-                        status: ModuleStatus::NotRun,
-                        detail: "interrupted".to_string(),
-                        elapsed_ms: 0,
-                        last_outcome,
-                    });
-                } else {
-                    records.push(ModuleRunRecord {
-                        module: id,
-                        status: ModuleStatus::Skipped,
-                        detail: "not selected".to_string(),
-                        elapsed_ms: 0,
-                        last_outcome,
-                    });
-                }
-                continue;
+            if is_removal {
+                desired_overrides.insert(id, "absent".to_string());
             }
 
-            if self.is_excluded(id) {
-                if self.flags.verbose {
-                    self.emit_log(
-                        Some(id),
-                        LogLevel::Skip,
-                        format!("{id}: excluded by --only/--skip"),
-                    );
-                }
+            if let Some(code) = self.cancel.exit_code() {
+                cancel_code = Some(code);
                 records.push(ModuleRunRecord {
                     module: id,
-                    status: ModuleStatus::Skipped,
-                    detail: "excluded by filter".to_string(),
-                    elapsed_ms: 0,
-                    last_outcome,
-                });
-                continue;
-            }
-            if !self.config.is_enabled(id) {
-                if self.flags.verbose {
-                    self.emit_log(
-                        Some(id),
-                        LogLevel::Skip,
-                        format!("{id}: disabled in config"),
-                    );
-                }
-                records.push(ModuleRunRecord {
-                    module: id,
-                    status: ModuleStatus::Skipped,
-                    detail: "disabled in config".to_string(),
+                    status: ModuleStatus::NotRun,
+                    detail: "interrupted".to_string(),
                     elapsed_ms: 0,
                     last_outcome,
                 });
@@ -534,16 +596,18 @@ impl<'a> Orchestrator<'a> {
             ctx.apt_failed = apt_failed;
             ctx.previous_config_users = previous_users.clone();
 
-            if let Some(reason) = blocked_reason(id, &ctx) {
-                self.emit_log(Some(id), LogLevel::Warn, format!("{id} blocked · {reason}"));
-                records.push(ModuleRunRecord {
-                    module: id,
-                    status: ModuleStatus::NotRun,
-                    detail: format!("blocked by {reason}"),
-                    elapsed_ms: 0,
-                    last_outcome,
-                });
-                continue;
+            if !is_removal {
+                if let Some(reason) = blocked_reason(id, &ctx) {
+                    self.emit_log(Some(id), LogLevel::Warn, format!("{id} blocked · {reason}"));
+                    records.push(ModuleRunRecord {
+                        module: id,
+                        status: ModuleStatus::NotRun,
+                        detail: format!("blocked by {reason}"),
+                        elapsed_ms: 0,
+                        last_outcome,
+                    });
+                    continue;
+                }
             }
 
             self.emit(AppEvent::ModuleStarted {
@@ -553,7 +617,11 @@ impl<'a> Orchestrator<'a> {
             });
             self.runner.set_current_module(Some(id));
             let mod_start = Instant::now();
-            let apply_res = module.apply(&mut ctx);
+            let op_res = if is_removal {
+                module.remove(&mut ctx)
+            } else {
+                module.apply(&mut ctx)
+            };
             let elapsed_ms = mod_start.elapsed().as_millis() as u64;
             self.runner.set_current_module(None);
 
@@ -576,26 +644,55 @@ impl<'a> Orchestrator<'a> {
                 cancel_code = Some(code);
             }
 
+            // Persist inventory incrementally after EVERY module (apply or remove, Ok or Err).
+            let save_err = inventory.save(&self.layout.state_dir).err();
+
             let cfg_summary = reconciler.module_summary(id);
-            let (status, mut detail) = match &apply_res {
-                Ok(ModuleOutcome::Failed) => (ModuleStatus::Failed, "failed".to_string()),
-                Ok(outcome) => classify_module_result(
-                    id,
-                    true,
-                    *outcome,
-                    &mod_notes,
-                    &cfg_summary.configuration_state,
-                    "",
-                    "failed",
-                ),
-                Err(err) => {
-                    let msg = err.to_string();
-                    self.emit_log(Some(id), LogLevel::Fail, msg.clone());
-                    (ModuleStatus::Failed, msg)
+            let (mut status, mut detail) = if is_removal {
+                match &op_res {
+                    Ok(ModuleOutcome::Failed) => (ModuleStatus::Failed, "failed".to_string()),
+                    Ok(outcome) => {
+                        classify_removal_result(id, *outcome, &mod_notes, self.flags.purge)
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.emit_log(Some(id), LogLevel::Fail, msg.clone());
+                        (ModuleStatus::Failed, msg)
+                    }
+                }
+            } else {
+                match &op_res {
+                    Ok(ModuleOutcome::Failed) => (ModuleStatus::Failed, "failed".to_string()),
+                    Ok(outcome) => classify_module_result(
+                        id,
+                        true,
+                        *outcome,
+                        &mod_notes,
+                        &cfg_summary.configuration_state,
+                        "",
+                        "failed",
+                    ),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.emit_log(Some(id), LogLevel::Fail, msg.clone());
+                        (ModuleStatus::Failed, msg)
+                    }
                 }
             };
 
-            if status == ModuleStatus::Ok && cfg_summary.configuration_state == "in_sync" {
+            if let Some(err) = save_err {
+                let msg = format!("failed to save inventory: {err}");
+                self.emit_log(Some(id), LogLevel::Fail, msg.clone());
+                if status != ModuleStatus::Failed {
+                    status = ModuleStatus::Failed;
+                    detail = msg;
+                }
+            }
+
+            if !is_removal
+                && status == ModuleStatus::Ok
+                && cfg_summary.configuration_state == "in_sync"
+            {
                 detail = if cfg_summary.changed {
                     "changed; verified".to_string()
                 } else {
@@ -611,8 +708,8 @@ impl<'a> Orchestrator<'a> {
             ]);
 
             if status != ModuleStatus::Failed && status != ModuleStatus::NotRun {
-                remaining_pending.retain(|m| *m != id);
-                let pending_csv = remaining_pending
+                selected.retain(|m| *m != id);
+                let pending_csv = selected
                     .iter()
                     .map(|m| m.as_str())
                     .collect::<Vec<_>>()
@@ -620,9 +717,11 @@ impl<'a> Orchestrator<'a> {
                 let _ = self.state.set("last.failed", &pending_csv);
             }
 
-            if id == ModuleId::Apt && status == ModuleStatus::Failed {
-                apt_failed = true;
-                if let Err(ref err) = apply_res {
+            if status == ModuleStatus::Failed {
+                if id == ModuleId::Apt && !is_removal {
+                    apt_failed = true;
+                }
+                if let Err(ref err) = op_res {
                     let lower = err.to_string().to_ascii_lowercase();
                     if lower.contains("aptblocked")
                         || lower.contains("package manager unavailable")
@@ -668,6 +767,8 @@ impl<'a> Orchestrator<'a> {
             &mut notes,
         );
 
+        records.sort_by_key(|r| module_order_index(r.module));
+
         let failed_modules: Vec<ModuleId> = records
             .iter()
             .filter(|r| matches!(r.status, ModuleStatus::Failed | ModuleStatus::NotRun))
@@ -680,7 +781,14 @@ impl<'a> Orchestrator<'a> {
             .join(",");
         let _ = self.state.set("last.failed", &failed_csv);
 
-        let status_json = self.build_status_json(&reconciler, &config_sha256, &records, &notes);
+        let status_json = self.build_status_json(
+            &reconciler,
+            &config_sha256,
+            &records,
+            &desired_overrides,
+            &notes,
+            &[],
+        );
         let exit_code = if let Some(code) = cancel_code {
             code
         } else if has_failure(&status_json) {
@@ -727,13 +835,26 @@ impl<'a> Orchestrator<'a> {
                 RunMode::Plan,
                 &config_sha256,
                 Vec::new(),
+                &BTreeMap::new(),
                 Vec::new(),
+                &[],
                 ToolTally::default(),
                 &reconciler,
                 start,
                 code,
             ));
         }
+
+        let mut inventory = match self.resolve_inventory() {
+            InventoryLoadState::Loaded(inv) => inv,
+            InventoryLoadState::Unreadable(reason) => {
+                return Err(OrchestratorError::Inventory(format!(
+                    "{reason} — try running with sudo or fix {}",
+                    Inventory::path(&self.layout.state_dir).display()
+                )));
+            }
+        };
+        let protected = protected_apt_packages(&self.config);
 
         self.emit(AppEvent::PhaseChanged {
             phase: "plan".to_string(),
@@ -743,46 +864,17 @@ impl<'a> Orchestrator<'a> {
             self.emit_log(None, LogLevel::Warn, warning);
         }
 
-        let total = modules
-            .iter()
-            .filter(|m| !self.is_excluded(m.id()) && self.config.is_enabled(m.id()))
-            .count();
-        let mut index = 0usize;
+        let mut to_remove_idx: Vec<usize> = Vec::new();
+        let mut to_apply_idx: Vec<usize> = Vec::new();
         let mut records = Vec::with_capacity(modules.len());
-        let mut notes = Vec::new();
-        let mut flags = self.flags;
-        flags.dry_run = true;
-        let mut cancel_code: Option<i32> = None;
-        let mut inventory = Inventory::default();
+        let mut desired_overrides: BTreeMap<ModuleId, String> = BTreeMap::new();
 
-        for module in &modules {
+        for (i, module) in modules.iter().enumerate() {
             let id = module.id();
             let last_outcome = self
                 .state
                 .get(&format!("module.{}.status", id.as_str()))
                 .unwrap_or_default();
-
-            if let Some(code) = self.cancel.exit_code() {
-                cancel_code = Some(code);
-                if !self.is_excluded(id) && self.config.is_enabled(id) {
-                    records.push(ModuleRunRecord {
-                        module: id,
-                        status: ModuleStatus::NotRun,
-                        detail: "interrupted".to_string(),
-                        elapsed_ms: 0,
-                        last_outcome,
-                    });
-                } else {
-                    records.push(ModuleRunRecord {
-                        module: id,
-                        status: ModuleStatus::Skipped,
-                        detail: "not selected".to_string(),
-                        elapsed_ms: 0,
-                        last_outcome,
-                    });
-                }
-                continue;
-            }
             if self.is_excluded(id) {
                 records.push(ModuleRunRecord {
                     module: id,
@@ -791,13 +883,56 @@ impl<'a> Orchestrator<'a> {
                     elapsed_ms: 0,
                     last_outcome,
                 });
-                continue;
-            }
-            if !self.config.is_enabled(id) {
+            } else if self.config.is_enabled(id) {
+                to_apply_idx.push(i);
+            } else if inventory.has_actionable_removal(id, &self.config, &protected) {
+                to_remove_idx.push(i);
+            } else {
+                let detail = disabled_skip_detail(&inventory, id, &protected);
                 records.push(ModuleRunRecord {
                     module: id,
                     status: ModuleStatus::Skipped,
-                    detail: "disabled in config".to_string(),
+                    detail,
+                    elapsed_ms: 0,
+                    last_outcome,
+                });
+            }
+        }
+
+        to_remove_idx.sort_by_key(|&i| std::cmp::Reverse(module_order_index(modules[i].id())));
+        to_apply_idx.sort_by_key(|&i| module_order_index(modules[i].id()));
+
+        let total = to_remove_idx.len() + to_apply_idx.len();
+        let mut index = 0usize;
+        let mut notes = Vec::new();
+        let mut flags = self.flags;
+        flags.dry_run = true;
+        let mut cancel_code: Option<i32> = None;
+
+        let schedule: Vec<(usize, bool)> = to_remove_idx
+            .iter()
+            .map(|&i| (i, true))
+            .chain(to_apply_idx.iter().map(|&i| (i, false)))
+            .collect();
+
+        for (mod_idx, is_removal) in schedule {
+            let module = &modules[mod_idx];
+            let id = module.id();
+            let last_outcome = self
+                .state
+                .get(&format!("module.{}.status", id.as_str()))
+                .unwrap_or_default();
+
+            if is_removal {
+                desired_overrides.insert(id, "absent".to_string());
+            }
+
+            if let Some(code) = self.cancel.exit_code() {
+                cancel_code = Some(code);
+                records.push(ModuleRunRecord {
+                    module: id,
+                    status: ModuleStatus::NotRun,
+                    detail: "interrupted".to_string(),
                     elapsed_ms: 0,
                     last_outcome,
                 });
@@ -826,14 +961,23 @@ impl<'a> Orchestrator<'a> {
                 self.events.as_ref(),
                 self.system_root.clone(),
             );
-            if let Err(err) = module.inspect(&mut ctx) {
+            let inspect_res = if is_removal {
+                module.inspect_remove(&mut ctx)
+            } else {
+                module.inspect(&mut ctx)
+            };
+            if let Err(err) = inspect_res {
                 self.emit_log(
                     Some(id),
                     LogLevel::Warn,
                     format!("inspection skipped: {err}"),
                 );
             }
-            let plan_res = module.plan(&mut ctx);
+            let plan_res = if is_removal {
+                module.plan_remove(&mut ctx)
+            } else {
+                module.plan(&mut ctx)
+            };
             notes.extend(std::mem::take(&mut ctx.notes));
             self.runner.set_current_module(None);
 
@@ -861,7 +1005,8 @@ impl<'a> Orchestrator<'a> {
             } else if let Err(err) = plan_res {
                 self.emit_log(Some(id), LogLevel::Warn, format!("plan error: {err}"));
             }
-            if id == ModuleId::Ufw
+            if !is_removal
+                && id == ModuleId::Ufw
                 && cfg_summary.configuration_state == "pending"
                 && detect_ssh_connection().is_some()
             {
@@ -873,29 +1018,51 @@ impl<'a> Orchestrator<'a> {
             }
 
             let elapsed_ms = mod_start.elapsed().as_millis() as u64;
-            let detail = "planned; no changes".to_string();
+            let (status, detail) = if is_removal {
+                let d = if self.flags.purge {
+                    "pending purge; no changes"
+                } else {
+                    "pending removal; no changes"
+                };
+                (ModuleStatus::PendingRemoval, d.to_string())
+            } else {
+                (ModuleStatus::Ok, "planned; no changes".to_string())
+            };
             self.emit(AppEvent::ModuleFinished {
                 module: id,
-                outcome: "ok".to_string(),
+                outcome: module_status_str(status).to_string(),
                 detail: detail.clone(),
                 elapsed_ms,
             });
             records.push(ModuleRunRecord {
                 module: id,
-                status: ModuleStatus::Ok,
+                status,
                 detail,
                 elapsed_ms,
                 last_outcome,
             });
         }
 
+        records.sort_by_key(|r| module_order_index(r.module));
+
         let failed_modules: Vec<ModuleId> = records
             .iter()
             .filter(|r| matches!(r.status, ModuleStatus::Failed | ModuleStatus::NotRun))
             .map(|r| r.module)
             .collect();
-        let status_json = self.build_status_json(&reconciler, &config_sha256, &records, &notes);
-        let exit_code = cancel_code.unwrap_or(0);
+        let status_json = self.build_status_json(
+            &reconciler,
+            &config_sha256,
+            &records,
+            &desired_overrides,
+            &notes,
+            &[],
+        );
+        let exit_code = cancel_code.unwrap_or(if has_failure_for_mode(&status_json, false) {
+            1
+        } else {
+            0
+        });
         let elapsed_ms = start.elapsed().as_millis() as u64;
         let summary_line = if cancel_code.is_some() {
             format!("Cancelled (exit {exit_code})")
@@ -934,13 +1101,36 @@ impl<'a> Orchestrator<'a> {
                 RunMode::Status,
                 &config_sha256,
                 Vec::new(),
+                &BTreeMap::new(),
                 Vec::new(),
+                &[],
                 ToolTally::default(),
                 &reconciler,
                 start,
                 code,
             ));
         }
+
+        let inv_state = self.resolve_inventory();
+        let mut extra_messages = Vec::new();
+        let (mut inventory, inventory_unreadable) = match inv_state {
+            InventoryLoadState::Loaded(inv) => (inv, None),
+            InventoryLoadState::Unreadable(reason) => {
+                let msg = format!(
+                    "inventory unreadable: {reason} — run with sudo or fix {}",
+                    Inventory::path(&self.layout.state_dir).display()
+                );
+                self.emit_log(None, LogLevel::Fail, msg.clone());
+                extra_messages.push(StatusMessage {
+                    kind: "warning".to_string(),
+                    module: "inventory".to_string(),
+                    summary: "inventory unreadable".to_string(),
+                    message: msg,
+                });
+                (Inventory::default(), Some(reason))
+            }
+        };
+        let protected = protected_apt_packages(&self.config);
 
         self.emit(AppEvent::PhaseChanged {
             phase: "status".to_string(),
@@ -950,46 +1140,17 @@ impl<'a> Orchestrator<'a> {
             self.emit_log(None, LogLevel::Warn, warning);
         }
 
-        let total = modules
-            .iter()
-            .filter(|m| !self.is_excluded(m.id()) && self.config.is_enabled(m.id()))
-            .count();
-        let mut index = 0usize;
+        let mut to_remove_idx: Vec<usize> = Vec::new();
+        let mut to_apply_idx: Vec<usize> = Vec::new();
         let mut records = Vec::with_capacity(modules.len());
-        let mut notes = Vec::new();
-        let mut flags = self.flags;
-        flags.verify = true;
-        let mut cancel_code: Option<i32> = None;
-        let mut inventory = Inventory::default();
+        let mut desired_overrides: BTreeMap<ModuleId, String> = BTreeMap::new();
 
-        for module in &modules {
+        for (i, module) in modules.iter().enumerate() {
             let id = module.id();
-            let last_status = self.state.get(&format!("module.{}.status", id.as_str()));
-            let last_ts = self.state.get(&format!("module.{}.ts", id.as_str()));
-            let last_outcome = last_status.clone().unwrap_or_default();
-
-            if let Some(code) = self.cancel.exit_code() {
-                cancel_code = Some(code);
-                if !self.is_excluded(id) && self.config.is_enabled(id) {
-                    records.push(ModuleRunRecord {
-                        module: id,
-                        status: ModuleStatus::NotRun,
-                        detail: "interrupted".to_string(),
-                        elapsed_ms: 0,
-                        last_outcome,
-                    });
-                } else {
-                    records.push(ModuleRunRecord {
-                        module: id,
-                        status: ModuleStatus::Skipped,
-                        detail: "not selected".to_string(),
-                        elapsed_ms: 0,
-                        last_outcome,
-                    });
-                }
-                continue;
-            }
-
+            let last_outcome = self
+                .state
+                .get(&format!("module.{}.status", id.as_str()))
+                .unwrap_or_default();
             if self.is_excluded(id) {
                 records.push(ModuleRunRecord {
                     module: id,
@@ -998,13 +1159,74 @@ impl<'a> Orchestrator<'a> {
                     elapsed_ms: 0,
                     last_outcome,
                 });
-                continue;
-            }
-            if !self.config.is_enabled(id) {
+            } else if self.config.is_enabled(id) {
+                to_apply_idx.push(i);
+            } else if let Some(ref reason) = inventory_unreadable {
+                reconciler.report(
+                    id,
+                    &format!("{}.inventory", id.as_str()),
+                    None,
+                    ResourceState::Unknown,
+                    "readable",
+                    "unreadable",
+                    reason,
+                    false,
+                );
+                records.push(ModuleRunRecord {
+                    module: id,
+                    status: ModuleStatus::Failed,
+                    detail: "inventory unreadable — run with sudo or fix inventory.json"
+                        .to_string(),
+                    elapsed_ms: 0,
+                    last_outcome,
+                });
+            } else if inventory.has_actionable_removal(id, &self.config, &protected) {
+                to_remove_idx.push(i);
+            } else {
+                let detail = disabled_skip_detail(&inventory, id, &protected);
                 records.push(ModuleRunRecord {
                     module: id,
                     status: ModuleStatus::Skipped,
-                    detail: "disabled in config".to_string(),
+                    detail,
+                    elapsed_ms: 0,
+                    last_outcome,
+                });
+            }
+        }
+
+        to_remove_idx.sort_by_key(|&i| std::cmp::Reverse(module_order_index(modules[i].id())));
+        to_apply_idx.sort_by_key(|&i| module_order_index(modules[i].id()));
+
+        let total = to_remove_idx.len() + to_apply_idx.len();
+        let mut index = 0usize;
+        let mut notes = Vec::new();
+        let mut flags = self.flags;
+        flags.verify = true;
+        let mut cancel_code: Option<i32> = None;
+
+        let schedule: Vec<(usize, bool)> = to_remove_idx
+            .iter()
+            .map(|&i| (i, true))
+            .chain(to_apply_idx.iter().map(|&i| (i, false)))
+            .collect();
+
+        for (mod_idx, is_removal) in schedule {
+            let module = &modules[mod_idx];
+            let id = module.id();
+            let last_status = self.state.get(&format!("module.{}.status", id.as_str()));
+            let last_ts = self.state.get(&format!("module.{}.ts", id.as_str()));
+            let last_outcome = last_status.clone().unwrap_or_default();
+
+            if is_removal {
+                desired_overrides.insert(id, "absent".to_string());
+            }
+
+            if let Some(code) = self.cancel.exit_code() {
+                cancel_code = Some(code);
+                records.push(ModuleRunRecord {
+                    module: id,
+                    status: ModuleStatus::NotRun,
+                    detail: "interrupted".to_string(),
                     elapsed_ms: 0,
                     last_outcome,
                 });
@@ -1048,14 +1270,24 @@ impl<'a> Orchestrator<'a> {
                 self.events.as_ref(),
                 self.system_root.clone(),
             );
-            let inspect_ok = match module.inspect(&mut ctx) {
+            let inspect_res = if is_removal {
+                module.inspect_remove(&mut ctx)
+            } else {
+                module.inspect(&mut ctx)
+            };
+            let inspect_ok = match inspect_res {
                 Ok(()) => true,
                 Err(err) => {
                     self.emit_log(Some(id), LogLevel::Fail, err.to_string());
                     false
                 }
             };
-            let verify_ok = match module.verify(&mut ctx) {
+            let verify_res = if is_removal {
+                module.verify_absent(&mut ctx)
+            } else {
+                module.verify(&mut ctx)
+            };
+            let verify_ok = match verify_res {
                 Ok(ok) => ok,
                 Err(err) => {
                     self.emit_log(Some(id), LogLevel::Fail, err.to_string());
@@ -1074,19 +1306,27 @@ impl<'a> Orchestrator<'a> {
             let cfg_state = reconciler.module_summary(id).configuration_state;
             let cfg_bad = matches!(cfg_state.as_str(), "drifted" | "pending" | "unknown");
             let passed = inspect_ok && verify_ok && !cfg_bad;
-            let (status, detail) = classify_module_result(
-                id,
-                passed,
+            let (status, detail) = if is_removal {
                 if passed {
-                    ModuleOutcome::Ok
+                    (ModuleStatus::Removed, "removed; verified".to_string())
                 } else {
-                    ModuleOutcome::Failed
-                },
-                &mod_notes,
-                "",
-                "verified",
-                "verification failed",
-            );
+                    (ModuleStatus::PendingRemoval, "pending removal".to_string())
+                }
+            } else {
+                classify_module_result(
+                    id,
+                    passed,
+                    if passed {
+                        ModuleOutcome::Ok
+                    } else {
+                        ModuleOutcome::Failed
+                    },
+                    &mod_notes,
+                    "",
+                    "verified",
+                    "verification failed",
+                )
+            };
 
             self.emit(AppEvent::ModuleFinished {
                 module: id,
@@ -1103,13 +1343,28 @@ impl<'a> Orchestrator<'a> {
             });
         }
 
+        records.sort_by_key(|r| module_order_index(r.module));
+
         let failed_modules: Vec<ModuleId> = records
             .iter()
             .filter(|r| matches!(r.status, ModuleStatus::Failed | ModuleStatus::NotRun))
             .map(|r| r.module)
             .collect();
-        let status_json = self.build_status_json(&reconciler, &config_sha256, &records, &notes);
-        let exit_code = cancel_code.unwrap_or(if has_failure(&status_json) { 1 } else { 0 });
+        let status_json = self.build_status_json(
+            &reconciler,
+            &config_sha256,
+            &records,
+            &desired_overrides,
+            &notes,
+            &extra_messages,
+        );
+        let exit_code = cancel_code.unwrap_or(
+            if has_failure_for_mode(&status_json, true) || inventory_unreadable.is_some() {
+                1
+            } else {
+                0
+            },
+        );
         let elapsed_ms = start.elapsed().as_millis() as u64;
 
         self.emit(AppEvent::Finished {
@@ -1178,7 +1433,9 @@ impl<'a> Orchestrator<'a> {
         reconciler: &Reconciler,
         config_sha256: &str,
         records: &[ModuleRunRecord],
+        desired_overrides: &BTreeMap<ModuleId, String>,
         notes: &[NoteRecord],
+        extra_messages: &[StatusMessage],
     ) -> StatusJson {
         let inputs: Vec<ModuleReportInput> = records
             .iter()
@@ -1188,10 +1445,10 @@ impl<'a> Orchestrator<'a> {
                 detail: r.detail.clone(),
                 elapsed_seconds: r.elapsed_ms as f64 / 1000.0,
                 last_outcome: r.last_outcome.clone(),
-                desired_state_override: None,
+                desired_state_override: desired_overrides.get(&r.module).cloned(),
             })
             .collect();
-        let messages: Vec<StatusMessage> = notes
+        let mut messages: Vec<StatusMessage> = notes
             .iter()
             .map(|n| StatusMessage {
                 kind: match n.kind {
@@ -1206,6 +1463,7 @@ impl<'a> Orchestrator<'a> {
                 message: n.message.clone(),
             })
             .collect();
+        messages.extend_from_slice(extra_messages);
         reconciler.build_status_json(
             VERSION,
             &self.run_id,
@@ -1222,13 +1480,22 @@ impl<'a> Orchestrator<'a> {
         mode: RunMode,
         config_sha256: &str,
         records: Vec<ModuleRunRecord>,
+        desired_overrides: &BTreeMap<ModuleId, String>,
         notes: Vec<NoteRecord>,
+        extra_messages: &[StatusMessage],
         tally: ToolTally,
         reconciler: &Reconciler,
         start: Instant,
         code: i32,
     ) -> RunSummary {
-        let status_json = self.build_status_json(reconciler, config_sha256, &records, &notes);
+        let status_json = self.build_status_json(
+            reconciler,
+            config_sha256,
+            &records,
+            desired_overrides,
+            &notes,
+            extra_messages,
+        );
         self.emit(AppEvent::Finished {
             exit_code: code,
             summary: format!("Cancelled (exit {code})"),
@@ -1270,6 +1537,82 @@ impl<'a> Orchestrator<'a> {
         };
         self.emit_log(None, LogLevel::Info, msg);
     }
+}
+
+fn module_order_index(id: ModuleId) -> usize {
+    ModuleId::ALL.iter().position(|&m| m == id).unwrap_or(0)
+}
+
+fn held_packages_count(inventory: &Inventory, id: ModuleId, protected: &BTreeSet<String>) -> usize {
+    match id {
+        ModuleId::Apt => inventory
+            .apt
+            .installed_packages
+            .iter()
+            .filter(|p| is_pkg_protected(p, protected))
+            .count(),
+        ModuleId::Shell => inventory
+            .shell
+            .installed_packages
+            .iter()
+            .filter(|p| is_pkg_protected(p, protected))
+            .count(),
+        _ => 0,
+    }
+}
+
+fn disabled_skip_detail(
+    inventory: &Inventory,
+    id: ModuleId,
+    protected: &BTreeSet<String>,
+) -> String {
+    if inventory.is_module_managed(id) {
+        let held = held_packages_count(inventory, id, protected);
+        if held > 0 {
+            return format!("disabled; {held} pkg(s) held by enabled modules");
+        }
+    }
+    "disabled in config".to_string()
+}
+
+fn classify_removal_result(
+    module: ModuleId,
+    outcome: ModuleOutcome,
+    notes: &[NoteRecord],
+    purge: bool,
+) -> (ModuleStatus, String) {
+    if outcome == ModuleOutcome::Failed {
+        return (ModuleStatus::Failed, "failed".to_string());
+    }
+    if outcome == ModuleOutcome::Drift {
+        return (
+            ModuleStatus::Warned,
+            "configuration drift preserved".to_string(),
+        );
+    }
+    let action = notes
+        .iter()
+        .find(|n| n.module == module && n.kind == NoteKind::Action);
+    let has_warning = outcome == ModuleOutcome::Warned
+        || notes
+            .iter()
+            .any(|n| n.module == module && n.kind == NoteKind::Warning);
+    let detail = if let Some(act) = action {
+        if act.summary == "-" || act.summary.is_empty() {
+            "removed; see required actions".to_string()
+        } else {
+            format!("removed; {}", act.summary)
+        }
+    } else if outcome == ModuleOutcome::NeedsAction {
+        "removed; see required actions".to_string()
+    } else if has_warning {
+        "removed; see warnings".to_string()
+    } else if purge {
+        "purged; verified".to_string()
+    } else {
+        "removed; verified".to_string()
+    };
+    (ModuleStatus::Removed, detail)
 }
 
 fn classify_module_result(
@@ -1365,7 +1708,9 @@ fn reconcile_firewall_result(
         .any(|n| n.module == ModuleId::Ufw && n.kind == NoteKind::Warning);
     let mut resolved = false;
     for row in records.iter_mut() {
-        if row.module != ModuleId::Ufw || row.status == ModuleStatus::Failed {
+        if row.module != ModuleId::Ufw
+            || matches!(row.status, ModuleStatus::Failed | ModuleStatus::Removed)
+        {
             continue;
         }
         match fw_result {

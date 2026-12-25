@@ -374,6 +374,7 @@ struct Symbols {
     info: &'static str,
     upgrade: &'static str,
     current: &'static str,
+    removed: &'static str,
     bullet: &'static str,
 }
 
@@ -389,6 +390,7 @@ impl Symbols {
                 info: "ℹ",
                 upgrade: "↑",
                 current: "○",
+                removed: "-",
                 bullet: "•",
             }
         } else {
@@ -401,6 +403,7 @@ impl Symbols {
                 info: "[ii]",
                 upgrade: "[^^]",
                 current: "[==]",
+                removed: "[--]",
                 bullet: "-",
             }
         }
@@ -475,6 +478,8 @@ impl PlainSink {
             p.bold, sym.arrow, title, p.reset
         );
         let mut ok = 0usize;
+        let mut removed = 0usize;
+        let mut pending_removal = 0usize;
         let mut skip = 0usize;
         let mut warn = 0usize;
         let mut fail = 0usize;
@@ -581,12 +586,19 @@ impl PlainSink {
                     );
                 }
                 ModuleStatus::PendingRemoval => {
-                    action += 1;
+                    pending_removal += 1;
+                    if summary.mode == RunMode::Status {
+                        failed_names.push(row.module.as_str().to_string());
+                    }
+                    let is_purge = row.detail.contains("purge");
+                    let (color, label) = if is_purge {
+                        (p.red, "Purge")
+                    } else {
+                        (p.yellow, "Remove")
+                    };
                     let _ = writeln!(
                         self.writer,
-                        "  {}{:<13}{} {:<18} {}{dur:>6}{suffix}{}",
-                        p.yellow,
-                        "Remove",
+                        "  {color}{label:<13}{} {:<18} {}{dur:>6}{suffix}{}",
                         p.reset,
                         row.module.as_str(),
                         p.dim,
@@ -594,7 +606,7 @@ impl PlainSink {
                     );
                 }
                 ModuleStatus::Removed => {
-                    ok += 1;
+                    removed += 1;
                     let _ = writeln!(
                         self.writer,
                         "  {}{:<13}{} {:<18} {}{dur:>6}{suffix}{}",
@@ -622,9 +634,19 @@ impl PlainSink {
         } else {
             "ready"
         };
+        let removed_part = if removed > 0 {
+            format!("   {}removed{}: {removed}", p.green, p.reset)
+        } else {
+            String::new()
+        };
+        let pending_part = if pending_removal > 0 {
+            format!("   {}remove{}: {pending_removal}", p.yellow, p.reset)
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             self.writer,
-            "  {}{ready_label}{}: {ok}   {}needs action{}: {action}   {}warned{}: {warn}   {}failed{}: {fail}",
+            "  {}{ready_label}{}: {ok}{removed_part}{pending_part}   {}needs action{}: {action}   {}warned{}: {warn}   {}failed{}: {fail}",
             p.green, p.reset, p.yellow, p.reset, p.yellow, p.reset, p.red, p.reset
         );
         let not_run_part = if not_run > 0 {
@@ -641,10 +663,15 @@ impl PlainSink {
         );
 
         let tally = summary.tally;
-        if tally.installed + tally.upgraded + tally.current > 0 {
+        if tally.installed + tally.upgraded + tally.removed + tally.current > 0 {
+            let tally_removed_part = if tally.removed > 0 {
+                format!("   {}removed{}: {}", p.yellow, p.reset, tally.removed)
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 self.writer,
-                "  {}installed{}: {}   {}upgraded{}: {}   {}current{}: {}",
+                "  {}installed{}: {}   {}upgraded{}: {}{tally_removed_part}   {}current{}: {}",
                 p.bright_green,
                 p.reset,
                 tally.installed,
@@ -697,7 +724,7 @@ impl PlainSink {
         }
 
         let _ = writeln!(self.writer);
-        if fail > 0 || not_run > 0 {
+        if fail > 0 || not_run > 0 || (summary.mode == RunMode::Status && pending_removal > 0) {
             if summary.mode == RunMode::Status {
                 let _ = writeln!(
                     self.writer,
@@ -739,11 +766,24 @@ impl PlainSink {
                 "  {}{} Dry run complete{} — no changes made.",
                 p.yellow, sym.info, p.reset
             );
-        } else if action > 0 {
-            let word = if action == 1 { "module" } else { "modules" };
+        } else if action > 0 || summary.notes.iter().any(|n| n.kind == NoteKind::Action) {
+            let action_count = if action > 0 {
+                action
+            } else {
+                let mut action_mods = std::collections::BTreeSet::new();
+                for n in summary.notes.iter().filter(|n| n.kind == NoteKind::Action) {
+                    action_mods.insert(n.module);
+                }
+                action_mods.len().max(1)
+            };
+            let word = if action_count == 1 {
+                "module"
+            } else {
+                "modules"
+            };
             let _ = writeln!(
                 self.writer,
-                "  {}{} {completion} finished; action required for {action} {word}.{} See Required actions above.",
+                "  {}{} {completion} finished; action required for {action_count} {word}.{} See Required actions above.",
                 p.yellow, sym.warn, p.reset
             );
             let _ = writeln!(
@@ -835,7 +875,7 @@ impl EventSink for PlainSink {
                     LogLevel::Installed => (p.bright_green, sym.ok),
                     LogLevel::Upgraded => (p.bright_cyan, sym.upgrade),
                     LogLevel::Current => (p.green, sym.current),
-                    LogLevel::Removed => (p.yellow, "-"),
+                    LogLevel::Removed => (p.yellow, sym.removed),
                 };
                 let _ = writeln!(self.writer, "  {color}{symbol}{} {message}", p.reset);
             }

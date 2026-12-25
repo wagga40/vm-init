@@ -25,11 +25,13 @@ use crate::config::editor::{open_in_editor, EditorResult};
 use crate::config::{load_and_validate, Config, ModuleId};
 use crate::events::{AppEvent, LogLevel};
 use crate::forge::ForgeClient;
+use crate::inventory::{Inventory, InventoryLoadState};
 use crate::layout::{ConfigOrigin, Layout};
 use crate::modules::ModuleFlags;
 use crate::orchestrator::{save_setup_config, Orchestrator, RunMode, RunSummary};
 use crate::output::{EventSink, LogFileSink};
 use crate::runtime::{Cancellation, EnvConfig, RealSystem, Redactor};
+use crate::state::StateStore;
 use crate::update::install_self_if_standalone;
 
 use crate::tui::layout::compute_layout;
@@ -241,6 +243,9 @@ pub struct TuiLaunchContext {
     pub restore_config: bool,
     pub no_upgrade: bool,
     pub verbose: bool,
+    pub purge: bool,
+    pub cli_users_explicit: bool,
+    pub inventory_load_state: InventoryLoadState,
     pub run_id: String,
     pub executable: String,
     pub log_sink: Option<LogFileSink>,
@@ -324,6 +329,7 @@ struct WorkerSpec {
     config_origin: String,
     executable: String,
     verbose: bool,
+    passwd_entries: Vec<TargetAccount>,
 }
 
 fn spawn_worker(spec: WorkerSpec) -> ActiveWorker {
@@ -354,7 +360,8 @@ fn spawn_worker(spec: WorkerSpec) -> ActiveWorker {
         .with_config_path(spec.config_path)
         .with_config_origin(spec.config_origin)
         .with_executable(spec.executable)
-        .with_env_config(spec.env);
+        .with_env_config(spec.env)
+        .with_passwd_entries(spec.passwd_entries);
 
         let res = match spec.mode {
             RunMode::Apply => orch.run_apply(),
@@ -398,7 +405,9 @@ pub fn run_tui(initial_mode: TuiMode, mut ctx: TuiLaunchContext) -> Result<i32, 
         ctx.executable.clone(),
         Some(ctx.env.prompt_timeout),
         Redactor::from_env(),
-    );
+    )
+    .with_inventory(ctx.inventory_load_state.clone())
+    .with_purge(ctx.purge);
 
     if let Some(ref notice) = ctx.update_notice {
         state.push_system_log(None, LogLevel::Info, notice);
@@ -432,6 +441,8 @@ pub fn run_tui(initial_mode: TuiMode, mut ctx: TuiLaunchContext) -> Result<i32, 
                 ctx.restore_config,
                 ctx.no_upgrade,
                 ctx.verbose,
+                ctx.purge,
+                ctx.cli_users_explicit,
                 &ctx.run_id,
                 &ctx.executable,
                 log_sink,
@@ -497,6 +508,8 @@ fn run_tui_event_loop(
     restore_config: bool,
     no_upgrade: bool,
     verbose: bool,
+    purge: bool,
+    cli_users_explicit: bool,
     run_id: &str,
     executable: &str,
     log_sink: &mut Option<LogFileSink>,
@@ -519,13 +532,18 @@ fn run_tui_event_loop(
         restore_config,
         no_upgrade,
         verbose,
+        purge,
+        cli_users_explicit,
         run_id,
         executable,
     };
 
+    let mut last_worker_mode: Option<RunMode> = None;
+
     match initial_mode {
         TuiMode::Setup => {}
         TuiMode::Apply | TuiMode::RepairFailed => {
+            last_worker_mode = Some(RunMode::Apply);
             *worker = start_run_worker(
                 state,
                 &spawn_ctx,
@@ -538,6 +556,7 @@ fn run_tui_event_loop(
             );
         }
         TuiMode::Plan => {
+            last_worker_mode = Some(RunMode::Plan);
             *worker = start_run_worker(
                 state,
                 &spawn_ctx,
@@ -550,6 +569,7 @@ fn run_tui_event_loop(
             );
         }
         TuiMode::Status => {
+            last_worker_mode = Some(RunMode::Status);
             *worker = start_run_worker(
                 state,
                 &spawn_ctx,
@@ -604,6 +624,7 @@ fn run_tui_event_loop(
                 sink.finish();
             }
             let was_stopping = state.phase == RunPhase::Stopping || cancel.is_cancelled();
+            let was_apply = last_worker_mode.take() == Some(RunMode::Apply);
             match result {
                 Ok(summary) => state.apply_summary(&summary),
                 Err(msg) => {
@@ -613,6 +634,21 @@ fn run_tui_event_loop(
                     state.set_banner(BannerTone::Err, msg.clone());
                     state.push_system_log(None, LogLevel::Fail, &msg);
                 }
+            }
+            if was_apply {
+                let state_store = StateStore::open(layout.state_file.clone());
+                let reloaded = Inventory::load_or_bootstrap(
+                    &layout.state_dir,
+                    &state_store,
+                    None,
+                    passwd_entries,
+                    None,
+                )
+                .map_or_else(
+                    |err| InventoryLoadState::Unreadable(err.to_string()),
+                    InventoryLoadState::Loaded,
+                );
+                state.set_inventory(reloaded);
             }
             if state.firewall_countdown.is_some() {
                 state.sync_firewall_state_from_dir(&layout.state_dir, run_id);
@@ -666,6 +702,7 @@ fn run_tui_event_loop(
                         }
                         UserAction::RunPlan => {
                             if worker.is_none() {
+                                last_worker_mode = Some(RunMode::Plan);
                                 *worker = start_run_worker(
                                     state,
                                     &spawn_ctx,
@@ -702,6 +739,7 @@ fn run_tui_event_loop(
                                         deferred_log,
                                         state,
                                     );
+                                    last_worker_mode = Some(RunMode::Apply);
                                     *worker = start_run_worker(
                                         state,
                                         &spawn_ctx,
@@ -717,6 +755,7 @@ fn run_tui_event_loop(
                         }
                         UserAction::RestoreModule(module) => {
                             if worker.is_none() {
+                                last_worker_mode = Some(RunMode::Apply);
                                 *worker = start_run_worker(
                                     state,
                                     &spawn_ctx,
@@ -732,6 +771,7 @@ fn run_tui_event_loop(
                         UserAction::RepairFailed => {
                             if worker.is_none() && !state.failed_modules.is_empty() {
                                 let failed = state.failed_modules.clone();
+                                last_worker_mode = Some(RunMode::Apply);
                                 *worker = start_run_worker(
                                     state,
                                     &spawn_ctx,
@@ -797,6 +837,8 @@ struct WorkerLaunchRef<'a> {
     restore_config: bool,
     no_upgrade: bool,
     verbose: bool,
+    purge: bool,
+    cli_users_explicit: bool,
     run_id: &'a str,
     executable: &'a str,
 }
@@ -840,8 +882,8 @@ fn start_run_worker(
             dry_run: run_mode == RunMode::Plan,
             verify: run_mode == RunMode::Status,
             verbose: ctx.verbose,
-            purge: false,
-            cli_users_explicit: false,
+            purge: ctx.purge,
+            cli_users_explicit: ctx.cli_users_explicit,
         },
         only: effective_only,
         skip: ctx.skip.to_vec(),
@@ -853,6 +895,7 @@ fn start_run_worker(
         config_origin: config_origin.as_str().to_string(),
         executable: ctx.executable.to_string(),
         verbose: ctx.verbose,
+        passwd_entries: ctx.passwd_entries.to_vec(),
     };
     Some(spawn_worker(spec))
 }
@@ -908,8 +951,11 @@ fn resolve_target_users_for_tui(
     let needs_users = state.mode == TuiMode::Setup
         || !state.selected_users.is_empty()
         || !state.config.users.is_empty()
-        || (!is_excluded(ModuleId::Shell) && state.config.shell.enabled)
-        || (!is_excluded(ModuleId::Docker) && state.config.docker.enabled);
+        || (!is_excluded(ModuleId::Shell)
+            && (state.config.shell.enabled || state.inventory.is_module_managed(ModuleId::Shell)))
+        || (!is_excluded(ModuleId::Docker)
+            && (state.config.docker.enabled
+                || state.inventory.is_module_managed(ModuleId::Docker)));
     if !needs_users || ctx.passwd_entries.is_empty() {
         return Ok(Vec::new());
     }

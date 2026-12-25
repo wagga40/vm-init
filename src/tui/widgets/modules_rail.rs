@@ -138,6 +138,15 @@ fn format_module_row(
         | ModuleVisualStatus::NeedsAction => ("▲", theme.warn_style()),
         ModuleVisualStatus::Failed => ("✘", theme.err_style()),
         ModuleVisualStatus::Blocked => ("⊘", theme.warn_style()),
+        ModuleVisualStatus::PendingRemoval => (
+            "−",
+            if state.purge {
+                theme.err_style()
+            } else {
+                theme.warn_style()
+            },
+        ),
+        ModuleVisualStatus::Removed => ("−", theme.ok_style()),
         ModuleVisualStatus::Disabled | ModuleVisualStatus::Excluded => ("○", theme.dim_style()),
         ModuleVisualStatus::Queued | ModuleVisualStatus::NotRun => ("·", theme.dim_style()),
     };
@@ -149,10 +158,10 @@ fn format_module_row(
                 theme.warn_style().add_modifier(Modifier::BOLD),
             )
         } else {
-            default_status_tag(entry, theme)
+            default_status_tag(entry, state.purge, theme)
         }
     } else {
-        default_status_tag(entry, theme)
+        default_status_tag(entry, state.purge, theme)
     };
 
     let bar_span = if selected {
@@ -211,7 +220,7 @@ fn format_module_row(
     ])
 }
 
-fn default_status_tag(entry: &ModuleEntry, theme: &Theme) -> (String, Style) {
+fn default_status_tag(entry: &ModuleEntry, purge: bool, theme: &Theme) -> (String, Style) {
     match entry.status {
         ModuleVisualStatus::Running => match entry.progress_percent {
             Some(pct) => (format!("{pct}%"), theme.accent2_style()),
@@ -226,6 +235,14 @@ fn default_status_tag(entry: &ModuleEntry, theme: &Theme) -> (String, Style) {
         ModuleVisualStatus::NeedsAction => ("action".to_string(), theme.warn_style()),
         ModuleVisualStatus::Failed => ("fail".to_string(), theme.err_style()),
         ModuleVisualStatus::Blocked => ("blocked".to_string(), theme.warn_style()),
+        ModuleVisualStatus::PendingRemoval => {
+            if purge {
+                ("purge".to_string(), theme.err_style())
+            } else {
+                ("remove".to_string(), theme.warn_style())
+            }
+        }
+        ModuleVisualStatus::Removed => ("removed".to_string(), theme.ok_style()),
         ModuleVisualStatus::Disabled => ("off".to_string(), theme.dim_style()),
         ModuleVisualStatus::Excluded => ("skip".to_string(), theme.dim_style()),
         ModuleVisualStatus::Queued => ("queued".to_string(), theme.dim_style()),

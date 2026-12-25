@@ -451,7 +451,7 @@ pub fn apply_with_github_base(
     Ok(ctx.outcome_since(ModuleId::GithubReleases, note_start))
 }
 
-fn desired_release_keys(config: &Config) -> BTreeSet<String> {
+pub(crate) fn desired_release_keys(config: &Config) -> BTreeSet<String> {
     let mut keys = BTreeSet::new();
     for entry in &config.github_releases.generic {
         if !entry.binary.is_empty() {

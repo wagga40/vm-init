@@ -160,6 +160,38 @@ sudo vm-init repair failed
   log files strip ANSI sequences and redact tokens.
 - `status --json` writes schema v1 to stdout (`configuration_state`: `in_sync`,
   `pending`, `drifted`, `unknown`, `not_checked`) and diagnostics to stderr.
+  Pending removals for disabled managed modules emit `status: "pending_removal"`
+  (`desired_state: "absent"`) and exit `1` on `status` (`plan` exits `0`); completed
+  removals emit `status: "removed"`.
+- If `<state_dir>/inventory.json` is unreadable (for example, running `status`
+  without `sudo`) or corrupt, `apply` and `plan` fail with an error rather than
+  guessing ownership, while `status --json` emits valid schema v1 JSON with
+  `configuration_state: "unknown"` and exits `1`.
+
+## Declarative clean removal
+
+`vm-init` records per-module ownership in `<state_dir>/inventory.json` (mode `0600`,
+saved incrementally after each module completes during `apply`). Whole-module removals
+run first in reverse dependency order (`shell` -> ... -> `fail2ban` -> `ufw` -> `apt`)
+before enabled modules converge forward; output stays in canonical module order.
+
+```bash
+sudo vm-init plan                    # preview removals (exit 0)
+sudo vm-init apply                   # remove owned resources, keep /var/lib/docker
+sudo vm-init apply --purge           # purge packages and delete managed data dirs
+sudo vm-init status                  # exits 1 if pending removals remain
+```
+
+- `--only` and `--skip` exclude modules from removal as well as apply.
+- Externally edited configs/rules are preserved as drift during removal unless
+  `--restore-config` or `--force` is supplied.
+- Clean removals that emit advisory warnings (`ufw` disabled) or required actions
+  (`kernel` reboot required) stay `removed` while still displaying all notes.
+- Hosts upgraded from v2.0.x without `inventory.json` bootstrap lazily from existing
+  state and baselines; pre-inventory APT packages are never auto-uninstalled and emit
+  a manual-cleanup warning if `apt` is disabled.
+- `repair failed` resumes failed removal modules and preserves `last.purge` and
+  `last.cli_users_explicit`.
 
 ## Interruption and recovery
 
@@ -208,6 +240,6 @@ sudo vm-init repair failed
 | `VM_INIT_FIREWALL_CONFIRM_SECONDS` | `120`s |
 | `VM_INIT_CURL_CONNECT_TIMEOUT` / `VM_INIT_CURL_MAX_TIME` | `15`s / `300`s |
 | `VM_INIT_RETRIES` / `VM_INIT_RETRY_DELAY` | `3` (1–10) / `2`s (0–99) |
-| `VM_INIT_FORCE` / `VM_INIT_NO_UPGRADE` / `VM_INIT_RESTORE_CONFIG` | `0`; set `1` as default for matching CLI flags |
+| `VM_INIT_FORCE` / `VM_INIT_NO_UPGRADE` / `VM_INIT_RESTORE_CONFIG` / `VM_INIT_PURGE` | `0`; set `1` as default for matching CLI flags |
 | `GH_TOKEN` / `GITHUB_TOKEN` | Token for private GitHub repositories |
 | `NO_COLOR` / `VM_INIT_NO_COLOR` / `VM_INIT_FORCE_COLOR` | Color overrides |

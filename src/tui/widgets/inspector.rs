@@ -6,6 +6,10 @@ use ratatui::Frame;
 
 use crate::config::ModuleId;
 use crate::events::NoteKind;
+use crate::modules::apt::configured_packages;
+use crate::modules::github_releases::desired_release_keys;
+use crate::modules::shell::shell_required_packages;
+use crate::modules::{is_pkg_protected, protected_apt_packages};
 use crate::tui::state::{
     AppState, BannerTone, DriftEntry, FocusPane, ModuleVisualStatus, RunPhase, TuiMode,
 };
@@ -328,6 +332,12 @@ fn build_setup_lines(
         Span::styled(" FILTERED ", theme.pill_style(theme.warn))
     } else if entry.enabled {
         Span::styled(" ON ", theme.pill_style(theme.ok))
+    } else if entry.status == ModuleVisualStatus::PendingRemoval {
+        if state.purge {
+            Span::styled(" PURGE ", theme.pill_style(theme.err))
+        } else {
+            Span::styled(" REMOVE ", theme.pill_style(theme.warn))
+        }
     } else {
         Span::styled(" OFF ", theme.pill_style(theme.dim))
     };
@@ -514,6 +524,7 @@ fn build_summary_lines(
     theme: &Theme,
 ) {
     let mut ready = 0usize;
+    let mut removed = 0usize;
     let mut warned = 0usize;
     let mut actions = 0usize;
     let mut failed = 0usize;
@@ -521,8 +532,9 @@ fn build_summary_lines(
     for m in &state.modules {
         match m.status {
             ModuleVisualStatus::Ok => ready += 1,
+            ModuleVisualStatus::Removed => removed += 1,
             ModuleVisualStatus::Warned | ModuleVisualStatus::Drift => warned += 1,
-            ModuleVisualStatus::NeedsAction => actions += 1,
+            ModuleVisualStatus::NeedsAction | ModuleVisualStatus::PendingRemoval => actions += 1,
             ModuleVisualStatus::Failed => failed += 1,
             ModuleVisualStatus::NotRun | ModuleVisualStatus::Blocked => not_run += 1,
             _ => {}
@@ -534,11 +546,17 @@ fn build_summary_lines(
     } else {
         "Ready"
     };
-    lines.push(Line::from(vec![
-        Span::styled(
-            format!("{heading_label}: {ready}  "),
-            theme.ok_style().add_modifier(Modifier::BOLD),
-        ),
+    let mut count_spans = vec![Span::styled(
+        format!("{heading_label}: {ready}  "),
+        theme.ok_style().add_modifier(Modifier::BOLD),
+    )];
+    if removed > 0 {
+        count_spans.push(Span::styled(
+            format!("Removed: {removed}  "),
+            theme.accent2_style().add_modifier(Modifier::BOLD),
+        ));
+    }
+    count_spans.extend([
         Span::styled(format!("Warnings: {warned}  "), theme.warn_style()),
         Span::styled(format!("Actions: {actions}  "), theme.warn_style()),
         Span::styled(
@@ -550,10 +568,12 @@ fn build_summary_lines(
             },
         ),
         Span::styled(format!("Not run: {not_run}"), theme.dim_style()),
-    ]));
+    ]);
+    lines.push(Line::from(count_spans));
 
-    if state.tally.installed + state.tally.upgraded + state.tally.current > 0 {
-        lines.push(Line::from(vec![
+    if state.tally.installed + state.tally.upgraded + state.tally.removed + state.tally.current > 0
+    {
+        let mut tally_spans = vec![
             Span::styled("Tools: ", theme.dim_style()),
             Span::styled(
                 format!("+{} installed  ", state.tally.installed),
@@ -563,11 +583,18 @@ fn build_summary_lines(
                 format!("↑{} upgraded  ", state.tally.upgraded),
                 theme.accent2_style(),
             ),
-            Span::styled(
-                format!("○{} current", state.tally.current),
-                theme.dim_style(),
-            ),
-        ]));
+        ];
+        if state.tally.removed > 0 {
+            tally_spans.push(Span::styled(
+                format!("-{} removed  ", state.tally.removed),
+                theme.warn_style(),
+            ));
+        }
+        tally_spans.push(Span::styled(
+            format!("○{} current", state.tally.current),
+            theme.dim_style(),
+        ));
+        lines.push(Line::from(tally_spans));
     }
 
     // Selected module detail
@@ -715,11 +742,27 @@ fn build_unified_diff(expected: &str, observed: &str) -> Vec<DiffLine> {
 
 fn preview_config_lines(state: &AppState, module: ModuleId) -> Vec<String> {
     let cfg = &state.config;
-    match module {
+    let inv = &state.inventory;
+    let protected = protected_apt_packages(cfg);
+    let verb = if state.purge { "Purge" } else { "Remove" };
+
+    if !cfg.is_enabled(module) && inv.has_actionable_removal(module, cfg, &protected) {
+        return preview_module_removal_lines(inv, module, &protected, verb, state.purge);
+    }
+
+    let mut out = match module {
         ModuleId::Apt => {
             let pkg_count: usize = cfg.apt.packages.values().map(Vec::len).sum();
             let groups = cfg.apt.packages.len();
-            vec![format!("{pkg_count} package(s) across {groups} group(s)")]
+            let mut lines = vec![format!("{pkg_count} package(s) across {groups} group(s)")];
+            let desired: std::collections::BTreeSet<String> =
+                configured_packages(cfg).into_iter().collect();
+            for pkg in &inv.apt.installed_packages {
+                if !desired.contains(pkg) && !is_pkg_protected(pkg, &protected) {
+                    lines.push(format!("- {verb} {pkg}"));
+                }
+            }
+            lines
         }
         ModuleId::Ufw => vec![
             format!(
@@ -752,35 +795,179 @@ fn preview_config_lines(state: &AppState, module: ModuleId) -> Vec<String> {
             "Install Docker Engine + Compose and add users ({}) to docker group",
             state.selected_users.join(", ")
         )],
-        ModuleId::Python => vec![format!("pipx tools: {}", cfg.python.tools.join(", "))],
-        ModuleId::GithubTools => vec![format!(
-            "gh: {}, act: {}",
-            cfg.github_tools.gh, cfg.github_tools.act
-        )],
+        ModuleId::Python => {
+            let mut lines = vec![format!("pipx tools: {}", cfg.python.tools.join(", "))];
+            for tool in &inv.python.tools {
+                if !cfg.python.tools.contains(tool) {
+                    lines.push(format!("- {verb} {tool}"));
+                }
+            }
+            lines
+        }
+        ModuleId::GithubTools => {
+            let mut lines = vec![format!(
+                "gh: {}, act: {}",
+                cfg.github_tools.gh, cfg.github_tools.act
+            )];
+            if !cfg.github_tools.gh && inv.github_tools.gh_managed {
+                lines.push(format!("- {verb} gh"));
+            }
+            if !cfg.github_tools.act && inv.github_tools.act_managed {
+                lines.push(format!("- {verb} act"));
+            }
+            lines
+        }
         ModuleId::GithubReleases => {
             let custom_on = cfg.github_releases.custom.values().filter(|&&v| v).count();
-            vec![format!(
+            let mut lines = vec![format!(
                 "{} generic release(s), {custom_on} custom release(s)",
                 cfg.github_releases.generic.len()
-            )]
+            )];
+            let desired = desired_release_keys(cfg);
+            for key in inv.github_releases.items.keys() {
+                if !desired.contains(key) {
+                    lines.push(format!("- {verb} {key}"));
+                }
+            }
+            lines
         }
         ModuleId::Yazi => {
             vec!["Configure Yazi APT repository & install yazi package".to_string()]
         }
-        ModuleId::Shell => vec![
-            format!(
-                "Default shell: {} for {}",
-                cfg.shell.default_shell,
-                state.selected_users.join(", ")
-            ),
-            format!(
-                "fisher={} tide={} zoxide={} direnv={} ({} aliases)",
-                cfg.shell.fisher,
-                cfg.shell.tide,
-                cfg.shell.zoxide,
-                cfg.shell.direnv,
-                cfg.shell.aliases.len()
-            ),
-        ],
+        ModuleId::Shell => {
+            let mut lines = vec![
+                format!(
+                    "Default shell: {} for {}",
+                    cfg.shell.default_shell,
+                    state.selected_users.join(", ")
+                ),
+                format!(
+                    "fisher={} tide={} zoxide={} direnv={} ({} aliases)",
+                    cfg.shell.fisher,
+                    cfg.shell.tide,
+                    cfg.shell.zoxide,
+                    cfg.shell.direnv,
+                    cfg.shell.aliases.len()
+                ),
+            ];
+            if !cfg.shell.tide && inv.shell.accounts.values().any(|a| a.tide_installed) {
+                lines.push(format!("- {verb} tide"));
+            }
+            if !cfg.shell.fisher && inv.shell.accounts.values().any(|a| a.fisher_installed) {
+                lines.push(format!("- {verb} fisher"));
+            }
+            let required: std::collections::BTreeSet<String> =
+                shell_required_packages(&cfg.shell).into_iter().collect();
+            for pkg in &inv.shell.installed_packages {
+                if !required.contains(pkg) && !is_pkg_protected(pkg, &protected) {
+                    lines.push(format!("- {verb} {pkg}"));
+                }
+            }
+            lines
+        }
+    };
+    if out.is_empty() {
+        out.push("No pending changes".to_string());
     }
+    out
+}
+
+fn preview_module_removal_lines(
+    inv: &crate::inventory::Inventory,
+    module: ModuleId,
+    protected: &std::collections::BTreeSet<String>,
+    verb: &str,
+    purge: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    match module {
+        ModuleId::Apt => {
+            for pkg in &inv.apt.installed_packages {
+                if !is_pkg_protected(pkg, protected) {
+                    lines.push(format!("- {verb} {pkg}"));
+                }
+            }
+            if inv.apt.legacy_untracked {
+                lines.push("- Clear legacy untracked APT marker (manual cleanup only)".to_string());
+            }
+        }
+        ModuleId::Ufw => {
+            lines.push(format!("- {verb} vm-init UFW rules and disable firewall"));
+            if inv.ufw.installed_package {
+                lines.push(format!("- {verb} ufw package"));
+            }
+        }
+        ModuleId::Fail2ban => {
+            lines.push(format!("- {verb} fail2ban jail config and disable service"));
+            if inv.fail2ban.installed_package {
+                lines.push(format!("- {verb} fail2ban package"));
+            }
+        }
+        ModuleId::Kernel => {
+            if inv.kernel.mitigations_off_added {
+                lines.push(format!(
+                    "- {verb} mitigations=off from GRUB (reboot required)"
+                ));
+            } else {
+                lines.push(format!("- {verb} kernel baseline state"));
+            }
+        }
+        ModuleId::Dns => {
+            lines.push(format!("- {verb} dnsproxy and restore resolver settings"));
+            if inv.dns.installed_dnsutils {
+                lines.push(format!("- {verb} dnsutils package"));
+            }
+        }
+        ModuleId::Docker => {
+            lines.push(format!("- {verb} Docker services, repo, and group access"));
+            for pkg in &inv.docker.installed_packages {
+                if !is_pkg_protected(pkg, protected) {
+                    lines.push(format!("- {verb} {pkg}"));
+                }
+            }
+            if purge {
+                lines.push("- Purge /var/lib/docker, /var/lib/containerd, /etc/docker".to_string());
+            } else {
+                lines.push("  Preserves /var/lib/docker (pass --purge to delete)".to_string());
+            }
+        }
+        ModuleId::Python => {
+            for tool in &inv.python.tools {
+                lines.push(format!("- {verb} {tool}"));
+            }
+        }
+        ModuleId::GithubTools => {
+            if inv.github_tools.gh_managed {
+                lines.push(format!("- {verb} gh"));
+            }
+            if inv.github_tools.act_managed {
+                lines.push(format!("- {verb} act"));
+            }
+        }
+        ModuleId::GithubReleases => {
+            for key in inv.github_releases.items.keys() {
+                lines.push(format!("- {verb} {key}"));
+            }
+        }
+        ModuleId::Yazi => {
+            lines.push(format!("- {verb} Yazi APT repository"));
+            if inv.yazi.installed_package {
+                lines.push(format!("- {verb} yazi package"));
+            }
+        }
+        ModuleId::Shell => {
+            for acct in inv.shell.accounts.keys() {
+                lines.push(format!("- {verb} shell config for {acct}"));
+            }
+            for pkg in &inv.shell.installed_packages {
+                if !is_pkg_protected(pkg, protected) {
+                    lines.push(format!("- {verb} {pkg}"));
+                }
+            }
+        }
+    }
+    if lines.is_empty() {
+        lines.push(format!("- {verb} managed resources"));
+    }
+    lines
 }

@@ -20,12 +20,13 @@ use vm_init::config::accounts::TargetAccount;
 use vm_init::config::editor::{open_in_editor_with, EditorResult};
 use vm_init::config::{load_and_validate, Config, ModuleId};
 use vm_init::events::{AppEvent, LogLevel, NoteKind, ProgressUpdate};
+use vm_init::inventory::{Inventory, InventoryLoadState};
 use vm_init::layout::{Layout, ManagedMeta};
-use vm_init::modules::{Module, ModuleCtx, ModuleFlags, ModuleOutcome};
+use vm_init::modules::{Module, ModuleCtx, ModuleFlags, ModuleOutcome, ToolTally};
 use vm_init::orchestrator::{
     load_failed_run, resolve_forge_override, run_list_modules, run_plain_setup_wizard, run_prepare,
-    run_write_default_config, BufReadPrompt, FdPrompt, Orchestrator, PromptInput, PromptReader,
-    RunMode, SetupWizardOutcome, SetupWizardRequest,
+    run_write_default_config, BufReadPrompt, FdPrompt, Orchestrator, OrchestratorError,
+    PromptInput, PromptReader, RunMode, SetupWizardOutcome, SetupWizardRequest,
 };
 use vm_init::output::{
     strip_ansi, EventDispatcher, EventSink, JsonStatusSink, LogFileSink, OutputError, PlainSink,
@@ -1512,3 +1513,717 @@ trait TapMut: Sized {
     }
 }
 impl<T> TapMut for T {}
+
+struct RemovalStubModule {
+    id: ModuleId,
+    events: Arc<Mutex<Vec<(ModuleId, &'static str)>>>,
+    apply_result: Result<ModuleOutcome>,
+    remove_result: Result<ModuleOutcome>,
+    verify_absent_ok: bool,
+    on_apply: Option<ApplyHook>,
+    on_remove: Option<ApplyHook>,
+    plan_remove_lines: Vec<String>,
+}
+
+impl RemovalStubModule {
+    fn new(id: ModuleId, events: Arc<Mutex<Vec<(ModuleId, &'static str)>>>) -> Self {
+        Self {
+            id,
+            events,
+            apply_result: Ok(ModuleOutcome::Ok),
+            remove_result: Ok(ModuleOutcome::Ok),
+            verify_absent_ok: true,
+            on_apply: None,
+            on_remove: None,
+            plan_remove_lines: vec![format!("remove {}", id.as_str())],
+        }
+    }
+
+    fn with_on_apply(mut self, f: impl Fn(&mut ModuleCtx<'_>) + 'static) -> Self {
+        self.on_apply = Some(Box::new(f));
+        self
+    }
+
+    fn with_on_remove(mut self, f: impl Fn(&mut ModuleCtx<'_>) + 'static) -> Self {
+        self.on_remove = Some(Box::new(f));
+        self
+    }
+
+    fn with_remove_result(mut self, res: Result<ModuleOutcome>) -> Self {
+        self.remove_result = res;
+        self
+    }
+
+    fn with_verify_absent(mut self, ok: bool) -> Self {
+        self.verify_absent_ok = ok;
+        self
+    }
+}
+
+impl Module for RemovalStubModule {
+    fn id(&self) -> ModuleId {
+        self.id
+    }
+
+    fn description(&self) -> &'static str {
+        "removal stub"
+    }
+
+    fn inspect(&self, _ctx: &mut ModuleCtx<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn plan(&self, _ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
+        Ok(vec![format!("apply {}", self.id.as_str())])
+    }
+
+    fn apply(&self, ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome> {
+        self.events.lock().expect("events").push((self.id, "apply"));
+        if let Some(ref hook) = self.on_apply {
+            hook(ctx);
+        }
+        match &self.apply_result {
+            Ok(outcome) => Ok(*outcome),
+            Err(err) => Err(anyhow!("{err}")),
+        }
+    }
+
+    fn verify(&self, _ctx: &mut ModuleCtx<'_>) -> Result<bool> {
+        Ok(true)
+    }
+
+    fn inspect_remove(&self, _ctx: &mut ModuleCtx<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn plan_remove(&self, _ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
+        Ok(self.plan_remove_lines.clone())
+    }
+
+    fn remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome> {
+        self.events
+            .lock()
+            .expect("events")
+            .push((self.id, "remove"));
+        if let Some(ref hook) = self.on_remove {
+            hook(ctx);
+        }
+        match &self.remove_result {
+            Ok(outcome) => Ok(*outcome),
+            Err(err) => Err(anyhow!("{err}")),
+        }
+    }
+
+    fn verify_absent(&self, _ctx: &mut ModuleCtx<'_>) -> Result<bool> {
+        Ok(self.verify_absent_ok)
+    }
+}
+
+#[test]
+fn orchestrator_runs_removals_first_in_reverse_order_and_emits_canonical_module_order() {
+    let temp = TempDir::new().expect("tempdir");
+    let layout = make_layout(&temp);
+    let runner = MockSystem::new(&[]);
+
+    let mut inv = Inventory::default();
+    inv.apt.managed = true;
+    inv.apt.installed_packages.insert("htop".to_string());
+    inv.ufw.managed = true;
+    inv.fail2ban.managed = true;
+    inv.shell.managed = true;
+    inv.shell.installed_packages.insert("direnv".to_string());
+    inv.save(&layout.state_dir).expect("save inventory");
+
+    let mut cfg = config_with_enabled(&[ModuleId::Ufw]);
+    cfg.apt.enabled = false;
+    cfg.fail2ban.enabled = false;
+    cfg.shell.enabled = false;
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    // Deliberately provide stub modules out of order to ensure canonical ordering is enforced.
+    let modules: Vec<Box<dyn Module>> = vec![
+        Box::new(RemovalStubModule::new(ModuleId::Shell, Arc::clone(&events))),
+        Box::new(RemovalStubModule::new(ModuleId::Apt, Arc::clone(&events))),
+        Box::new(RemovalStubModule::new(ModuleId::Ufw, Arc::clone(&events))),
+        Box::new(RemovalStubModule::new(
+            ModuleId::Fail2ban,
+            Arc::clone(&events),
+        )),
+    ];
+
+    let mut orch = Orchestrator::new(
+        &runner,
+        None,
+        layout.clone(),
+        cfg,
+        sample_accounts(),
+        ModuleFlags::default(),
+        vec![],
+        vec![],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("20261225T180000Z-order")
+    .with_skip_preflight(true)
+    .with_inventory(InventoryLoadState::Loaded(inv.clone()))
+    .with_modules(modules);
+
+    let summary = orch.run_apply().expect("run_apply");
+    assert_eq!(summary.exit_code, 0);
+    assert_eq!(
+        *events.lock().expect("events"),
+        vec![
+            (ModuleId::Shell, "remove"),
+            (ModuleId::Fail2ban, "remove"),
+            (ModuleId::Apt, "remove"),
+            (ModuleId::Ufw, "apply"),
+        ]
+    );
+    assert_eq!(
+        summary.modules.iter().map(|r| r.module).collect::<Vec<_>>(),
+        vec![
+            ModuleId::Apt,
+            ModuleId::Ufw,
+            ModuleId::Fail2ban,
+            ModuleId::Shell
+        ]
+    );
+    assert_eq!(
+        summary
+            .status_json
+            .modules
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["apt", "ufw", "fail2ban", "shell"]
+    );
+
+    // `--skip shell` prevents shell removal.
+    let skip_events = Arc::new(Mutex::new(Vec::new()));
+    let skip_modules: Vec<Box<dyn Module>> = vec![
+        Box::new(RemovalStubModule::new(
+            ModuleId::Shell,
+            Arc::clone(&skip_events),
+        )),
+        Box::new(RemovalStubModule::new(
+            ModuleId::Fail2ban,
+            Arc::clone(&skip_events),
+        )),
+    ];
+    let mut skip_cfg = Config::default();
+    skip_cfg.apt.enabled = false;
+    skip_cfg.shell.enabled = false;
+    skip_cfg.fail2ban.enabled = false;
+    let mut skip_orch = Orchestrator::new(
+        &runner,
+        None,
+        layout.clone(),
+        skip_cfg,
+        sample_accounts(),
+        ModuleFlags::default(),
+        vec![],
+        vec![ModuleId::Shell],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("20261225T180001Z-skip")
+    .with_skip_preflight(true)
+    .with_inventory(InventoryLoadState::Loaded(inv))
+    .with_modules(skip_modules);
+    let skip_summary = skip_orch.run_apply().expect("skip run_apply");
+    assert_eq!(
+        *skip_events.lock().expect("events"),
+        vec![(ModuleId::Fail2ban, "remove")]
+    );
+    let shell_rec = skip_summary
+        .modules
+        .iter()
+        .find(|r| r.module == ModuleId::Shell)
+        .expect("shell record");
+    assert_eq!(shell_rec.status, ModuleStatus::Skipped);
+    assert_eq!(shell_rec.detail, "excluded by filter");
+
+    // Disabled apt whose only installed_packages are protected by enabled shell -> Skipped with held-packages detail.
+    let mut held_inv = Inventory::default();
+    held_inv.apt.managed = true;
+    held_inv.apt.installed_packages.insert("fish".to_string());
+    held_inv.apt.installed_packages.insert("zoxide".to_string());
+    let mut held_cfg = Config::default();
+    held_cfg.apt.enabled = false;
+    held_cfg.shell.enabled = true;
+    held_cfg.shell.default_shell = "fish".to_string();
+    held_cfg.shell.zoxide = true;
+    let held_events = Arc::new(Mutex::new(Vec::new()));
+    let mut held_orch = Orchestrator::new(
+        &runner,
+        None,
+        layout,
+        held_cfg,
+        sample_accounts(),
+        ModuleFlags::default(),
+        vec![],
+        vec![],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("20261225T180002Z-held")
+    .with_skip_preflight(true)
+    .with_inventory(InventoryLoadState::Loaded(held_inv))
+    .with_modules(vec![
+        Box::new(RemovalStubModule::new(
+            ModuleId::Apt,
+            Arc::clone(&held_events),
+        )),
+        Box::new(RemovalStubModule::new(
+            ModuleId::Shell,
+            Arc::clone(&held_events),
+        )),
+    ]);
+    let held_summary = held_orch.run_apply().expect("held run_apply");
+    let apt_rec = held_summary
+        .modules
+        .iter()
+        .find(|r| r.module == ModuleId::Apt)
+        .expect("apt record");
+    assert_eq!(apt_rec.status, ModuleStatus::Skipped);
+    assert_eq!(apt_rec.detail, "disabled; 2 pkg(s) held by enabled modules");
+    assert_eq!(
+        *held_events.lock().expect("events"),
+        vec![(ModuleId::Shell, "apply")]
+    );
+}
+
+#[test]
+fn orchestrator_saves_inventory_incrementally_and_keeps_removed_status_with_notes() {
+    let temp = TempDir::new().expect("tempdir");
+    let layout = make_layout(&temp);
+    let runner = MockSystem::new(&[]);
+
+    // Review Focus #1: Shell removes cleanly (mutating inventory), Fail2ban fails ->
+    // inventory.json on disk already cleared Shell, last.failed contains fail2ban, last.purge=1.
+    let mut inv = Inventory::default();
+    inv.shell.managed = true;
+    inv.shell.installed_packages.insert("direnv".to_string());
+    inv.fail2ban.managed = true;
+    inv.kernel.managed = true;
+    inv.kernel.mitigations_off_added = true;
+    inv.ufw.managed = true;
+    inv.save(&layout.state_dir).expect("save inventory");
+
+    let mut cfg = Config::default();
+    cfg.apt.enabled = false;
+    cfg.shell.enabled = false;
+    cfg.fail2ban.enabled = false;
+    cfg.kernel.enabled = false;
+    cfg.ufw.enabled = false;
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let modules: Vec<Box<dyn Module>> = vec![
+        Box::new(
+            RemovalStubModule::new(ModuleId::Shell, Arc::clone(&events)).with_on_remove(|ctx| {
+                ctx.inventory.shell.managed = false;
+                ctx.inventory.shell.installed_packages.clear();
+                ctx.record_removed(ModuleId::Shell, "direnv", Some("purged"));
+            }),
+        ),
+        Box::new(
+            RemovalStubModule::new(ModuleId::Fail2ban, Arc::clone(&events))
+                .with_remove_result(Err(anyhow!("fail2ban remove boom"))),
+        ),
+        Box::new(
+            RemovalStubModule::new(ModuleId::Kernel, Arc::clone(&events)).with_on_remove(|ctx| {
+                ctx.inventory.kernel.managed = false;
+                ctx.inventory.kernel.mitigations_off_added = false;
+                ctx.add_note(
+                    NoteKind::Action,
+                    ModuleId::Kernel,
+                    "reboot required",
+                    "Reboot to apply removed mitigations=off parameter",
+                );
+            }),
+        ),
+        Box::new(
+            RemovalStubModule::new(ModuleId::Ufw, Arc::clone(&events)).with_on_remove(|ctx| {
+                ctx.inventory.ufw.managed = false;
+                ctx.add_note(
+                    NoteKind::Warning,
+                    ModuleId::Ufw,
+                    "firewall disabled",
+                    "UFW firewall has been disabled",
+                );
+            }),
+        ),
+    ];
+
+    let mut orch = Orchestrator::new(
+        &runner,
+        None,
+        layout.clone(),
+        cfg.clone(),
+        sample_accounts(),
+        ModuleFlags {
+            purge: true,
+            ..Default::default()
+        },
+        vec![],
+        vec![],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("20261225T180100Z-inc")
+    .with_skip_preflight(true)
+    .with_inventory(InventoryLoadState::Loaded(inv))
+    .with_modules(modules);
+
+    let summary = orch.run_apply().expect("run_apply");
+    assert_eq!(summary.exit_code, 1);
+
+    let state = StateStore::open(layout.state_file.clone());
+    assert_eq!(state.get("last.failed").as_deref(), Some("fail2ban"));
+    assert_eq!(state.get("last.purge").as_deref(), Some("1"));
+
+    let saved = Inventory::load_or_bootstrap(&layout.state_dir, &state, None, &[], None)
+        .expect("reload inventory");
+    assert!(!saved.is_module_managed(ModuleId::Shell));
+    assert!(saved.is_module_managed(ModuleId::Fail2ban));
+    assert!(!saved.is_module_managed(ModuleId::Kernel));
+    assert!(!saved.is_module_managed(ModuleId::Ufw));
+
+    let kernel_rec = summary
+        .modules
+        .iter()
+        .find(|r| r.module == ModuleId::Kernel)
+        .expect("kernel rec");
+    assert_eq!(kernel_rec.status, ModuleStatus::Removed);
+    assert_eq!(kernel_rec.detail, "removed; reboot required");
+    let kernel_json = summary
+        .status_json
+        .modules
+        .iter()
+        .find(|r| r.name == "kernel")
+        .expect("kernel json");
+    assert_eq!(kernel_json.desired_state, "absent");
+
+    let ufw_rec = summary
+        .modules
+        .iter()
+        .find(|r| r.module == ModuleId::Ufw)
+        .expect("ufw rec");
+    assert_eq!(ufw_rec.status, ModuleStatus::Removed);
+    assert_eq!(ufw_rec.detail, "removed; see warnings");
+
+    // PlainSink prints Removed, Required actions, action required banner, removed counts & tally.
+    let mut clean_summary = summary.clone();
+    clean_summary
+        .modules
+        .retain(|r| r.module != ModuleId::Fail2ban);
+    clean_summary.failed_modules.clear();
+    clean_summary.exit_code = 0;
+    clean_summary.tally = ToolTally {
+        removed: 1,
+        ..Default::default()
+    };
+    let buf = SharedBuf::default();
+    let mut plain = PlainSink::new(
+        Box::new(buf.clone()),
+        PlainSinkOptions {
+            use_color: false,
+            use_unicode: true,
+            progress: ProgressMode::Plain,
+            verbose: false,
+            mode: RunMode::Apply,
+        },
+    );
+    plain.handle(&AppEvent::LogLine {
+        module: Some(ModuleId::Shell),
+        level: LogLevel::Removed,
+        message: "direnv removed".to_string(),
+    });
+    plain.render_summary(&clean_summary, None, &RetryContext::default());
+    let rendered = buf.as_string();
+    assert!(rendered.contains("- direnv removed"), "got:\n{rendered}");
+    assert!(rendered.contains("Removed"), "got:\n{rendered}");
+    assert!(rendered.contains("Required actions"), "got:\n{rendered}");
+    assert!(rendered.contains("action required"), "got:\n{rendered}");
+    assert!(rendered.contains("removed: 3"), "got:\n{rendered}");
+    assert!(rendered.contains("removed: 1"), "got:\n{rendered}");
+
+    // Review Focus #4: apply -> remove -> re-apply roundtrip succeeds with exit_code == 0.
+    let rt_layout = make_layout(&TempDir::new().expect("rt temp"));
+    let rt_events = Arc::new(Mutex::new(Vec::new()));
+    let mut rt_apply_cfg = Config::default();
+    rt_apply_cfg.apt.enabled = false;
+    rt_apply_cfg.shell.enabled = false;
+    rt_apply_cfg.yazi.enabled = true;
+    let mut rt_orch1 = Orchestrator::new(
+        &runner,
+        None,
+        rt_layout.clone(),
+        rt_apply_cfg.clone(),
+        sample_accounts(),
+        ModuleFlags::default(),
+        vec![],
+        vec![],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("20261225T180200Z-rt1")
+    .with_skip_preflight(true)
+    .with_modules(vec![Box::new(
+        RemovalStubModule::new(ModuleId::Yazi, Arc::clone(&rt_events)).with_on_apply(|ctx| {
+            ctx.inventory.yazi.managed = true;
+            ctx.inventory.yazi.installed_package = true;
+        }),
+    )]);
+    assert_eq!(rt_orch1.run_apply().expect("rt1").exit_code, 0);
+
+    let mut rt_rm_cfg = rt_apply_cfg.clone();
+    rt_rm_cfg.yazi.enabled = false;
+    let mut rt_orch2 = Orchestrator::new(
+        &runner,
+        None,
+        rt_layout.clone(),
+        rt_rm_cfg,
+        sample_accounts(),
+        ModuleFlags::default(),
+        vec![],
+        vec![],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("20261225T180201Z-rt2")
+    .with_skip_preflight(true)
+    .with_modules(vec![Box::new(
+        RemovalStubModule::new(ModuleId::Yazi, Arc::clone(&rt_events)).with_on_remove(|ctx| {
+            ctx.inventory.yazi.managed = false;
+            ctx.inventory.yazi.installed_package = false;
+        }),
+    )]);
+    let rt2 = rt_orch2.run_apply().expect("rt2");
+    assert_eq!(rt2.exit_code, 0);
+    assert_eq!(rt2.modules[0].status, ModuleStatus::Removed);
+
+    let mut rt_orch3 = Orchestrator::new(
+        &runner,
+        None,
+        rt_layout.clone(),
+        rt_apply_cfg,
+        sample_accounts(),
+        ModuleFlags::default(),
+        vec![],
+        vec![],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("20261225T180202Z-rt3")
+    .with_skip_preflight(true)
+    .with_modules(vec![Box::new(
+        RemovalStubModule::new(ModuleId::Yazi, Arc::clone(&rt_events)).with_on_apply(|ctx| {
+            ctx.inventory.yazi.managed = true;
+            ctx.inventory.yazi.installed_package = true;
+        }),
+    )]);
+    let rt3 = rt_orch3.run_apply().expect("rt3");
+    assert_eq!(rt3.exit_code, 0);
+    assert_eq!(rt3.modules[0].status, ModuleStatus::Ok);
+    assert_eq!(
+        *rt_events.lock().expect("rt events"),
+        vec![
+            (ModuleId::Yazi, "apply"),
+            (ModuleId::Yazi, "remove"),
+            (ModuleId::Yazi, "apply"),
+        ]
+    );
+}
+
+#[test]
+fn status_exits_1_on_pending_removal_and_handles_unreadable_inventory_in_json_mode() {
+    let temp = TempDir::new().expect("tempdir");
+    let layout = make_layout(&temp);
+    let runner = MockSystem::new(&[]);
+
+    let mut inv = Inventory::default();
+    inv.docker.managed = true;
+    inv.docker
+        .installed_packages
+        .insert("docker-ce".to_string());
+
+    let mut cfg = Config::default();
+    cfg.apt.enabled = false;
+    cfg.shell.enabled = false;
+    cfg.docker.enabled = false;
+
+    // run_plan exits 0 with PendingRemoval (and shows purge wording when purge=true).
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut plan_orch = Orchestrator::new(
+        &runner,
+        None,
+        layout.clone(),
+        cfg.clone(),
+        sample_accounts(),
+        ModuleFlags {
+            purge: true,
+            ..Default::default()
+        },
+        vec![],
+        vec![],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("20261225T180300Z-plan")
+    .with_inventory(InventoryLoadState::Loaded(inv.clone()))
+    .with_modules(vec![Box::new(RemovalStubModule::new(
+        ModuleId::Docker,
+        Arc::clone(&events),
+    ))]);
+    let plan_summary = plan_orch.run_plan().expect("run_plan");
+    assert_eq!(plan_summary.exit_code, 0);
+    assert_eq!(plan_summary.modules[0].status, ModuleStatus::PendingRemoval);
+    assert_eq!(plan_summary.modules[0].detail, "pending purge; no changes");
+    assert_eq!(plan_summary.status_json.modules[0].desired_state, "absent");
+
+    // PlainSink renders PendingRemoval with "Purge" when detail contains "purge".
+    let plan_buf = SharedBuf::default();
+    let mut plan_plain = PlainSink::new(
+        Box::new(plan_buf.clone()),
+        PlainSinkOptions {
+            use_color: false,
+            use_unicode: false,
+            progress: ProgressMode::Plain,
+            verbose: false,
+            mode: RunMode::Plan,
+        },
+    );
+    plan_plain.handle(&AppEvent::LogLine {
+        module: Some(ModuleId::Docker),
+        level: LogLevel::Removed,
+        message: "docker-ce removed".to_string(),
+    });
+    plan_plain.render_summary(&plan_summary, None, &RetryContext::default());
+    let plan_rendered = plan_buf.as_string();
+    assert!(
+        plan_rendered.contains("[--] docker-ce removed"),
+        "got:\n{plan_rendered}"
+    );
+    assert!(plan_rendered.contains("Purge"), "got:\n{plan_rendered}");
+
+    // run_status exits 1 when verify_absent returns false.
+    let mut status_orch = Orchestrator::new(
+        &runner,
+        None,
+        layout.clone(),
+        cfg.clone(),
+        sample_accounts(),
+        ModuleFlags::default(),
+        vec![],
+        vec![],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("20261225T180301Z-status")
+    .with_inventory(InventoryLoadState::Loaded(inv))
+    .with_modules(vec![Box::new(
+        RemovalStubModule::new(ModuleId::Docker, Arc::clone(&events)).with_verify_absent(false),
+    )]);
+    let status_summary = status_orch.run_status().expect("run_status");
+    assert_eq!(status_summary.exit_code, 1);
+    assert_eq!(
+        status_summary.modules[0].status,
+        ModuleStatus::PendingRemoval
+    );
+    assert_eq!(status_summary.modules[0].detail, "pending removal");
+    assert_eq!(
+        status_summary.status_json.modules[0].desired_state,
+        "absent"
+    );
+
+    // Review Focus #5: Unreadable inventory on run_status -> valid schema_version 1 JSON, exit 1.
+    let mut unread_status_orch = Orchestrator::new(
+        &runner,
+        None,
+        layout.clone(),
+        cfg.clone(),
+        sample_accounts(),
+        ModuleFlags::default(),
+        vec![],
+        vec![],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("20261225T180302Z-unread-status")
+    .with_inventory(InventoryLoadState::Unreadable(
+        "permission denied".to_string(),
+    ))
+    .with_modules(vec![Box::new(RemovalStubModule::new(
+        ModuleId::Docker,
+        Arc::clone(&events),
+    ))]);
+    let unread_summary = unread_status_orch.run_status().expect("unread run_status");
+    assert_eq!(unread_summary.exit_code, 1);
+    assert_eq!(unread_summary.status_json.schema_version, 1);
+    assert_eq!(unread_summary.modules[0].status, ModuleStatus::Failed);
+    assert_eq!(
+        unread_summary.status_json.modules[0]
+            .configuration
+            .configuration_state,
+        "unknown"
+    );
+    assert!(!unread_summary.status_json.messages.is_empty());
+
+    // Ensure JSON stdout serialization stays strictly valid.
+    let encoded = serde_json::to_string(&unread_summary.status_json).expect("serialize status");
+    let decoded: StatusJson = serde_json::from_str(&encoded).expect("deserialize status");
+    assert_eq!(decoded.schema_version, 1);
+
+    // Unreadable inventory on run_apply and run_plan returns Err(OrchestratorError::Inventory(_)).
+    let mut unread_apply_orch = Orchestrator::new(
+        &runner,
+        None,
+        layout.clone(),
+        cfg.clone(),
+        sample_accounts(),
+        ModuleFlags::default(),
+        vec![],
+        vec![],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("20261225T180303Z-unread-apply")
+    .with_skip_preflight(true)
+    .with_inventory(InventoryLoadState::Unreadable(
+        "permission denied".to_string(),
+    ))
+    .with_modules(vec![Box::new(RemovalStubModule::new(
+        ModuleId::Docker,
+        Arc::clone(&events),
+    ))]);
+    assert!(matches!(
+        unread_apply_orch.run_apply(),
+        Err(OrchestratorError::Inventory(_))
+    ));
+
+    let mut unread_plan_orch = Orchestrator::new(
+        &runner,
+        None,
+        layout,
+        cfg,
+        sample_accounts(),
+        ModuleFlags::default(),
+        vec![],
+        vec![],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("20261225T180304Z-unread-plan")
+    .with_inventory(InventoryLoadState::Unreadable(
+        "permission denied".to_string(),
+    ))
+    .with_modules(vec![Box::new(RemovalStubModule::new(
+        ModuleId::Docker,
+        events,
+    ))]);
+    assert!(matches!(
+        unread_plan_orch.run_plan(),
+        Err(OrchestratorError::Inventory(_))
+    ));
+}

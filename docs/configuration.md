@@ -41,9 +41,23 @@ docker:
   `--all-users` selects root and every human account with a login shell (mutually
   exclusive with `--user`). Otherwise vm-init targets the invoking sudo user or
   current account. Accounts must already exist; Docker group membership excludes root.
-- **Opt-in modules:** omitted or `enabled: false` sections are untouched for that run
-  (disabling a module never uninstalls packages or stops services). Unknown root YAML
-  keys are preserved across saves.
+- **Opt-in modules and declarative removal:** omitted or unmanaged modules with
+  `enabled: false` are untouched. Once `vm-init` manages a module, sub-option
+  (`github_tools.gh`, `github_tools.act`, `github_releases.custom.*`, `shell.fisher`,
+  `shell.tide`, `shell.direnv`, `shell.zoxide`), or list item (`apt.packages`,
+  `python.tools`, `github_releases.generic`, `users`), flipping it to `false` or
+  removing it schedules clean removal of only what `vm-init` recorded in
+  `<state_dir>/inventory.json`. Unknown root YAML keys are preserved across saves.
+  - Default removal uses `apt-get remove` and preserves service data such as
+    `/var/lib/docker`. Pass `--purge` (or set `VM_INIT_PURGE=1`) on `apply`, `setup`,
+    `plan`, or `repair failed` to run `apt-get purge --auto-remove` and delete managed
+    service data directories (`/var/lib/docker`, `/var/lib/containerd`, `/etc/docker`,
+    `/opt/pipx`, `/etc/default/grub.vm-init.bak`).
+  - Cross-module dependencies and essential OS packages are protected; reverse-dependency
+    cascades are blocked with a warning.
+  - **Legacy v2.0.x hosts:** when `inventory.json` is absent, existing state and
+    baselines bootstrap lazily in memory; pre-inventory `apt` packages are marked
+    `legacy_untracked` and are never auto-uninstalled.
 
 ## Modules
 
@@ -102,4 +116,12 @@ sudo vm-init status --only shell,ufw
 
 `--restore-config` scopes restoration to the selected modules and accounts without
 touching unrelated settings; `--force` also permits restoration and reinstalls
-software. `plan` and `status` are read-only and never advance baselines.
+software. Drift protection also applies during removal: externally modified managed
+configs or firewall rules are preserved and reported as drift unless `--restore-config`
+or `--force` is passed. `plan` and `status` are read-only and never advance baselines
+or write `inventory.json`.
+
+When `config.users` is non-empty and accounts are targeted from YAML (without explicit
+CLI `--user` / `--all-users`), removing a user from `users:` removes its managed Docker
+group membership and shell configuration on the next `apply`. When `users: []` (the
+default), dynamic `SUDO_USER` targeting never drops previously configured accounts.

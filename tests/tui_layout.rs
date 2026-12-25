@@ -18,6 +18,7 @@ use vm_init::cli::ThemeChoice;
 use vm_init::config::accounts::TargetAccount;
 use vm_init::config::{default_yaml, load_and_validate, Config, ModuleId};
 use vm_init::events::{AppEvent, LogLevel, NoteKind, ProgressUpdate};
+use vm_init::inventory::{Inventory, InventoryLoadState};
 use vm_init::layout::Layout;
 use vm_init::modules::{NoteRecord, ToolTally};
 use vm_init::orchestrator::{ModuleRunRecord, RunMode, RunSummary};
@@ -1537,5 +1538,137 @@ fn deferred_self_install_waits_for_setup_confirmation() {
     assert_eq!(
         fs::read_link(bin_dir.join("vm-init")).expect("symlink"),
         prefix.join("bin/vm-init")
+    );
+}
+
+#[test]
+fn tui_setup_shows_remove_badge_and_preview_for_disabled_managed_module_and_dropped_suboptions() {
+    let mut cfg = sample_config();
+    cfg.docker.enabled = true;
+    cfg.github_tools.enabled = true;
+    cfg.github_tools.gh = true;
+    cfg.github_tools.act = true;
+
+    let mut inv = Inventory::default();
+    inv.docker.managed = true;
+    inv.docker.repo_managed = true;
+    inv.docker.service_managed = true;
+    inv.docker
+        .installed_packages
+        .insert("docker-ce".to_string());
+    inv.github_tools.managed = true;
+    inv.github_tools.gh_managed = true;
+    inv.github_tools.gh_installed_package = true;
+    inv.github_tools.act_managed = true;
+
+    let mut state = AppState::new(
+        TuiMode::Setup,
+        cfg,
+        "Ubuntu 24.04 LTS".to_string(),
+        sample_accounts(),
+        vec!["alice".to_string()],
+        Vec::new(),
+        Vec::new(),
+        None,
+        Some(PathBuf::from("/opt/vm-init/config/vm-init.yml")),
+        "vm-init".to_string(),
+        Some(Duration::from_secs(120)),
+        Redactor::default(),
+    )
+    .with_inventory(InventoryLoadState::Loaded(inv));
+
+    let theme = Theme::midnight_cobalt();
+    let docker_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::Docker)
+        .expect("docker index");
+    state.selected_module_idx = docker_idx;
+
+    // Toggle Docker OFF in Setup -> PendingRemoval with "remove" tag and "REMOVE" badge.
+    state.handle_key(key(KeyCode::Char(' ')));
+    assert_eq!(
+        state.modules[docker_idx].status,
+        ModuleVisualStatus::PendingRemoval
+    );
+    let screen = render_to_string(&state, &theme, 130, 36);
+    assert!(screen.contains("remove"), "rail missing remove:\n{screen}");
+    assert!(
+        screen.contains("REMOVE"),
+        "inspector missing REMOVE:\n{screen}"
+    );
+    assert!(
+        screen.contains("Remove"),
+        "preview missing Remove:\n{screen}"
+    );
+
+    // Under purge=true, rail and inspector reflect purge.
+    let purge_state = state.with_purge(true);
+    let purge_screen = render_to_string(&purge_state, &theme, 130, 36);
+    assert!(
+        purge_screen.contains("purge"),
+        "rail missing purge:\n{purge_screen}"
+    );
+    assert!(
+        purge_screen.contains("PURGE"),
+        "inspector missing PURGE:\n{purge_screen}"
+    );
+
+    // Toggle GithubTools gh OFF -> preview shows "- Remove gh".
+    let mut state = purge_state.with_purge(false);
+    let gh_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::GithubTools)
+        .expect("github_tools index");
+    state.selected_module_idx = gh_idx;
+    state.handle_key(key(KeyCode::Char('1')));
+    let gh_screen = render_to_string(&state, &theme, 130, 36);
+    assert!(
+        gh_screen.contains("- Remove gh"),
+        "inspector missing '- Remove gh':\n{gh_screen}"
+    );
+
+    // Unreadable inventory surfaces BannerTone::Err.
+    let unreadable = make_state(TuiMode::Setup).with_inventory(InventoryLoadState::Unreadable(
+        "permission denied".to_string(),
+    ));
+    assert_eq!(
+        unreadable.banner.as_ref().map(|b| b.tone),
+        Some(BannerTone::Err)
+    );
+
+    // Apply summary with Removed module & tally.removed=2 renders "Removed: 1" and "-2 removed".
+    let mut sum = dummy_summary(
+        RunMode::Apply,
+        vec![ModuleRunRecord {
+            module: ModuleId::Docker,
+            status: ModuleStatus::Removed,
+            detail: "removed; verified".to_string(),
+            elapsed_ms: 1200,
+            last_outcome: "ok".to_string(),
+        }],
+        0,
+    );
+    sum.tally.removed = 2;
+    state.apply_event(&AppEvent::LogLine {
+        module: Some(ModuleId::Docker),
+        level: LogLevel::Removed,
+        message: "docker-ce removed".to_string(),
+    });
+    state.apply_summary(&sum);
+    state.mode = TuiMode::Apply;
+    state.activity_collapse = CollapseState::PinnedExpanded;
+    let sum_screen = render_to_string(&state, &theme, 130, 36);
+    assert!(
+        sum_screen.contains("Removed: 1"),
+        "summary missing 'Removed: 1':\n{sum_screen}"
+    );
+    assert!(
+        sum_screen.contains("-2 removed"),
+        "summary missing '-2 removed':\n{sum_screen}"
+    );
+    assert!(
+        sum_screen.contains("− docker-ce removed")
+            || sum_screen.contains("− [docker] docker-ce removed"),
+        "activity log missing '−' removed icon:\n{sum_screen}"
     );
 }

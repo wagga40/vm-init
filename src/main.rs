@@ -15,6 +15,7 @@ use vm_init::cli::{
 use vm_init::config::accounts::{resolve_accounts, AccountSelection, TargetAccount};
 use vm_init::config::{default_yaml, load_and_validate, Config, ModuleId, VALID_THEMES};
 use vm_init::forge::ForgeClient;
+use vm_init::inventory::{Inventory, InventoryLoadState};
 use vm_init::layout::{migrate_legacy_layout, select_config, ConfigOrigin, Layout};
 use vm_init::modules::recover_dns::{recover_dns, RecoverDnsArgs};
 use vm_init::modules::ufw::{confirm_firewall, detect_ssh_connection, internal_ufw_rollback};
@@ -367,16 +368,31 @@ fn load_config_and_origin(
     }
 }
 
+fn inv_managed(inv_state: &InventoryLoadState, id: ModuleId) -> bool {
+    matches!(inv_state, InventoryLoadState::Loaded(inv) if inv.is_module_managed(id))
+}
+
+fn load_inventory_state(layout: &Layout, passwd_entries: &[TargetAccount]) -> InventoryLoadState {
+    let state = StateStore::open(layout.state_file.clone());
+    match Inventory::load_or_bootstrap(&layout.state_dir, &state, None, passwd_entries, None) {
+        Ok(inv) => InventoryLoadState::Loaded(inv),
+        Err(err) => InventoryLoadState::Unreadable(err.to_string()),
+    }
+}
+
 fn maybe_resolve_users(
     args: &CliArgs,
     cfg: &Config,
     only: &[ModuleId],
     skip: &[ModuleId],
+    inv_state: &InventoryLoadState,
 ) -> Result<Vec<TargetAccount>> {
     let is_excluded =
         |id: ModuleId| (!only.is_empty() && !only.contains(&id)) || skip.contains(&id);
-    let needs_users = (!is_excluded(ModuleId::Shell) && cfg.shell.enabled)
-        || (!is_excluded(ModuleId::Docker) && cfg.docker.enabled);
+    let needs_users = (!is_excluded(ModuleId::Shell)
+        && (cfg.shell.enabled || inv_managed(inv_state, ModuleId::Shell)))
+        || (!is_excluded(ModuleId::Docker)
+            && (cfg.docker.enabled || inv_managed(inv_state, ModuleId::Docker)));
     if !needs_users {
         return Ok(Vec::new());
     }
@@ -463,7 +479,10 @@ fn run_readonly_command(args: &CliArgs, mode: RunMode) -> Result<i32> {
         cfg = apply_setup_choices(&cfg, is_template, &user_names, &features)?;
     }
 
-    let target_users = maybe_resolve_users(args, &cfg, &args.only, &args.skip)?;
+    let passwd_all = load_passwd_entries(Path::new(PASSWD_PATH)).unwrap_or_default();
+    let inv_state = load_inventory_state(&layout, &passwd_all);
+    let cli_users_explicit = !args.users.is_empty() || args.all_users;
+    let target_users = maybe_resolve_users(args, &cfg, &args.only, &args.skip, &inv_state)?;
     let forge_override = resolve_forge_override(args, &layout)?;
     let forge_ref = forge_override
         .as_ref()
@@ -479,7 +498,10 @@ fn run_readonly_command(args: &CliArgs, mode: RunMode) -> Result<i32> {
         io::stdout().is_terminal(),
     );
 
-    let mut protected = vec![layout.state_file.clone()];
+    let mut protected = vec![
+        layout.state_file.clone(),
+        Inventory::path(&layout.state_dir),
+    ];
     if let Some(ref p) = cfg_path {
         protected.push(p.clone());
     }
@@ -491,7 +513,6 @@ fn run_readonly_command(args: &CliArgs, mode: RunMode) -> Result<i32> {
     if launch_tui {
         let forge = ForgeClient::new(env.clone(), cancel.clone(), Redactor::from_env());
         let update_notice = passive_update_notice_string(&layout, &forge, forge_ref);
-        let passwd_all = load_passwd_entries(Path::new(PASSWD_PATH)).unwrap_or_default();
         let mut selectable_accounts = detect_selectable_accounts(&passwd_all);
         for acct in &target_users {
             if !selectable_accounts.iter().any(|a| a.name == acct.name) {
@@ -527,6 +548,9 @@ fn run_readonly_command(args: &CliArgs, mode: RunMode) -> Result<i32> {
             restore_config: args.restore_config,
             no_upgrade: args.no_upgrade,
             verbose: args.verbose,
+            purge: args.purge,
+            cli_users_explicit,
+            inventory_load_state: inv_state,
             run_id,
             executable: current_executable_name(),
             log_sink,
@@ -584,8 +608,8 @@ fn run_readonly_command(args: &CliArgs, mode: RunMode) -> Result<i32> {
             dry_run: mode == RunMode::Plan,
             verify: mode == RunMode::Status,
             verbose: args.verbose,
-            purge: false,
-            cli_users_explicit: false,
+            purge: args.purge,
+            cli_users_explicit,
         },
         args.only.clone(),
         args.skip.clone(),
@@ -597,7 +621,8 @@ fn run_readonly_command(args: &CliArgs, mode: RunMode) -> Result<i32> {
     .with_config_path(cfg_path.clone())
     .with_config_origin(origin.as_str())
     .with_executable(current_executable_name())
-    .with_env_config(env);
+    .with_env_config(env)
+    .with_passwd_entries(passwd_all);
 
     let summary = match mode {
         RunMode::Plan => orch.run_plan(),
@@ -629,7 +654,11 @@ fn run_readonly_command(args: &CliArgs, mode: RunMode) -> Result<i32> {
             &RetryContext {
                 executable: current_executable_name(),
                 config_path: cfg_path,
-                target_users: target_users.iter().map(|u| u.name.clone()).collect(),
+                target_users: if cli_users_explicit {
+                    target_users.iter().map(|u| u.name.clone()).collect()
+                } else {
+                    Vec::new()
+                },
                 force: args.force,
                 restore_config: args.restore_config,
                 no_upgrade: args.no_upgrade,
@@ -669,6 +698,8 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
     let mut effective_force = args.force;
     let mut effective_restore = args.restore_config;
     let mut effective_no_upgrade = args.no_upgrade;
+    let mut effective_purge = args.purge;
+    let mut effective_cli_users_explicit = !args.users.is_empty() || args.all_users;
     let mut explicit_cfg = args.config_path.clone();
     if args.action == Action::Repair(RepairTarget::Failed) {
         let state = StateStore::open(layout.state_file.clone());
@@ -678,6 +709,8 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
         effective_force = failed.force;
         effective_restore = failed.restore_config;
         effective_no_upgrade = failed.no_upgrade;
+        effective_purge = failed.purge || args.purge;
+        effective_cli_users_explicit = failed.cli_users_explicit;
     }
 
     let (mut cfg, mut cfg_path, mut origin, cfg_yaml) =
@@ -725,6 +758,7 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
 
     if launch_tui {
         let passwd_all = load_passwd_entries(Path::new(PASSWD_PATH))?;
+        let inv_state = load_inventory_state(&layout, &passwd_all);
         let mut selectable_accounts = detect_selectable_accounts(&passwd_all);
         let sudo_user = std::env::var("SUDO_USER").ok();
         let current_user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
@@ -735,8 +769,10 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
             || args.all_users
             || !args.users.is_empty()
             || !cfg.users.is_empty()
-            || (!is_excluded(ModuleId::Shell) && cfg.shell.enabled)
-            || (!is_excluded(ModuleId::Docker) && cfg.docker.enabled)
+            || (!is_excluded(ModuleId::Shell)
+                && (cfg.shell.enabled || inv_managed(&inv_state, ModuleId::Shell)))
+            || (!is_excluded(ModuleId::Docker)
+                && (cfg.docker.enabled || inv_managed(&inv_state, ModuleId::Docker)))
         {
             resolve_accounts(
                 &AccountSelection {
@@ -766,7 +802,11 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
         let save_config_path = explicit_cfg
             .clone()
             .unwrap_or_else(|| layout.config_dir.join("vm-init.yml"));
-        let mut protected = vec![layout.state_file.clone(), save_config_path.clone()];
+        let mut protected = vec![
+            layout.state_file.clone(),
+            Inventory::path(&layout.state_dir),
+            save_config_path.clone(),
+        ];
         if let Some(ref p) = cfg_path {
             protected.push(p.clone());
         }
@@ -819,6 +859,9 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
             restore_config: effective_restore,
             no_upgrade: effective_no_upgrade,
             verbose: args.verbose,
+            purge: effective_purge,
+            cli_users_explicit: effective_cli_users_explicit,
+            inventory_load_state: inv_state,
             run_id,
             executable: current_executable_name(),
             log_sink,
@@ -908,16 +951,21 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
         }
     }
 
+    let passwd_all = load_passwd_entries(Path::new(PASSWD_PATH)).unwrap_or_default();
+    let inv_state = load_inventory_state(&layout, &passwd_all);
     let resolved_users = match target_users {
         Some(users) => users,
-        None => maybe_resolve_users(args, &cfg, &effective_only, &args.skip)?,
+        None => maybe_resolve_users(args, &cfg, &effective_only, &args.skip, &inv_state)?,
     };
 
     let use_color = detect_color(is_stdout_tty);
     let use_unicode = detect_unicode();
     let progress = effective_progress(args, &env);
 
-    let mut protected = vec![layout.state_file.clone()];
+    let mut protected = vec![
+        layout.state_file.clone(),
+        Inventory::path(&layout.state_dir),
+    ];
     if let Some(ref p) = cfg_path {
         protected.push(p.clone());
     }
@@ -964,8 +1012,8 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
             dry_run: false,
             verify: false,
             verbose: args.verbose,
-            purge: false,
-            cli_users_explicit: false,
+            purge: effective_purge,
+            cli_users_explicit: effective_cli_users_explicit,
         },
         effective_only,
         args.skip.clone(),
@@ -977,7 +1025,8 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
     .with_config_path(cfg_path.clone())
     .with_config_origin(origin.as_str())
     .with_executable(current_executable_name())
-    .with_env_config(env);
+    .with_env_config(env)
+    .with_passwd_entries(passwd_all);
 
     let summary = orch.run_apply();
     drop(orch);
@@ -1002,7 +1051,11 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
         &RetryContext {
             executable: current_executable_name(),
             config_path: cfg_path,
-            target_users: resolved_users.iter().map(|u| u.name.clone()).collect(),
+            target_users: if effective_cli_users_explicit {
+                resolved_users.iter().map(|u| u.name.clone()).collect()
+            } else {
+                Vec::new()
+            },
             force: effective_force,
             restore_config: effective_restore,
             no_upgrade: effective_no_upgrade,
