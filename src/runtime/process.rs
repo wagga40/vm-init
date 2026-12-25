@@ -325,7 +325,7 @@ impl Cancellation {
         let handle = signals.handle();
         let cancel = self.clone();
         let thread = thread::spawn(move || {
-            if let Some(sig) = signals.forever().next() {
+            for sig in signals.forever() {
                 let code = match sig {
                     SIGINT => 130,
                     SIGTERM => 143,

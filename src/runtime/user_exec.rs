@@ -125,7 +125,17 @@ pub fn write_user_file_as(
         path: PathBuf::from("<current_exe>"),
         source,
     })?;
-    let mut cmd = Command::new(&exe);
+    write_user_file_as_with_exe(&exe, account, dest, content)
+}
+
+/// Variant of [`write_user_file_as`] that invokes an explicit binary path (used by tests).
+pub fn write_user_file_as_with_exe(
+    exe: &Path,
+    account: &TargetAccount,
+    dest: &Path,
+    content: &[u8],
+) -> Result<(), RuntimeError> {
+    let mut cmd = Command::new(exe);
     cmd.arg("--internal-write-user-file")
         .arg(dest)
         .stdin(Stdio::piped())
@@ -133,16 +143,20 @@ pub fn write_user_file_as(
         .stderr(Stdio::piped());
     apply_user_context(&mut cmd, account);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|source| RuntimeError::Io { path: exe, source })?;
+    let mut child = cmd.spawn().map_err(|source| RuntimeError::Io {
+        path: exe.to_path_buf(),
+        source,
+    })?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(content)
-            .map_err(|source| RuntimeError::Io {
-                path: dest.to_path_buf(),
-                source,
-            })?;
+        if let Err(source) = stdin.write_all(content) {
+            if source.kind() != ErrorKind::BrokenPipe {
+                let _ = child.wait();
+                return Err(RuntimeError::Io {
+                    path: dest.to_path_buf(),
+                    source,
+                });
+            }
+        }
     }
     let output = child
         .wait_with_output()
@@ -211,11 +225,33 @@ fn apply_user_context(cmd: &mut Command, account: &TargetAccount) {
     // SAFETY: `getegid` has no preconditions and cannot fail.
     let current_egid = unsafe { libc::getegid() };
 
-    if current_euid == 0 || account.gid != current_egid {
-        cmd.gid(account.gid);
-    }
-    if current_euid == 0 || account.uid != current_euid {
-        cmd.uid(account.uid);
+    if current_euid == 0 {
+        let target_gid = account.gid;
+        let target_uid = account.uid;
+        // SAFETY: Runs between `fork` and `exec` while still `euid == 0`; invokes only
+        // credential-dropping syscalls (`setgroups`, `setgid`, `setuid`) in required order
+        // (clearing supplementary groups before dropping UID) with no allocation or locking.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setgroups(0, std::ptr::null()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::setgid(target_gid) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::setuid(target_uid) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    } else {
+        if account.gid != current_egid {
+            cmd.gid(account.gid);
+        }
+        if account.uid != current_euid {
+            cmd.uid(account.uid);
+        }
     }
 }
 

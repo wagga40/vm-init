@@ -418,11 +418,9 @@ impl CommandRunner for RealSystem {
                     RuntimeError::Timeout { .. } | RuntimeError::Cancelled(_)
                 ) {
                     self.apt_blocked.store(true, Ordering::Release);
-                    if matches!(err, RuntimeError::Timeout { .. }) {
-                        self.emit_apt_recovery_once(
-                            "A package operation was interrupted. Wait for APT to release its locks. Inspect with sudo dpkg --audit. If configuration is pending, run sudo dpkg --configure -a before retrying.",
-                        );
-                    }
+                    self.emit_apt_recovery_once(
+                        "A package operation was interrupted. Wait for APT to release its locks. Inspect with sudo dpkg --audit. If configuration is pending, run sudo dpkg --configure -a before retrying.",
+                    );
                 }
                 Err(err)
             }

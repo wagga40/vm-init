@@ -15,7 +15,9 @@ use common::MockSystem;
 use crossbeam_channel::unbounded;
 use tempfile::TempDir;
 
+use vm_init::config::accounts::TargetAccount;
 use vm_init::config::ModuleId;
+use vm_init::events::AppEvent;
 use vm_init::reconcile::service::reconcile_service;
 use vm_init::reconcile::{ReconcileAction, ReconcileOptions, Reconciler};
 use vm_init::runtime::apt::{
@@ -30,8 +32,8 @@ use vm_init::runtime::process::{
     run_supervised, run_supervised_with_options, Cancellation, EnvConfig, SpawnSpec,
 };
 use vm_init::runtime::redact::Redactor;
-use vm_init::runtime::user_exec::internal_write_user_file;
-use vm_init::runtime::{CommandRunner, RuntimeError};
+use vm_init::runtime::user_exec::{internal_write_user_file, write_user_file_as_with_exe};
+use vm_init::runtime::{CommandRunner, RealSystem, RuntimeError};
 
 fn wait_for_pid_file(path: &Path, timeout: Duration) -> libc::pid_t {
     let deadline = Instant::now() + timeout;
@@ -754,4 +756,179 @@ fn inherit_fd_clears_cloexec_only_for_child_status_pipe() {
             message: "Installing curl".to_string(),
         })
     );
+}
+
+#[test]
+#[ignore]
+fn run_apt_cancel_helper() {
+    let ready_path = PathBuf::from(std::env::var("VM_INIT_TEST_READY").expect("ready env"));
+    let cancel = Cancellation::new();
+    let cancel_clone = cancel.clone();
+    let (tx, rx) = unbounded();
+
+    let sys = RealSystem::new(EnvConfig::default(), cancel, Redactor::default())
+        .with_events(tx)
+        .with_apt_lock_paths(Vec::new());
+
+    let cancel_thread = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ready_path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for fake apt-get"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+        cancel_clone.cancel(130);
+    });
+
+    let err = sys
+        .run_apt(&["install", "-y", "curl"])
+        .expect_err("run_apt should return Cancelled(130)");
+    cancel_thread.join().expect("join cancel thread");
+    assert!(
+        matches!(err, RuntimeError::Cancelled(130)),
+        "expected Cancelled(130), got {err:?}"
+    );
+    assert!(sys.is_apt_blocked(), "apt_blocked must be set after cancel");
+
+    // Subsequent call returns AptBlocked and does not duplicate recovery guidance.
+    let second = sys.run_apt(&["install", "-y", "git"]);
+    assert!(matches!(second, Err(RuntimeError::AptBlocked)));
+
+    let audit_msgs: Vec<String> = rx
+        .try_iter()
+        .filter_map(|ev| match ev {
+            AppEvent::LogLine { message, .. } if message.contains("dpkg --audit") => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        audit_msgs.len(),
+        1,
+        "expected dpkg --audit guidance exactly once, got {audit_msgs:?}"
+    );
+    assert!(audit_msgs[0].contains("dpkg --configure -a"));
+    println!("APT_CANCEL_OK");
+}
+
+#[test]
+fn run_apt_emits_dpkg_audit_guidance_once_on_cancel() {
+    let dir = TempDir::new().expect("tempdir");
+    let fake_apt = dir.path().join("apt-get");
+    let ready = dir.path().join("ready");
+    let script = "#!/bin/sh\n: > \"$VM_INIT_TEST_READY\"\nsleep 60\n";
+    fs::write(&fake_apt, script).expect("write fake apt-get");
+    fs::set_permissions(&fake_apt, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let path_env = format!("{}:/usr/bin:/bin", dir.path().display());
+    let output = Command::new(exe)
+        .args([
+            "--exact",
+            "run_apt_cancel_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("PATH", path_env)
+        .env("VM_INIT_TEST_READY", &ready)
+        .output()
+        .expect("spawn run_apt_cancel_helper");
+    assert!(
+        output.status.success(),
+        "helper failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("APT_CANCEL_OK"));
+}
+
+#[test]
+#[ignore]
+fn signal_survival_helper() {
+    let cancel = Cancellation::new();
+    let handle = cancel.register_signals().expect("register signals");
+
+    // SAFETY: sending SIGINT to ourselves tests the installed signal-hook handler.
+    assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGINT) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while cancel.exit_code().is_none() {
+        assert!(Instant::now() < deadline, "first SIGINT was not observed");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(cancel.exit_code(), Some(130));
+
+    // If the handler unregistered after the first signal, SIGTERM/SIGINT would kill us immediately.
+    // SAFETY: sending SIGTERM and a second SIGINT verifies the handler stays registered.
+    assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+    thread::sleep(Duration::from_millis(100));
+    // SAFETY: second SIGINT to our own pid.
+    assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGINT) }, 0);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(cancel.exit_code(), Some(130), "first signal must win");
+    drop(handle);
+    println!("SURVIVED");
+}
+
+#[test]
+fn cancellation_signal_handler_survives_multiple_signals() {
+    let exe = std::env::current_exe().expect("current_exe");
+    let output = Command::new(exe)
+        .args([
+            "--exact",
+            "signal_survival_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn signal_survival_helper");
+    assert!(
+        output.status.success(),
+        "helper terminated unexpectedly (status {:?}): stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("SURVIVED"));
+}
+
+#[test]
+fn write_user_file_as_reaps_child_and_surfaces_stderr_on_early_exit() {
+    let dir = TempDir::new().expect("tempdir");
+    let bin = assert_cmd::cargo::cargo_bin("vm-init");
+    let account = TargetAccount {
+        name: "self".to_string(),
+        // SAFETY: `geteuid` and `getegid` have no preconditions and cannot fail.
+        uid: unsafe { libc::geteuid() },
+        // SAFETY: `getegid` has no preconditions and cannot fail.
+        gid: unsafe { libc::getegid() },
+        home: dir.path().to_path_buf(),
+        shell: "/bin/sh".to_string(),
+    };
+
+    // Write a payload far larger than the OS pipe buffer to a directory target so the child
+    // exits before reading stdin, triggering EPIPE on write_all.
+    let target_dir = dir.path().join("rejected-dir");
+    fs::create_dir(&target_dir).expect("mkdir");
+    let large_payload = vec![b'x'; 2 * 1024 * 1024];
+
+    let err = write_user_file_as_with_exe(&bin, &account, &target_dir, &large_payload)
+        .expect_err("writing to directory must fail");
+    match err {
+        RuntimeError::CommandFailed {
+            status, message, ..
+        } => {
+            assert_eq!(status, 1);
+            assert!(
+                message.contains("Expected a file:"),
+                "expected child stderr message, got: {message:?}"
+            );
+        }
+        other => panic!("expected CommandFailed with child stderr, got {other:?}"),
+    }
+
+    // Normal write still succeeds.
+    let ok_dest = dir.path().join("ok/file.txt");
+    write_user_file_as_with_exe(&bin, &account, &ok_dest, b"hello\n").expect("normal write");
+    assert_eq!(fs::read_to_string(&ok_dest).expect("read"), "hello\n");
 }
