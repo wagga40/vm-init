@@ -422,19 +422,19 @@ impl Module for ShellModule {
             }
         }
 
-        // Remove shell-installed APT packages only after accounts have been torn down
-        // (keeping any shell package still required by an account that drifted or errored).
-        let keep_shells: BTreeSet<String> = ctx
-            .inventory
-            .shell
-            .accounts
-            .values()
-            .map(|a| a.managed_shell.clone())
-            .collect();
-        if let Err(err) = remove_dropped_shell_packages(ctx, &keep_shells) {
-            if first_err.is_none() {
-                first_err = Some(err);
+        // Remove shell-installed APT packages only after ALL accounts have been torn down,
+        // so drifted or errored accounts never lose direnv/zoxide/etc. referenced in their configs.
+        if ctx.inventory.shell.accounts.is_empty() {
+            if let Err(err) = remove_dropped_shell_packages(ctx, &BTreeSet::new()) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
             }
+        } else if !ctx.inventory.shell.installed_packages.is_empty() {
+            ctx.emit_warn(
+                ModuleId::Shell,
+                "Keeping shell-installed packages while remaining account(s) are still configured",
+            );
         }
 
         ctx.inventory.shell.managed = !ctx.inventory.shell.accounts.is_empty()
@@ -2137,21 +2137,40 @@ fn strip_bashrc_hook_safe(
     };
 
     let hook_bytes = hook.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut changed = false;
-    for chunk in bytes.split_inclusive(|&b| b == b'\n') {
+    let has_exact_hook = bytes.split_inclusive(|&b| b == b'\n').any(|chunk| {
         let line = chunk.strip_suffix(b"\n").unwrap_or(chunk);
-        let line_no_cr = line.strip_suffix(b"\r").unwrap_or(line);
-        if line_no_cr == hook_bytes {
-            changed = true;
-        } else {
-            out.extend_from_slice(chunk);
-        }
-    }
-    if !changed {
+        line == hook_bytes
+    });
+    if !has_exact_hook {
         return Ok(false);
     }
-    ctx.runner.write_user_file(account, &bashrc, &out)?;
+
+    let bashrc_str = bashrc.to_string_lossy().into_owned();
+    let script = concat!(
+        "set -eu\n",
+        "[ ! -L \"$2\" ] && [ -f \"$2\" ] || { printf '%s\\n' \"refusing to modify non-regular file or symlink: $2\" >&2; exit 1; }\n",
+        "dir=$(dirname -- \"$2\")\n",
+        "tmp=$(mktemp \"$dir/.bashrc.vm-init.XXXXXX\")\n",
+        "trap 'rm -f -- \"$tmp\"' EXIT INT TERM\n",
+        "cp -p -- \"$2\" \"$tmp\"\n",
+        "rc=0\n",
+        "grep -vxF -- \"$1\" \"$2\" > \"$tmp\" || rc=$?\n",
+        "if [ \"$rc\" -gt 1 ]; then\n",
+        "    exit \"$rc\"\n",
+        "fi\n",
+        "mv -f -- \"$tmp\" \"$2\"\n",
+        "trap - EXIT INT TERM\n",
+    );
+    let out = ctx
+        .runner
+        .run_as_user(account, "sh", &["-c", script, "_", hook, &bashrc_str])?;
+    if !out.success() {
+        return Err(ModuleError::CommandFailed {
+            command: format!("strip hook from {}", bashrc.display()),
+            message: out.stderr.trim().to_string(),
+        }
+        .into());
+    }
     Ok(true)
 }
 

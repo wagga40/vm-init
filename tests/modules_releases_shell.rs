@@ -2576,6 +2576,17 @@ fn shell_tracks_original_shell_and_packages_and_removes_suboptions_switches_and_
             let _ = fs::remove_file(target);
             ok_out("")
         }
+        ("sh", ["-c", script, "_", hook, rc]) if script.contains("grep -vxF") => {
+            let status = std::process::Command::new("sh")
+                .args(["-c", script, "_", hook, rc])
+                .output()
+                .expect("run real posix strip script");
+            Ok(CmdOutput {
+                status: status.status.code().unwrap_or(1),
+                stdout: String::from_utf8_lossy(&status.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&status.stderr).into_owned(),
+            })
+        }
         ("sh", ["-c", _, "_", hook, rc]) => {
             let existing = fs::read_to_string(rc).unwrap_or_default();
             if !existing.lines().any(|l| l == *hook) {
@@ -3139,4 +3150,272 @@ fn shell_remove_refuses_symlinks_and_skips_deleted_os_users() {
     assert_eq!(alice_shell.lock().expect("sh").as_str(), "/bin/bash");
     assert!(inv3.shell.accounts.is_empty());
     assert!(!inv3.shell.managed);
+}
+
+#[test]
+fn shell_remove_strips_bashrc_preserving_mode_and_decoys_without_bak_and_keeps_pkgs_on_account_failure(
+) {
+    let tmp = tempdir().expect("tempdir");
+    let sys_root = tmp.path().join("sys");
+    write_fake_shell(&sys_root, "fish");
+    write_fake_shell(&sys_root, "bash");
+
+    // Part A: ~/.bashrc with mode 0600, exact hook line, and decoy lines containing "# vm-init".
+    let alice_home = tmp.path().join("home/alice");
+    let bash_file = alice_home.join(".config/vm-init/bash.sh");
+    fs::create_dir_all(bash_file.parent().expect("parent")).expect("mkdir vm-init");
+    let bash_content = "# Managed by vm-init.\n";
+    fs::write(&bash_file, bash_content).expect("write bash.sh");
+    let hook = format!("source '{}' # vm-init", bash_file.to_string_lossy());
+    let decoy1 = format!("# {hook}");
+    let decoy2 = format!("{hook} # user note");
+    let bashrc = alice_home.join(".bashrc");
+    fs::write(
+        &bashrc,
+        format!("export KEEP=1\n{decoy1}\n{hook}\n{decoy2}\n"),
+    )
+    .expect("write bashrc");
+    fs::set_permissions(&bashrc, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_dir.join("state"));
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+
+    let alice_home_s = alice_home.to_string_lossy().into_owned();
+    let alice_home_p = alice_home_s.clone();
+    let alice_key = format!(
+        "shell.account.{}",
+        sha256_hex(format!("alice:1000:{alice_home_s}").as_bytes())
+    );
+    let alice_spec = format!(
+        r#"{{"content":"{}","file":"{}","home":"{}","hook":"{}","shell":"/usr/bin/bash"}}"#,
+        sha256_hex(bash_content.as_bytes()),
+        bash_file.to_string_lossy(),
+        alice_home_s,
+        hook
+    );
+    rec.accept(
+        ModuleId::Shell,
+        &alice_key,
+        None,
+        &alice_spec,
+        &alice_spec,
+        true,
+    )
+    .expect("seed alice bash baseline");
+
+    let alice_shell = Arc::new(Mutex::new("/usr/bin/bash".to_string()));
+    let p_alice_sh = alice_shell.clone();
+    let sym_home = tmp.path().join("home/sym");
+    let sym_file = sym_home.join(".config/fish/conf.d/90-vm-init.fish");
+    fs::create_dir_all(sym_file.parent().expect("parent")).expect("mkdir sym conf.d");
+    let outside = tmp.path().join("outside_keep");
+    fs::write(&outside, b"keep").expect("write outside");
+    std::os::unix::fs::symlink(&outside, &sym_file).expect("symlink fish file");
+    let sym_home_s = sym_home.to_string_lossy().into_owned();
+    let sym_home_p = sym_home_s.clone();
+
+    let runner = FakeSystem::new(&["chsh", "getent", "fish", "bash", "apt-get", "dpkg-query"])
+        .with_disk_user_writes()
+        .with_probe(move |prog, args| match prog {
+            "getent" if args.first() == Some(&"passwd") => match args.get(1).copied() {
+                Some("alice") => {
+                    let sh = p_alice_sh.lock().expect("sh").clone();
+                    ok_out(&format!("alice:x:1000:1000::{alice_home_p}:{sh}\n"))
+                }
+                Some("sym") => ok_out(&format!("sym:x:1010:1010::{sym_home_p}:/usr/bin/fish\n")),
+                _ => fail_out(2, ""),
+            },
+            "dpkg-query" => ok_out("install ok installed"),
+            "apt-get" if args.first() == Some(&"-s") => {
+                let lines: String = args[2..]
+                    .iter()
+                    .map(|p| format!("Remv {p} [1.0]\n"))
+                    .collect();
+                ok_out(&lines)
+            }
+            _ => ok_out(""),
+        })
+        .with_run_as_user(|_, prog, args| match (prog, args) {
+            ("rm", ["-f", "--", target]) => {
+                let _ = fs::remove_file(target);
+                ok_out("")
+            }
+            ("sh", ["-c", script, "_", hook_arg, rc]) => {
+                let status = std::process::Command::new("sh")
+                    .args(["-c", script, "_", hook_arg, rc])
+                    .output()
+                    .expect("run real posix strip script");
+                Ok(CmdOutput {
+                    status: status.status.code().unwrap_or(1),
+                    stdout: String::from_utf8_lossy(&status.stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&status.stderr).into_owned(),
+                })
+            }
+            _ => ok_out(""),
+        });
+
+    let cfg_off = load_and_validate("shell:\n  enabled: false\n").expect("cfg off");
+
+    // 1. Strip hook from alice's 0600 ~/.bashrc -> preserves mode 0600, keeps decoy lines, no .vm-init.bak.
+    let mut inv_a = Inventory::default();
+    inv_a.shell.managed = true;
+    inv_a.shell.accounts.insert(
+        "alice".to_string(),
+        vm_init::inventory::ManagedShellAccount {
+            uid: 1000,
+            home: alice_home_s,
+            original_shell: Some("/bin/sh".to_string()),
+            managed_shell: "bash".to_string(),
+            managed_files: std::collections::BTreeSet::from([bash_file
+                .to_string_lossy()
+                .into_owned()]),
+            bashrc_hook: Some(hook),
+            fisher_installed: false,
+            tide_installed: false,
+        },
+    );
+    {
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv_a,
+            &runner,
+            None,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(sys_root.clone()),
+        );
+        assert_eq!(
+            ShellModule.remove(&mut ctx).expect("remove alice"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&bashrc).expect("read stripped bashrc"),
+        format!("export KEEP=1\n{decoy1}\n{decoy2}\n")
+    );
+    assert_eq!(
+        fs::metadata(&bashrc)
+            .expect("bashrc meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600,
+        "stripping hook must preserve 0600 permissions on ~/.bashrc"
+    );
+    assert!(
+        !alice_home.join(".bashrc.vm-init.bak").exists(),
+        "stripping hook must not leave ~/.bashrc.vm-init.bak"
+    );
+
+    // 2. When an account fails symlink validation, direnv and zoxide must NOT be removed.
+    let mut inv_b = Inventory::default();
+    inv_b.shell.managed = true;
+    inv_b.shell.installed_packages.insert("direnv".to_string());
+    inv_b.shell.installed_packages.insert("zoxide".to_string());
+    inv_b.shell.accounts.insert(
+        "sym".to_string(),
+        vm_init::inventory::ManagedShellAccount {
+            uid: 1010,
+            home: sym_home_s,
+            original_shell: Some("/bin/bash".to_string()),
+            managed_shell: "fish".to_string(),
+            managed_files: std::collections::BTreeSet::from([sym_file
+                .to_string_lossy()
+                .into_owned()]),
+            bashrc_hook: None,
+            fisher_installed: false,
+            tide_installed: false,
+        },
+    );
+    {
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv_b,
+            &runner,
+            None,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(sys_root.clone()),
+        );
+        let err = ShellModule
+            .remove(&mut ctx)
+            .expect_err("symlink account must fail");
+        assert!(err.to_string().to_lowercase().contains("symlink"));
+    }
+    assert!(inv_b.shell.installed_packages.contains("direnv"));
+    assert!(inv_b.shell.installed_packages.contains("zoxide"));
+    assert!(inv_b.shell.accounts.contains_key("sym"));
+    assert!(
+        !runner.recorded().iter().any(|c| c.kind == "run_apt"),
+        "direnv/zoxide must not be removed while an account remains configured"
+    );
+
+    // 3. When an account drifts (without --force), direnv and zoxide must also be retained.
+    let drift_home = tmp.path().join("home/drift");
+    let drift_file = drift_home.join(".config/fish/conf.d/90-vm-init.fish");
+    fs::create_dir_all(drift_file.parent().expect("parent")).expect("mkdir drift");
+    fs::write(&drift_file, b"# modified locally\n").expect("write drifted file");
+    let drift_home_s = drift_home.to_string_lossy().into_owned();
+    let drift_home_p = drift_home_s.clone();
+    let drift_runner = FakeSystem::new(&["chsh", "getent", "fish", "apt-get", "dpkg-query"])
+        .with_probe(move |prog, args| match prog {
+            "getent" if args == ["passwd", "drift"] => ok_out(&format!(
+                "drift:x:1012:1012::{drift_home_p}:/usr/bin/fish\n"
+            )),
+            "dpkg-query" => ok_out("install ok installed"),
+            _ => ok_out(""),
+        });
+    let mut inv_c = Inventory::default();
+    inv_c.shell.managed = true;
+    inv_c.shell.installed_packages.insert("direnv".to_string());
+    inv_c.shell.installed_packages.insert("zoxide".to_string());
+    inv_c.shell.accounts.insert(
+        "drift".to_string(),
+        vm_init::inventory::ManagedShellAccount {
+            uid: 1012,
+            home: drift_home_s,
+            original_shell: Some("/bin/bash".to_string()),
+            managed_shell: "fish".to_string(),
+            managed_files: std::collections::BTreeSet::from([drift_file
+                .to_string_lossy()
+                .into_owned()]),
+            bashrc_hook: None,
+            fisher_installed: false,
+            tide_installed: false,
+        },
+    );
+    {
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv_c,
+            &drift_runner,
+            None,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(sys_root),
+        );
+        assert_eq!(
+            ShellModule.remove(&mut ctx).expect("drifted account"),
+            ModuleOutcome::Drift
+        );
+        assert!(ctx.notes.iter().any(|n| {
+            n.kind == NoteKind::Warning && n.message.contains("shell-installed packages")
+        }));
+    }
+    assert!(inv_c.shell.installed_packages.contains("direnv"));
+    assert!(inv_c.shell.installed_packages.contains("zoxide"));
+    assert!(!drift_runner.recorded().iter().any(|c| c.kind == "run_apt"));
 }

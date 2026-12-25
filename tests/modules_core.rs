@@ -3691,3 +3691,143 @@ docker:
     assert!(inv.docker.managed);
     assert!(!sys.recorded().iter().any(|c| c.kind == "run_apt"));
 }
+
+#[test]
+fn docker_remove_keeps_services_groups_and_repo_when_owned_package_cascade_blocked() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let docker_mod = module_by_id(ModuleId::Docker);
+
+    let list_path = tmp.path().join("etc/apt/sources.list.d/docker.list");
+    let key_path = tmp.path().join("etc/apt/keyrings/docker.gpg");
+    fs::create_dir_all(list_path.parent().expect("parent")).expect("mkdir");
+    fs::create_dir_all(key_path.parent().expect("parent")).expect("mkdir");
+    let list_content = "deb https://download.docker.com/linux/ubuntu noble stable\n";
+    let key_content = b"FAKE-DOCKER-KEY";
+    fs::write(&list_path, list_content).expect("write list");
+    fs::write(&key_path, key_content).expect("write key");
+
+    let alice_key = format!("docker.group.{}", sha256_hex(b"alice:1000:/home/alice\n"));
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let repo_json = format!(
+        r#"{{"key":"{}","source":"{}"}}"#,
+        sha256_hex(key_content),
+        list_content.trim()
+    );
+    rec.accept(
+        ModuleId::Docker,
+        "docker.repository",
+        None,
+        &repo_json,
+        &repo_json,
+        true,
+    )
+    .expect("seed repo baseline");
+    rec.accept(
+        ModuleId::Docker,
+        "docker.service.docker",
+        None,
+        "enabled",
+        "enabled",
+        true,
+    )
+    .expect("seed service baseline");
+    rec.accept(
+        ModuleId::Docker,
+        &alice_key,
+        None,
+        "present",
+        "present",
+        true,
+    )
+    .expect("seed alice baseline");
+
+    let mut inv = Inventory::default();
+    inv.docker.managed = true;
+    inv.docker.repo_managed = true;
+    inv.docker.service_managed = true;
+    inv.docker
+        .installed_packages
+        .insert("docker-ce".to_string());
+    inv.docker.group_users.insert("alice".to_string());
+
+    // docker-ce is NOT directly protected, but removing it cascades into protected `pipx`.
+    let cfg = load_and_validate(
+        r#"
+python:
+  enabled: true
+docker:
+  enabled: false
+"#,
+    )
+    .expect("cfg");
+    let sys = FakeSystem::new(&[
+        "apt-get",
+        "dpkg-query",
+        "systemctl",
+        "gpg",
+        "getent",
+        "gpasswd",
+    ])
+    .with_probe(|prog, args| match (prog, args.first().copied()) {
+        ("dpkg-query", _) => ok_out("install ok installed"),
+        ("apt-get", Some("-s")) => ok_out("Remv docker-ce [27.0.0]\nRemv pipx [1.4.3]\n"),
+        ("systemctl", Some("is-enabled")) => ok_out("enabled\n"),
+        ("getent", Some("passwd")) => ok_out("alice:x:1000:1000::/home/alice:/bin/bash\n"),
+        ("id", Some("-nG")) => ok_out("alice docker\n"),
+        _ => ok_out(""),
+    });
+
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            docker_mod
+                .remove(&mut ctx)
+                .expect("docker remove cascade-blocked"),
+            ModuleOutcome::Warned
+        );
+        assert!(ctx.notes.iter().any(|n| {
+            n.kind == NoteKind::Warning
+                && n.message.contains("docker-ce")
+                && n.message.contains("pipx")
+        }));
+    }
+
+    let calls = sys.recorded();
+    assert!(!calls.iter().any(|c| c.kind == "run_apt"));
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.program == "systemctl"
+                && c.args.first().map(String::as_str) == Some("disable")),
+        "services must stay enabled/running when docker-ce is cascade-blocked"
+    );
+    assert!(
+        !calls.iter().any(|c| c.program == "gpasswd"),
+        "group memberships must stay intact when docker-ce is cascade-blocked"
+    );
+    assert!(list_path.is_file());
+    assert!(key_path.is_file());
+    assert!(rec.baseline_path(&alice_key).expect("alice key").is_file());
+    assert!(rec
+        .baseline_path("docker.service.docker")
+        .expect("service key")
+        .is_file());
+    assert!(inv.docker.installed_packages.contains("docker-ce"));
+    assert!(inv.docker.group_users.contains("alice"));
+    assert!(inv.docker.repo_managed);
+    assert!(inv.docker.service_managed);
+    assert!(inv.docker.managed);
+}

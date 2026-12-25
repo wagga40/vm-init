@@ -527,42 +527,20 @@ impl Module for DockerModule {
             had_drift = true;
         }
         let group_users: Vec<String> = ctx.inventory.docker.group_users.iter().cloned().collect();
-        for user in &group_users {
-            if user == "root" {
-                continue;
-            }
-            if let Some(account) = lookup_docker_account(ctx, user)? {
-                if inspect_docker_group_remove(ctx, &account)? == ReconcileAction::Drift {
-                    had_drift = true;
+        if !any_pkg_protected {
+            for user in &group_users {
+                if user == "root" {
+                    continue;
+                }
+                if let Some(account) = lookup_docker_account(ctx, user)? {
+                    if inspect_docker_group_remove(ctx, &account)? == ReconcileAction::Drift {
+                        had_drift = true;
+                    }
                 }
             }
         }
         if had_drift {
             return Ok(ModuleOutcome::Drift);
-        }
-
-        if !any_pkg_protected
-            && (ctx.inventory.docker.service_managed || !owned_pkgs.is_empty())
-            && ctx.runner.is_installed("systemctl")
-        {
-            for unit in DOCKER_SERVICES {
-                let out = ctx
-                    .runner
-                    .run_quiet("systemctl", &["disable", "--now", unit])?;
-                if !out.success() && !is_unit_absent_or_inactive(&out.stderr) {
-                    return Err(ModuleError::CommandFailed {
-                        command: format!("systemctl disable --now {unit}"),
-                        message: out.stderr.trim().to_string(),
-                    }
-                    .into());
-                }
-            }
-        }
-
-        for user in group_users {
-            if remove_docker_group_user(ctx, &user)? == GroupRemoveOutcome::Drift {
-                return Ok(ModuleOutcome::Drift);
-            }
         }
 
         if !owned_pkgs.is_empty() {
@@ -580,13 +558,34 @@ impl Module for DockerModule {
         }
 
         if !ctx.inventory.docker.installed_packages.is_empty() {
-            if ctx.inventory.docker.repo_managed {
-                ctx.emit_warn(
-                    ModuleId::Docker,
-                    "Keeping docker APT repository because owned package(s) were retained",
-                );
-            }
+            ctx.emit_warn(
+                ModuleId::Docker,
+                "Keeping docker APT repository, services, and group memberships because owned package(s) were retained",
+            );
         } else {
+            if (ctx.inventory.docker.service_managed || !owned_pkgs.is_empty())
+                && ctx.runner.is_installed("systemctl")
+            {
+                for unit in DOCKER_SERVICES {
+                    let out = ctx
+                        .runner
+                        .run_quiet("systemctl", &["disable", "--now", unit])?;
+                    if !out.success() && !is_unit_absent_or_inactive(&out.stderr) {
+                        return Err(ModuleError::CommandFailed {
+                            command: format!("systemctl disable --now {unit}"),
+                            message: out.stderr.trim().to_string(),
+                        }
+                        .into());
+                    }
+                }
+            }
+
+            for user in group_users {
+                if remove_docker_group_user(ctx, &user)? == GroupRemoveOutcome::Drift {
+                    return Ok(ModuleOutcome::Drift);
+                }
+            }
+
             if ctx.inventory.docker.repo_managed {
                 match docker_remove_repository(ctx, RepositoryMode::Apply) {
                     Ok(_) => ctx.inventory.docker.repo_managed = false,
