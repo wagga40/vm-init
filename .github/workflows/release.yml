@@ -125,6 +125,7 @@ jobs:
 
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${assets[@]}" --clobber
+            gh release edit "$tag" --title "vm-init ${tag}" --notes-file "$notes_file"
           else
             gh release create "$tag" "${assets[@]}" \
               --title "vm-init ${tag}" \

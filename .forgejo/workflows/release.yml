@@ -148,6 +148,12 @@ jobs:
           release_json=$(curl -fsSL -K "$auth_cfg" "${api_base}/releases/tags/${TAG}" 2>/dev/null || true)
           if [[ -n "$release_json" ]]; then
             release_id=$(printf '%s' "$release_json" | jq -r '.id')
+            patch_payload=$(jq -n --arg name "vm-init ${TAG}" --arg body "$notes" \
+              '{name: $name, body: $body, draft: false, prerelease: false}')
+            curl -fsSL -K "$auth_cfg" -X PATCH \
+              -H 'Content-Type: application/json' \
+              -d "$patch_payload" \
+              "${api_base}/releases/${release_id}" >/dev/null
           else
             payload=$(jq -n --arg tag "$TAG" --arg name "vm-init ${TAG}" --arg body "$notes" \
               '{tag_name: $tag, name: $name, body: $body, draft: false, prerelease: false}')
