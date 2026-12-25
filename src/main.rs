@@ -34,6 +34,9 @@ use vm_init::output::{
 };
 use vm_init::runtime::{check_os_release, Cancellation, EnvConfig, FileLock, RealSystem, Redactor};
 use vm_init::state::StateStore;
+use vm_init::tui::state::TuiMode;
+use vm_init::tui::theme::Theme;
+use vm_init::tui::{run_tui, DeferredLogConfig, TuiLaunchContext};
 use vm_init::update::{
     check_passive_notice, install_self_if_standalone, resolve_forge_and_repo, run_update,
     UpdateAction as RuntimeUpdateAction,
@@ -42,12 +45,15 @@ use vm_init::update::{
 const PASSWD_PATH: &str = "/etc/passwd";
 const OS_RELEASE_PATH: &str = "/etc/os-release";
 
-/// Predicate ready for Task 9 to plug in the `ratatui` full-screen TUI.
-#[allow(dead_code)]
-fn should_launch_tui(args: &CliArgs, is_stdin_tty: bool, is_stdout_tty: bool) -> bool {
+fn should_launch_tui(
+    args: &CliArgs,
+    env: &EnvConfig,
+    is_stdin_tty: bool,
+    is_stdout_tty: bool,
+) -> bool {
     is_stdin_tty
         && is_stdout_tty
-        && args.progress == ProgressMode::Auto
+        && effective_progress(args, env) == ProgressMode::Auto
         && !args.json
         && !args.yes
         && matches!(
@@ -58,6 +64,54 @@ fn should_launch_tui(args: &CliArgs, is_stdin_tty: bool, is_stdout_tty: bool) ->
                 | Action::Status
                 | Action::Repair(RepairTarget::Failed)
         )
+}
+
+fn read_os_label(path: &Path) -> String {
+    let Ok(content) = fs::read_to_string(path) else {
+        return "Ubuntu".to_string();
+    };
+    for line in content.lines() {
+        if let Some(raw) = line.strip_prefix("PRETTY_NAME=") {
+            let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "Ubuntu".to_string()
+}
+
+fn detect_selectable_accounts(passwd_entries: &[TargetAccount]) -> Vec<TargetAccount> {
+    let mut accounts: Vec<TargetAccount> = passwd_entries
+        .iter()
+        .filter(|e| {
+            e.name == "root"
+                || (e.uid >= 1000
+                    && e.uid <= 60000
+                    && !e.shell.ends_with("nologin")
+                    && !e.shell.ends_with("false"))
+        })
+        .cloned()
+        .collect();
+    accounts.sort_by(|a, b| {
+        (a.name == "root")
+            .cmp(&(b.name == "root"))
+            .then(a.name.cmp(&b.name))
+    });
+    accounts
+}
+
+fn passive_update_notice_string(
+    layout: &Layout,
+    forge: &ForgeClient,
+    forge_override: Option<(&str, &str)>,
+) -> Option<String> {
+    check_passive_notice(layout, forge, VERSION, forge_override).map(|notice| {
+        format!(
+            "Update available: {} -> {} (run: sudo vm-init update)",
+            notice.current_version, notice.latest_version
+        )
+    })
 }
 
 fn is_root() -> bool {
@@ -401,9 +455,9 @@ fn run_readonly_command(args: &CliArgs, mode: RunMode) -> Result<i32> {
     let cancel = Cancellation::new();
     let _signals = cancel.register_signals()?;
     let run_id = generate_run_id();
-    let (mut cfg, cfg_path, origin, _) =
+    let (mut cfg, cfg_path, origin, cfg_yaml) =
         load_config_and_origin(&layout, args.config_path.as_deref())?;
-    let _theme = resolve_theme(args, Some(&cfg))?;
+    let theme_choice = resolve_theme(args, Some(&cfg))?;
 
     if args.setup && mode == RunMode::Plan {
         let is_template = origin == ConfigOrigin::EmbeddedDefault;
@@ -424,7 +478,12 @@ fn run_readonly_command(args: &CliArgs, mode: RunMode) -> Result<i32> {
     let use_color = detect_color(io::stdout().is_terminal());
     let use_unicode = detect_unicode();
     let progress = effective_progress(args, &env);
-    let _ = should_launch_tui(args, io::stdin().is_terminal(), io::stdout().is_terminal());
+    let launch_tui = should_launch_tui(
+        args,
+        &env,
+        io::stdin().is_terminal(),
+        io::stdout().is_terminal(),
+    );
 
     let mut protected = vec![layout.state_file.clone()];
     if let Some(ref p) = cfg_path {
@@ -434,6 +493,55 @@ fn run_readonly_command(args: &CliArgs, mode: RunMode) -> Result<i32> {
         protected.push(exe);
     }
     let log_sink = open_log_sink(args, &layout, &run_id, mode, &protected);
+
+    if launch_tui {
+        let forge = ForgeClient::new(env.clone(), cancel.clone(), Redactor::from_env());
+        let update_notice = passive_update_notice_string(&layout, &forge, forge_ref);
+        let passwd_all = load_passwd_entries(Path::new(PASSWD_PATH)).unwrap_or_default();
+        let mut selectable_accounts = detect_selectable_accounts(&passwd_all);
+        for acct in &target_users {
+            if !selectable_accounts.iter().any(|a| a.name == acct.name) {
+                selectable_accounts.push(acct.clone());
+            }
+        }
+        let selected_users: Vec<String> = target_users.iter().map(|u| u.name.clone()).collect();
+        let save_config_path = cfg_path
+            .clone()
+            .unwrap_or_else(|| layout.config_dir.join("vm-init.yml"));
+        let tui_mode = match mode {
+            RunMode::Plan => TuiMode::Plan,
+            RunMode::Status => TuiMode::Status,
+            RunMode::Apply => unreachable!("readonly handler"),
+        };
+        let ctx = TuiLaunchContext {
+            config: cfg,
+            config_yaml: cfg_yaml,
+            config_path: cfg_path,
+            save_config_path,
+            config_origin: origin,
+            layout,
+            env,
+            cancel,
+            theme: Theme::resolve_from_env(Some(theme_choice)),
+            os_label: read_os_label(Path::new(OS_RELEASE_PATH)),
+            passwd_entries: selectable_accounts,
+            selected_users,
+            only: args.only.clone(),
+            skip: args.skip.clone(),
+            fail_fast: args.fail_fast,
+            force: args.force,
+            restore_config: args.restore_config,
+            no_upgrade: args.no_upgrade,
+            verbose: args.verbose,
+            run_id,
+            executable: current_executable_name(),
+            log_sink,
+            deferred_log: None,
+            update_notice,
+        };
+        return Ok(run_tui(tui_mode, ctx)?);
+    }
+
     let log_path = log_sink.as_ref().map(|s| s.path().to_path_buf());
 
     let (tx, rx) = unbounded();
@@ -575,9 +683,9 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
         _run_lock = FileLock::from_file(new_lock)?;
     }
 
-    let (mut cfg, mut cfg_path, mut origin, _) =
+    let (mut cfg, mut cfg_path, mut origin, cfg_yaml) =
         load_config_and_origin(&layout, explicit_cfg.as_deref())?;
-    let _theme = resolve_theme(args, Some(&cfg))?;
+    let theme_choice = resolve_theme(args, Some(&cfg))?;
     let needs_setup = args.setup
         || args.action == Action::Setup
         || (args.action == Action::Apply
@@ -597,7 +705,109 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
     let mut target_users: Option<Vec<TargetAccount>> = None;
     let is_stdin_tty = io::stdin().is_terminal();
     let is_stdout_tty = io::stdout().is_terminal();
-    let _ = should_launch_tui(args, is_stdin_tty, is_stdout_tty);
+    let launch_tui = should_launch_tui(args, &env, is_stdin_tty, is_stdout_tty);
+
+    if launch_tui {
+        let passwd_all = load_passwd_entries(Path::new(PASSWD_PATH))?;
+        let mut selectable_accounts = detect_selectable_accounts(&passwd_all);
+        let sudo_user = std::env::var("SUDO_USER").ok();
+        let current_user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
+        let resolved_initial = if needs_setup
+            || args.all_users
+            || !args.users.is_empty()
+            || !cfg.users.is_empty()
+            || cfg.shell.enabled
+            || cfg.docker.enabled
+        {
+            resolve_accounts(
+                &AccountSelection {
+                    all_users: args.all_users,
+                    cli_users: args.users.clone(),
+                    config_users: cfg.users.clone(),
+                },
+                &passwd_all,
+                sudo_user.as_deref(),
+                &current_user,
+            )?
+        } else {
+            Vec::new()
+        };
+        for acct in &resolved_initial {
+            if !selectable_accounts.iter().any(|a| a.name == acct.name) {
+                selectable_accounts.push(acct.clone());
+            }
+        }
+        let initial_users: Vec<String> = resolved_initial.into_iter().map(|u| u.name).collect();
+
+        if needs_setup && !args.features.is_empty() {
+            let is_template = origin == ConfigOrigin::EmbeddedDefault;
+            cfg = apply_setup_choices(&cfg, is_template, &initial_users, &args.features)?;
+        }
+
+        let save_config_path = explicit_cfg
+            .clone()
+            .unwrap_or_else(|| layout.config_dir.join("vm-init.yml"));
+        let mut protected = vec![layout.state_file.clone(), save_config_path.clone()];
+        if let Some(ref p) = cfg_path {
+            protected.push(p.clone());
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            protected.push(exe);
+        }
+        let (log_sink, deferred_log) = if needs_setup {
+            (
+                None,
+                Some(DeferredLogConfig {
+                    explicit_log_file: args.log_file.clone(),
+                    no_log: args.no_log,
+                    protected_paths: protected,
+                }),
+            )
+        } else {
+            (
+                open_log_sink(args, &layout, &run_id, RunMode::Apply, &protected),
+                None,
+            )
+        };
+        let forge = ForgeClient::new(env.clone(), cancel.clone(), Redactor::from_env());
+        let update_notice = passive_update_notice_string(&layout, &forge, forge_ref);
+
+        let tui_mode = if needs_setup {
+            TuiMode::Setup
+        } else if args.action == Action::Repair(RepairTarget::Failed) {
+            TuiMode::RepairFailed
+        } else {
+            TuiMode::Apply
+        };
+
+        let ctx = TuiLaunchContext {
+            config: cfg,
+            config_yaml: cfg_yaml,
+            config_path: cfg_path,
+            save_config_path,
+            config_origin: origin,
+            layout,
+            env,
+            cancel,
+            theme: Theme::resolve_from_env(Some(theme_choice)),
+            os_label: read_os_label(Path::new(OS_RELEASE_PATH)),
+            passwd_entries: selectable_accounts,
+            selected_users: initial_users,
+            only: effective_only,
+            skip: args.skip.clone(),
+            fail_fast: args.fail_fast,
+            force: effective_force,
+            restore_config: effective_restore,
+            no_upgrade: effective_no_upgrade,
+            verbose: args.verbose,
+            run_id,
+            executable: current_executable_name(),
+            log_sink,
+            deferred_log,
+            update_notice,
+        };
+        return Ok(run_tui(tui_mode, ctx)?);
+    }
 
     if needs_setup {
         if !args.yes && !is_stdin_tty {

@@ -9,4 +9,5 @@ pub mod output;
 pub mod reconcile;
 pub mod runtime;
 pub mod state;
+pub mod tui;
 pub mod update;
