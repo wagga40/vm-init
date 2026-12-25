@@ -4,7 +4,7 @@ pub mod theme;
 pub mod widgets;
 
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 use std::thread::{self, JoinHandle};
@@ -239,10 +239,10 @@ pub struct TuiLaunchContext {
     pub update_notice: Option<String>,
 }
 
-struct ActiveWorker {
-    event_rx: Receiver<AppEvent>,
-    result_rx: Receiver<Result<RunSummary, String>>,
-    handle: JoinHandle<()>,
+pub struct ActiveWorker {
+    pub event_rx: Receiver<AppEvent>,
+    pub result_rx: Receiver<Result<RunSummary, String>>,
+    pub handle: JoinHandle<()>,
 }
 
 #[derive(Clone)]
@@ -321,7 +321,6 @@ pub fn run_tui(initial_mode: TuiMode, mut ctx: TuiLaunchContext) -> Result<i32, 
     let mut guard = TerminalGuard::enter(CrosstermTerminalOps)?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
 
     let log_path = ctx.log_sink.as_ref().map(|s| s.path().to_path_buf());
     let mut state = AppState::new(
@@ -345,29 +344,169 @@ pub fn run_tui(initial_mode: TuiMode, mut ctx: TuiLaunchContext) -> Result<i32, 
 
     let mut worker: Option<ActiveWorker> = None;
 
+    let loop_result = run_with_worker_cleanup(
+        &mut worker,
+        &ctx.cancel,
+        &mut ctx.log_sink,
+        |w, log_sink| {
+            run_tui_event_loop(
+                initial_mode,
+                &mut guard,
+                &mut terminal,
+                &mut state,
+                &mut ctx.config_yaml,
+                &mut ctx.config_path,
+                &mut ctx.config_origin,
+                &ctx.save_config_path,
+                &ctx.layout,
+                &ctx.env,
+                &ctx.cancel,
+                &ctx.theme,
+                &ctx.passwd_entries,
+                &ctx.only,
+                &ctx.skip,
+                ctx.fail_fast,
+                ctx.force,
+                ctx.restore_config,
+                ctx.no_upgrade,
+                ctx.verbose,
+                &ctx.run_id,
+                &ctx.executable,
+                log_sink,
+                &mut ctx.deferred_log,
+                w,
+            )
+        },
+    );
+
+    drop(terminal);
+    drop(guard);
+
+    loop_result
+}
+
+/// Execute `body` and unconditionally cancel/join any active worker, drain trailing
+/// worker events into `log_sink`, and call `log_sink.finish()` on BOTH `Ok` and `Err`.
+pub fn run_with_worker_cleanup<T, E, F>(
+    worker: &mut Option<ActiveWorker>,
+    cancel: &Cancellation,
+    log_sink: &mut Option<LogFileSink>,
+    body: F,
+) -> Result<T, E>
+where
+    F: FnOnce(&mut Option<ActiveWorker>, &mut Option<LogFileSink>) -> Result<T, E>,
+{
+    let result = body(worker, log_sink);
+    if let Some(w) = worker.take() {
+        cancel.cancel(130);
+        let _ = w.handle.join();
+        while let Ok(ev) = w.event_rx.try_recv() {
+            if let Some(sink) = log_sink.as_mut() {
+                sink.handle(&ev);
+            }
+        }
+    }
+    if let Some(sink) = log_sink.as_mut() {
+        sink.finish();
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_tui_event_loop(
+    initial_mode: TuiMode,
+    guard: &mut TerminalGuard<CrosstermTerminalOps>,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    state: &mut AppState,
+    config_yaml: &mut String,
+    config_path: &mut Option<PathBuf>,
+    config_origin: &mut ConfigOrigin,
+    save_config_path: &Path,
+    layout: &Layout,
+    env: &EnvConfig,
+    cancel: &Cancellation,
+    theme: &Theme,
+    passwd_entries: &[TargetAccount],
+    only: &[ModuleId],
+    skip: &[ModuleId],
+    fail_fast: bool,
+    force: bool,
+    restore_config: bool,
+    no_upgrade: bool,
+    verbose: bool,
+    run_id: &str,
+    executable: &str,
+    log_sink: &mut Option<LogFileSink>,
+    deferred_log: &mut Option<DeferredLogConfig>,
+    worker: &mut Option<ActiveWorker>,
+) -> Result<i32, TuiError> {
+    terminal.clear()?;
+
     // Auto-start non-Setup modes immediately.
+    let spawn_ctx = WorkerLaunchRef {
+        layout,
+        env,
+        cancel,
+        passwd_entries,
+        only,
+        skip,
+        fail_fast,
+        force,
+        restore_config,
+        no_upgrade,
+        verbose,
+        run_id,
+        executable,
+    };
+
     match initial_mode {
         TuiMode::Setup => {}
         TuiMode::Apply | TuiMode::RepairFailed => {
-            worker = start_run_worker(&mut state, &ctx, RunMode::Apply, None, false, false);
+            *worker = start_run_worker(
+                state,
+                &spawn_ctx,
+                config_path.as_ref(),
+                *config_origin,
+                RunMode::Apply,
+                None,
+                false,
+                false,
+            );
         }
         TuiMode::Plan => {
-            worker = start_run_worker(&mut state, &ctx, RunMode::Plan, None, false, false);
+            *worker = start_run_worker(
+                state,
+                &spawn_ctx,
+                config_path.as_ref(),
+                *config_origin,
+                RunMode::Plan,
+                None,
+                false,
+                false,
+            );
         }
         TuiMode::Status => {
-            worker = start_run_worker(&mut state, &ctx, RunMode::Status, None, false, false);
+            *worker = start_run_worker(
+                state,
+                &spawn_ctx,
+                config_path.as_ref(),
+                *config_origin,
+                RunMode::Status,
+                None,
+                false,
+                false,
+            );
         }
     }
 
     let mut last_tick = Instant::now();
-    let final_exit_code: i32;
 
     loop {
         // 1. Drain worker events and forward to both AppState and LogFileSink.
         let mut worker_finished: Option<Result<RunSummary, String>> = None;
-        if let Some(ref w) = worker {
+        if let Some(ref w) = *worker {
             while let Ok(ev) = w.event_rx.try_recv() {
-                if let Some(ref mut sink) = ctx.log_sink {
+                if let Some(sink) = log_sink.as_mut() {
                     sink.handle(&ev);
                 }
                 state.apply_event(&ev);
@@ -384,17 +523,17 @@ pub fn run_tui(initial_mode: TuiMode, mut ctx: TuiLaunchContext) -> Result<i32, 
         if let Some(result) = worker_finished {
             if let Some(w) = worker.take() {
                 while let Ok(ev) = w.event_rx.try_recv() {
-                    if let Some(ref mut sink) = ctx.log_sink {
+                    if let Some(sink) = log_sink.as_mut() {
                         sink.handle(&ev);
                     }
                     state.apply_event(&ev);
                 }
                 let _ = w.handle.join();
             }
-            if let Some(ref mut sink) = ctx.log_sink {
+            if let Some(sink) = log_sink.as_mut() {
                 sink.finish();
             }
-            let was_stopping = state.phase == RunPhase::Stopping || ctx.cancel.is_cancelled();
+            let was_stopping = state.phase == RunPhase::Stopping || cancel.is_cancelled();
             match result {
                 Ok(summary) => state.apply_summary(&summary),
                 Err(msg) => {
@@ -405,13 +544,12 @@ pub fn run_tui(initial_mode: TuiMode, mut ctx: TuiLaunchContext) -> Result<i32, 
                 }
             }
             if was_stopping {
-                final_exit_code = ctx.cancel.exit_code().unwrap_or(130);
-                break;
+                return Ok(cancel.exit_code().unwrap_or(130));
             }
         }
 
         // 2. Check external OS signals (SIGINT / SIGTERM / SIGHUP).
-        if ctx.cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             if worker.is_some() {
                 if state.phase != RunPhase::Stopping {
                     state.phase = RunPhase::Stopping;
@@ -422,19 +560,17 @@ pub fn run_tui(initial_mode: TuiMode, mut ctx: TuiLaunchContext) -> Result<i32, 
                     );
                 }
             } else {
-                final_exit_code = ctx.cancel.exit_code().unwrap_or(130);
-                break;
+                return Ok(cancel.exit_code().unwrap_or(130));
             }
         }
 
         // 3. Check idle Setup prompt timeout.
         if state.prompt_timed_out {
-            final_exit_code = 0;
-            break;
+            return Ok(0);
         }
 
         // 4. Draw frame cleanly.
-        terminal.draw(|frame| render_ui(frame, &state, &ctx.theme))?;
+        terminal.draw(|frame| render_ui(frame, state, theme))?;
 
         // 5. Poll for keyboard/resize events (33ms active / 250ms idle).
         let poll_timeout = state.poll_interval();
@@ -448,17 +584,18 @@ pub fn run_tui(initial_mode: TuiMode, mut ctx: TuiLaunchContext) -> Result<i32, 
                     match action {
                         UserAction::None => {}
                         UserAction::Quit(code) => {
-                            final_exit_code = code;
-                            break;
+                            return Ok(code);
                         }
                         UserAction::CancelRun => {
-                            ctx.cancel.cancel(130);
+                            cancel.cancel(130);
                         }
                         UserAction::RunPlan => {
                             if worker.is_none() {
-                                worker = start_run_worker(
-                                    &mut state,
-                                    &ctx,
+                                *worker = start_run_worker(
+                                    state,
+                                    &spawn_ctx,
+                                    config_path.as_ref(),
+                                    *config_origin,
                                     RunMode::Plan,
                                     None,
                                     false,
@@ -470,25 +607,27 @@ pub fn run_tui(initial_mode: TuiMode, mut ctx: TuiLaunchContext) -> Result<i32, 
                             if worker.is_none() {
                                 match serde_yaml_ng::to_string(&state.config) {
                                     Ok(yaml) => {
-                                        match save_setup_config(
-                                            &ctx.save_config_path,
-                                            &yaml,
-                                            &ctx.run_id,
-                                        ) {
+                                        match save_setup_config(save_config_path, &yaml, run_id) {
                                             Ok(()) => {
-                                                ctx.config_yaml = yaml;
-                                                ctx.config_path =
-                                                    Some(ctx.save_config_path.clone());
-                                                ctx.config_origin =
-                                                    ConfigOrigin::SavedConfiguration;
+                                                *config_yaml = yaml;
+                                                *config_path = Some(save_config_path.to_path_buf());
+                                                *config_origin = ConfigOrigin::SavedConfiguration;
                                                 state.config_path =
-                                                    Some(ctx.save_config_path.clone());
+                                                    Some(save_config_path.to_path_buf());
                                                 state.config_dirty = false;
                                                 state.mode = TuiMode::Apply;
-                                                ensure_deferred_log_open(&mut ctx, &mut state);
-                                                worker = start_run_worker(
-                                                    &mut state,
-                                                    &ctx,
+                                                ensure_deferred_log_open(
+                                                    layout,
+                                                    run_id,
+                                                    log_sink,
+                                                    deferred_log,
+                                                    state,
+                                                );
+                                                *worker = start_run_worker(
+                                                    state,
+                                                    &spawn_ctx,
+                                                    config_path.as_ref(),
+                                                    *config_origin,
                                                     RunMode::Apply,
                                                     None,
                                                     false,
@@ -514,9 +653,11 @@ pub fn run_tui(initial_mode: TuiMode, mut ctx: TuiLaunchContext) -> Result<i32, 
                         }
                         UserAction::RestoreModule(module) => {
                             if worker.is_none() {
-                                worker = start_run_worker(
-                                    &mut state,
-                                    &ctx,
+                                *worker = start_run_worker(
+                                    state,
+                                    &spawn_ctx,
+                                    config_path.as_ref(),
+                                    *config_origin,
                                     RunMode::Apply,
                                     Some(vec![module]),
                                     true,
@@ -527,9 +668,11 @@ pub fn run_tui(initial_mode: TuiMode, mut ctx: TuiLaunchContext) -> Result<i32, 
                         UserAction::RepairFailed => {
                             if worker.is_none() && !state.failed_modules.is_empty() {
                                 let failed = state.failed_modules.clone();
-                                worker = start_run_worker(
-                                    &mut state,
-                                    &ctx,
+                                *worker = start_run_worker(
+                                    state,
+                                    &spawn_ctx,
+                                    config_path.as_ref(),
+                                    *config_origin,
                                     RunMode::Apply,
                                     Some(failed),
                                     false,
@@ -539,12 +682,20 @@ pub fn run_tui(initial_mode: TuiMode, mut ctx: TuiLaunchContext) -> Result<i32, 
                         }
                         UserAction::OpenEditor => {
                             if worker.is_none() {
-                                handle_open_editor(
-                                    &mut guard,
-                                    &mut terminal,
-                                    &mut state,
-                                    &mut ctx,
-                                )?;
+                                let edit_res = handle_open_editor(
+                                    guard,
+                                    terminal,
+                                    state,
+                                    config_yaml,
+                                    config_path,
+                                    config_origin,
+                                    save_config_path,
+                                );
+                                // Reset tick & idle clocks unconditionally so time spent in
+                                // `$EDITOR` never counts toward `VM_INIT_PROMPT_TIMEOUT`.
+                                last_tick = Instant::now();
+                                state.reset_idle_timer();
+                                edit_res?;
                             }
                         }
                     }
@@ -562,30 +713,36 @@ pub fn run_tui(initial_mode: TuiMode, mut ctx: TuiLaunchContext) -> Result<i32, 
         last_tick = now;
         state.tick(dt);
     }
-
-    // Ensure any background worker winds down cleanly before restoring terminal.
-    if let Some(w) = worker.take() {
-        ctx.cancel.cancel(130);
-        let _ = w.handle.join();
-    }
-    if let Some(ref mut sink) = ctx.log_sink {
-        sink.finish();
-    }
-    drop(terminal);
-    drop(guard);
-
-    Ok(final_exit_code)
 }
 
+struct WorkerLaunchRef<'a> {
+    layout: &'a Layout,
+    env: &'a EnvConfig,
+    cancel: &'a Cancellation,
+    passwd_entries: &'a [TargetAccount],
+    only: &'a [ModuleId],
+    skip: &'a [ModuleId],
+    fail_fast: bool,
+    force: bool,
+    restore_config: bool,
+    no_upgrade: bool,
+    verbose: bool,
+    run_id: &'a str,
+    executable: &'a str,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn start_run_worker(
     state: &mut AppState,
-    ctx: &TuiLaunchContext,
+    ctx: &WorkerLaunchRef<'_>,
+    config_path: Option<&PathBuf>,
+    config_origin: ConfigOrigin,
     run_mode: RunMode,
     only_override: Option<Vec<ModuleId>>,
     restore_config_override: bool,
     no_upgrade_override: bool,
 ) -> Option<ActiveWorker> {
-    let target_users = match resolve_target_users_for_tui(state, ctx) {
+    let target_users = match resolve_target_users_for_tui(state, ctx, only_override.as_deref()) {
         Ok(users) => users,
         Err(msg) => {
             state.set_banner(BannerTone::Err, msg);
@@ -600,7 +757,7 @@ fn start_run_worker(
     };
     state.prepare_for_run(run_phase, only_override.as_deref());
 
-    let effective_only = only_override.unwrap_or_else(|| ctx.only.clone());
+    let effective_only = only_override.unwrap_or_else(|| ctx.only.to_vec());
     let spec = WorkerSpec {
         mode: run_mode,
         layout: ctx.layout.clone(),
@@ -615,24 +772,30 @@ fn start_run_worker(
             verbose: ctx.verbose,
         },
         only: effective_only,
-        skip: ctx.skip.clone(),
+        skip: ctx.skip.to_vec(),
         fail_fast: ctx.fail_fast,
         cancel: ctx.cancel.clone(),
         env: ctx.env.clone(),
-        run_id: ctx.run_id.clone(),
-        config_path: ctx.config_path.clone(),
-        config_origin: ctx.config_origin.as_str().to_string(),
-        executable: ctx.executable.clone(),
+        run_id: ctx.run_id.to_string(),
+        config_path: config_path.cloned(),
+        config_origin: config_origin.as_str().to_string(),
+        executable: ctx.executable.to_string(),
         verbose: ctx.verbose,
     };
     Some(spawn_worker(spec))
 }
 
-fn ensure_deferred_log_open(ctx: &mut TuiLaunchContext, state: &mut AppState) {
-    if ctx.log_sink.is_some() {
+fn ensure_deferred_log_open(
+    layout: &Layout,
+    run_id: &str,
+    log_sink: &mut Option<LogFileSink>,
+    deferred_log: &mut Option<DeferredLogConfig>,
+    state: &mut AppState,
+) {
+    if log_sink.is_some() {
         return;
     }
-    let Some(cfg) = ctx.deferred_log.take() else {
+    let Some(cfg) = deferred_log.take() else {
         return;
     };
     if cfg.no_log {
@@ -642,17 +805,14 @@ fn ensure_deferred_log_open(ctx: &mut TuiLaunchContext, state: &mut AppState) {
     let res = match cfg.explicit_log_file {
         Some(ref path) => LogFileSink::create(path, redactor, &cfg.protected_paths),
         None => {
-            let default_path = ctx
-                .layout
-                .log_dir
-                .join(format!("vm-init-{}.log", ctx.run_id));
+            let default_path = layout.log_dir.join(format!("vm-init-{run_id}.log"));
             LogFileSink::create_in_private_dir(&default_path, redactor, &cfg.protected_paths)
         }
     };
     match res {
         Ok(sink) => {
             state.log_path = Some(sink.path().to_path_buf());
-            ctx.log_sink = Some(sink);
+            *log_sink = Some(sink);
         }
         Err(err) => {
             state.push_system_log(
@@ -666,9 +826,19 @@ fn ensure_deferred_log_open(ctx: &mut TuiLaunchContext, state: &mut AppState) {
 
 fn resolve_target_users_for_tui(
     state: &AppState,
-    ctx: &TuiLaunchContext,
+    ctx: &WorkerLaunchRef<'_>,
+    only_override: Option<&[ModuleId]>,
 ) -> Result<Vec<TargetAccount>, String> {
-    if ctx.passwd_entries.is_empty() {
+    let effective_only = only_override.unwrap_or(ctx.only);
+    let is_excluded = |id: ModuleId| {
+        (!effective_only.is_empty() && !effective_only.contains(&id)) || ctx.skip.contains(&id)
+    };
+    let needs_users = state.mode == TuiMode::Setup
+        || !state.selected_users.is_empty()
+        || !state.config.users.is_empty()
+        || (!is_excluded(ModuleId::Shell) && state.config.shell.enabled)
+        || (!is_excluded(ModuleId::Docker) && state.config.docker.enabled);
+    if !needs_users || ctx.passwd_entries.is_empty() {
         return Ok(Vec::new());
     }
     let sudo_user = std::env::var("SUDO_USER").ok();
@@ -679,7 +849,7 @@ fn resolve_target_users_for_tui(
             cli_users: state.selected_users.clone(),
             config_users: state.config.users.clone(),
         },
-        &ctx.passwd_entries,
+        ctx.passwd_entries,
         sudo_user.as_deref(),
         &current_user,
     )
@@ -690,37 +860,37 @@ fn handle_open_editor(
     guard: &mut TerminalGuard<CrosstermTerminalOps>,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     state: &mut AppState,
-    ctx: &mut TuiLaunchContext,
+    config_yaml: &mut String,
+    config_path: &mut Option<PathBuf>,
+    config_origin: &mut ConfigOrigin,
+    save_config_path: &Path,
 ) -> Result<(), TuiError> {
-    let current_yaml = if state.config_dirty || ctx.config_yaml.is_empty() {
+    let current_yaml = if state.config_dirty || config_yaml.is_empty() {
         serde_yaml_ng::to_string(&state.config).map_err(|e| TuiError::Serialize(e.to_string()))?
     } else {
-        ctx.config_yaml.clone()
+        config_yaml.clone()
     };
 
     guard.suspend()?;
-    let edit_res = open_in_editor(&ctx.save_config_path, &current_yaml);
+    let edit_res = open_in_editor(save_config_path, &current_yaml);
     guard.resume()?;
     terminal.clear()?;
 
     match edit_res {
         Ok(EditorResult::Saved { yaml, config }) => {
-            ctx.config_yaml = yaml;
-            ctx.config_path = Some(ctx.save_config_path.clone());
-            ctx.config_origin = ConfigOrigin::SavedConfiguration;
-            state.config_path = Some(ctx.save_config_path.clone());
+            *config_yaml = yaml;
+            *config_path = Some(save_config_path.to_path_buf());
+            *config_origin = ConfigOrigin::SavedConfiguration;
+            state.config_path = Some(save_config_path.to_path_buf());
             state.reload_config(*config);
             state.set_banner(
                 BannerTone::Ok,
-                format!("Saved and reloaded {}", ctx.save_config_path.display()),
+                format!("Saved and reloaded {}", save_config_path.display()),
             );
             state.push_system_log(
                 None,
                 LogLevel::Ok,
-                &format!(
-                    "Reloaded configuration from {}",
-                    ctx.save_config_path.display()
-                ),
+                &format!("Reloaded configuration from {}", save_config_path.display()),
             );
         }
         Ok(EditorResult::Unchanged) => {

@@ -3,8 +3,10 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
 
+use crossbeam_channel::unbounded;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
@@ -16,11 +18,20 @@ use vm_init::cli::ThemeChoice;
 use vm_init::config::accounts::TargetAccount;
 use vm_init::config::{default_yaml, load_and_validate, Config, ModuleId};
 use vm_init::events::{AppEvent, LogLevel, ProgressUpdate};
-use vm_init::runtime::Redactor;
+use vm_init::modules::ToolTally;
+use vm_init::orchestrator::{ModuleRunRecord, RunMode, RunSummary};
+use vm_init::output::LogFileSink;
+use vm_init::reconcile::report::{ModuleStatus, StatusJson};
+use vm_init::runtime::{Cancellation, Redactor};
 use vm_init::tui::layout::{compute_layout, LayoutTier, UiAreas};
-use vm_init::tui::state::{AppState, CollapseState, FocusPane, RunPhase, TuiMode, UserAction};
+use vm_init::tui::state::{
+    AppState, CollapseState, FocusPane, ModuleVisualStatus, RunPhase, TuiMode, UserAction,
+};
 use vm_init::tui::theme::{Theme, ThemeId};
-use vm_init::tui::{install_scoped_panic_restore_hook, render_ui, TerminalGuard, TerminalOps};
+use vm_init::tui::{
+    install_scoped_panic_restore_hook, render_ui, run_with_worker_cleanup, ActiveWorker,
+    TerminalGuard, TerminalOps,
+};
 
 fn sample_config() -> Config {
     load_and_validate(default_yaml()).expect("embedded default YAML must parse")
@@ -693,4 +704,381 @@ fn inline_setup_interactions_filter_follow_and_adaptive_poll_interval() {
         summary: "All done".to_string(),
     });
     assert_eq!(state.poll_interval(), Duration::from_millis(250));
+}
+
+fn dummy_summary(mode: RunMode, modules: Vec<ModuleRunRecord>, exit_code: i32) -> RunSummary {
+    RunSummary {
+        mode,
+        run_id: "test-run".to_string(),
+        config_path: Some(PathBuf::from("/opt/vm-init/config/vm-init.yml")),
+        config_display: "/opt/vm-init/config/vm-init.yml".to_string(),
+        config_sha256: "deadbeef".to_string(),
+        modules,
+        notes: Vec::new(),
+        tally: ToolTally::default(),
+        elapsed_ms: 420,
+        exit_code,
+        status_json: StatusJson {
+            schema_version: 1,
+            version: "2.0.0".to_string(),
+            run_id: "test-run".to_string(),
+            config: "/opt/vm-init/config/vm-init.yml".to_string(),
+            config_sha256: "deadbeef".to_string(),
+            modules: Vec::new(),
+            messages: Vec::new(),
+        },
+        failed_modules: Vec::new(),
+    }
+}
+
+#[test]
+fn setup_plan_returns_to_setup_keeping_controls_and_plan_preview_active() {
+    let mut state = make_state(TuiMode::Setup);
+    let theme = Theme::midnight_cobalt();
+
+    // User triggers dry-run plan via `p`.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('p'))),
+        UserAction::RunPlan
+    );
+    state.prepare_for_run(RunPhase::Planning, None);
+    state.apply_event(&AppEvent::PhaseChanged {
+        phase: "plan".to_string(),
+    });
+    state.apply_event(&AppEvent::ModuleStarted {
+        module: ModuleId::Apt,
+        index: 1,
+        total: 2,
+    });
+    state.apply_event(&AppEvent::LogLine {
+        module: Some(ModuleId::Apt),
+        level: LogLevel::Info,
+        message: "Would install fish and zoxide".to_string(),
+    });
+    state.apply_event(&AppEvent::ModuleFinished {
+        module: ModuleId::Apt,
+        outcome: "ok".to_string(),
+        detail: "planned; no changes".to_string(),
+        elapsed_ms: 200,
+    });
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Ufw,
+        resource: "/etc/ufw/ufw.conf".to_string(),
+        expected: "IPV6=yes".to_string(),
+        observed: "IPV6=no".to_string(),
+        reason: "local change".to_string(),
+    });
+    state.apply_event(&AppEvent::Finished {
+        exit_code: 0,
+        summary: "Dry run complete".to_string(),
+    });
+
+    let summary = dummy_summary(
+        RunMode::Plan,
+        vec![
+            ModuleRunRecord {
+                module: ModuleId::Apt,
+                status: ModuleStatus::Ok,
+                detail: "planned; no changes".to_string(),
+                elapsed_ms: 200,
+                last_outcome: String::new(),
+            },
+            ModuleRunRecord {
+                module: ModuleId::Ufw,
+                status: ModuleStatus::Ok,
+                detail: "planned; no changes".to_string(),
+                elapsed_ms: 100,
+                last_outcome: String::new(),
+            },
+        ],
+        0,
+    );
+    state.apply_summary(&summary);
+
+    // Must return to RunPhase::Setup with plan preview and drifts preserved.
+    assert_eq!(state.phase, RunPhase::Setup);
+    assert_eq!(state.idle_elapsed, Duration::ZERO);
+    assert_eq!(state.drifts.len(), 1);
+    let apt = state
+        .modules
+        .iter()
+        .find(|m| m.id == ModuleId::Apt)
+        .expect("apt entry");
+    assert!(apt
+        .plan_lines
+        .iter()
+        .any(|l| l.contains("Would install fish")));
+
+    // Setup controls remain active: Space, u, o, 1-5, p, e, and Enter (SaveAndApply).
+    state.selected_module_idx = 0; // apt
+    let screen = render_to_string(&state, &theme, 130, 36);
+    assert!(screen.contains("Save & Apply"));
+    assert!(screen.contains("Would install fish"));
+
+    let orig_apt = state.config.apt.enabled;
+    state.handle_key(key(KeyCode::Char(' ')));
+    assert_eq!(state.config.apt.enabled, !orig_apt);
+
+    let orig_users = state.selected_users.clone();
+    state.handle_key(key(KeyCode::Char('u')));
+    assert_ne!(state.selected_users, orig_users);
+
+    state.selected_module_idx = ModuleId::ALL
+        .iter()
+        .position(|m| *m == ModuleId::Shell)
+        .expect("shell");
+    let orig_fisher = state.config.shell.fisher;
+    state.handle_key(key(KeyCode::Char('2')));
+    assert_eq!(state.config.shell.fisher, !orig_fisher);
+
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('e'))),
+        UserAction::OpenEditor
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('p'))),
+        UserAction::RunPlan
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Enter)),
+        UserAction::SaveAndApply
+    );
+}
+
+#[test]
+fn editor_reset_idle_timer_prevents_setup_timeout() {
+    let mut state = make_state(TuiMode::Setup);
+    state.tick(Duration::from_secs(115));
+    assert!(!state.prompt_timed_out);
+    assert!(state.prompt_timeout_warning_remaining().is_some());
+
+    // Returning from `$EDITOR` resets idle clock unconditionally.
+    state.reset_idle_timer();
+    assert_eq!(state.idle_elapsed, Duration::ZERO);
+    assert!(!state.prompt_timed_out);
+    assert!(state.prompt_timeout_warning_remaining().is_none());
+
+    // Normal short tick after editor exit must NOT time out.
+    state.tick(Duration::from_secs(10));
+    assert!(!state.prompt_timed_out);
+}
+
+#[test]
+fn prepare_for_run_clears_all_or_targeted_drifts_only() {
+    let mut state = make_state(TuiMode::Apply);
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Dns,
+        resource: "/etc/resolv.conf".to_string(),
+        expected: "nameserver 127.0.0.1".to_string(),
+        observed: "nameserver 8.8.8.8".to_string(),
+        reason: "local change".to_string(),
+    });
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Ufw,
+        resource: "/etc/ufw/ufw.conf".to_string(),
+        expected: "IPV6=yes".to_string(),
+        observed: "IPV6=no".to_string(),
+        reason: "local change".to_string(),
+    });
+    assert_eq!(state.drifts.len(), 2);
+
+    // Targeted restore/repair clears ONLY Dns drifts and retains Ufw drifts.
+    state.prepare_for_run(RunPhase::Applying, Some(&[ModuleId::Dns]));
+    assert_eq!(state.drifts.len(), 1);
+    assert_eq!(state.drifts[0].module, ModuleId::Ufw);
+
+    // Full run clears all remaining drifts.
+    state.prepare_for_run(RunPhase::Applying, None);
+    assert!(state.drifts.is_empty());
+}
+
+#[test]
+fn non_setup_modes_do_not_fabricate_target_user_or_mutate_config_users() {
+    let theme = Theme::midnight_cobalt();
+
+    for mode in [
+        TuiMode::Plan,
+        TuiMode::Status,
+        TuiMode::Apply,
+        TuiMode::RepairFailed,
+    ] {
+        let mut cfg = sample_config();
+        cfg.users.clear();
+        let state = AppState::new(
+            mode,
+            cfg,
+            "Ubuntu 24.04 LTS".to_string(),
+            sample_accounts(),
+            Vec::new(),
+            vec![ModuleId::Apt],
+            Vec::new(),
+            None,
+            Some(PathBuf::from("/opt/vm-init/config/vm-init.yml")),
+            "vm-init".to_string(),
+            Some(Duration::from_secs(120)),
+            Redactor::default(),
+        );
+
+        assert!(
+            state.selected_users.is_empty(),
+            "{mode:?} must not fabricate a user when CLI and config.users are empty"
+        );
+        assert!(
+            state.config.users.is_empty(),
+            "{mode:?} must not mutate config.users"
+        );
+        assert!(!state.format_apply_hint().contains("--user"));
+        assert!(!state.format_restore_hint(ModuleId::Ufw).contains("--user"));
+
+        let screen = render_to_string(&state, &theme, 130, 36);
+        assert!(!screen.contains("users: alice"));
+        assert!(!screen.contains("users: root"));
+    }
+
+    // Contrast: Setup mode still auto-selects first detected account when none passed.
+    let mut cfg = sample_config();
+    cfg.users.clear();
+    let setup = AppState::new(
+        TuiMode::Setup,
+        cfg,
+        "Ubuntu 24.04 LTS".to_string(),
+        sample_accounts(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        None,
+        "vm-init".to_string(),
+        Some(Duration::from_secs(120)),
+        Redactor::default(),
+    );
+    assert_eq!(setup.selected_users, vec!["alice"]);
+    assert_eq!(setup.config.users, vec!["alice"]);
+}
+
+#[test]
+fn plan_mode_preserves_drift_status_on_modules_rail_when_plan_finishes_ok() {
+    let mut state = make_state(TuiMode::Plan);
+    let theme = Theme::midnight_cobalt();
+
+    state.prepare_for_run(RunPhase::Planning, None);
+    state.apply_event(&AppEvent::PhaseChanged {
+        phase: "plan".to_string(),
+    });
+    state.apply_event(&AppEvent::ModuleStarted {
+        module: ModuleId::Ufw,
+        index: 1,
+        total: 1,
+    });
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Ufw,
+        resource: "/etc/ufw/ufw.conf".to_string(),
+        expected: "IPV6=yes".to_string(),
+        observed: "IPV6=no".to_string(),
+        reason: "local change or unverified previous configuration".to_string(),
+    });
+    // orchestrator::run_plan emits outcome "ok" even after ReconcileDiff.
+    state.apply_event(&AppEvent::ModuleFinished {
+        module: ModuleId::Ufw,
+        outcome: "ok".to_string(),
+        detail: "planned; no changes".to_string(),
+        elapsed_ms: 150,
+    });
+
+    let ufw_after_event = state
+        .modules
+        .iter()
+        .find(|m| m.id == ModuleId::Ufw)
+        .expect("ufw entry");
+    assert_eq!(
+        ufw_after_event.status,
+        ModuleVisualStatus::Drift,
+        "ModuleFinished(ok) in plan mode must preserve Drift status when ReconcileDiff was emitted"
+    );
+
+    let summary = dummy_summary(
+        RunMode::Plan,
+        vec![ModuleRunRecord {
+            module: ModuleId::Ufw,
+            status: ModuleStatus::Ok,
+            detail: "planned; no changes".to_string(),
+            elapsed_ms: 150,
+            last_outcome: String::new(),
+        }],
+        0,
+    );
+    state.apply_summary(&summary);
+
+    let ufw_after_summary = state
+        .modules
+        .iter()
+        .find(|m| m.id == ModuleId::Ufw)
+        .expect("ufw entry");
+    assert_eq!(
+        ufw_after_summary.status,
+        ModuleVisualStatus::Drift,
+        "apply_summary(Ok) in plan mode must preserve Drift status on the Modules Rail"
+    );
+
+    let screen = render_to_string(&state, &theme, 130, 36);
+    assert!(screen.contains("1 DRIFT"));
+    assert!(screen.contains("drift"));
+    assert!(screen.contains("- IPV6=yes"));
+    assert!(screen.contains("+ IPV6=no"));
+}
+
+#[test]
+fn run_loop_error_still_cancels_joins_worker_and_flushes_log_sink() {
+    let tmp = TempDir::new().expect("tempdir");
+    let log_path = tmp.path().join("tui-cleanup.log");
+    let sink = LogFileSink::create(&log_path, Redactor::default(), &[]).expect("create log sink");
+    let mut log_sink = Some(sink);
+
+    let cancel = Cancellation::new();
+    let cancel_worker = cancel.clone();
+    let worker_done = Arc::new(AtomicBool::new(false));
+    let worker_done_flag = Arc::clone(&worker_done);
+
+    let (event_tx, event_rx) = unbounded();
+    let (_result_tx, result_rx) = unbounded();
+    let handle = thread::spawn(move || {
+        while !cancel_worker.is_cancelled() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _ = event_tx.send(AppEvent::LogLine {
+            module: Some(ModuleId::Apt),
+            level: LogLevel::Warn,
+            message: "worker wound down cleanly after error".to_string(),
+        });
+        worker_done_flag.store(true, Ordering::SeqCst);
+    });
+
+    let mut worker = Some(ActiveWorker {
+        event_rx,
+        result_rx,
+        handle,
+    });
+
+    let res: Result<i32, io::Error> =
+        run_with_worker_cleanup(&mut worker, &cancel, &mut log_sink, |_w, _sink| {
+            Err(io::Error::other("simulated terminal draw failure"))
+        });
+
+    assert!(res.is_err(), "original loop error must propagate");
+    assert!(worker.is_none(), "worker slot must be drained and joined");
+    assert!(
+        cancel.is_cancelled(),
+        "active worker must be cancelled on early error exit"
+    );
+    assert_eq!(cancel.exit_code(), Some(130));
+    assert!(
+        worker_done.load(Ordering::SeqCst),
+        "worker thread must have been joined cleanly"
+    );
+
+    let written = fs::read_to_string(&log_path).expect("read log file");
+    assert!(
+        written.contains("worker wound down cleanly after error"),
+        "trailing worker events must be drained and flushed to log_sink on error exit"
+    );
 }

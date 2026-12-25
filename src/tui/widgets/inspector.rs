@@ -366,6 +366,27 @@ fn build_setup_lines(
 
     // Live plan preview lines or config preview
     lines.push(Line::default());
+    if let Some(ref summary) = state.finish_summary {
+        lines.push(Line::from(vec![
+            Span::styled(
+                "Last plan: ",
+                theme.accent2_style().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(summary.clone(), theme.text_style()),
+        ]));
+    }
+    if state.unacknowledged_drift_count() > 0 {
+        lines.push(Line::from(vec![
+            Span::styled(" d ", theme.pill_style(theme.warn)),
+            Span::styled(
+                format!(
+                    " Inspect {} configuration drift diff(s)",
+                    state.unacknowledged_drift_count()
+                ),
+                theme.warn_style(),
+            ),
+        ]));
+    }
     lines.push(Line::from(Span::styled(
         "Plan preview:",
         theme.accent_style().add_modifier(Modifier::BOLD),

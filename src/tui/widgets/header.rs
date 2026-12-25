@@ -21,10 +21,11 @@ pub fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme:
         format!(" {}", format_mm_ss(state.run_elapsed))
     };
 
-    let users_label = if state.selected_users.is_empty() {
-        "none".to_string()
+    let users_label = state.selected_users.join(",");
+    let wide_meta = if users_label.is_empty() {
+        state.os_label.clone()
     } else {
-        state.selected_users.join(",")
+        format!("{} · users: {users_label}", state.os_label)
     };
 
     if area.height >= 3 {
@@ -40,13 +41,7 @@ pub fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme:
             return;
         }
         render_header_line(
-            frame,
-            inner,
-            &format!("{} · users: {}", state.os_label, users_label),
-            &pill_text,
-            pill_color,
-            &timer_str,
-            theme,
+            frame, inner, &wide_meta, &pill_text, pill_color, &timer_str, theme,
         );
     } else {
         // Compact 1-row header
@@ -168,7 +163,15 @@ fn status_pill(state: &AppState, theme: &Theme) -> (String, Color) {
     let unacked_drifts = state.unacknowledged_drift_count();
 
     match state.phase {
-        RunPhase::Setup => (format!(" {pulse_dot} READY "), theme.accent),
+        RunPhase::Setup => {
+            if unacked_drifts > 0 {
+                (format!(" ● {unacked_drifts} DRIFT "), theme.warn)
+            } else if state.finish_summary.is_some() {
+                (" ● PLAN READY ".to_string(), theme.accent2)
+            } else {
+                (format!(" {pulse_dot} READY "), theme.accent)
+            }
+        }
         RunPhase::Planning => {
             if state.total_active > 0 {
                 (

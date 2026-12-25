@@ -712,12 +712,15 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
         let mut selectable_accounts = detect_selectable_accounts(&passwd_all);
         let sudo_user = std::env::var("SUDO_USER").ok();
         let current_user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
+        let is_excluded = |id: ModuleId| {
+            (!effective_only.is_empty() && !effective_only.contains(&id)) || args.skip.contains(&id)
+        };
         let resolved_initial = if needs_setup
             || args.all_users
             || !args.users.is_empty()
             || !cfg.users.is_empty()
-            || cfg.shell.enabled
-            || cfg.docker.enabled
+            || (!is_excluded(ModuleId::Shell) && cfg.shell.enabled)
+            || (!is_excluded(ModuleId::Docker) && cfg.docker.enabled)
         {
             resolve_accounts(
                 &AccountSelection {

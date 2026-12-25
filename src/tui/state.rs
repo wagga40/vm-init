@@ -305,7 +305,7 @@ impl AppState {
         if resolved_selected_users.is_empty() && !config.users.is_empty() {
             resolved_selected_users = config.users.clone();
         }
-        if resolved_selected_users.is_empty() {
+        if mode == TuiMode::Setup && resolved_selected_users.is_empty() {
             if let Some(first) = available_accounts.first() {
                 resolved_selected_users.push(first.name.clone());
             }
@@ -361,7 +361,9 @@ impl AppState {
             prompt_timed_out: false,
             redactor,
         };
-        state.config.users = state.selected_users.clone();
+        if mode == TuiMode::Setup {
+            state.config.users = state.selected_users.clone();
+        }
         state
     }
 
@@ -396,6 +398,11 @@ impl AppState {
         } else {
             None
         }
+    }
+
+    pub fn reset_idle_timer(&mut self) {
+        self.idle_elapsed = Duration::ZERO;
+        self.prompt_timed_out = false;
     }
 
     pub fn tick(&mut self, dt: Duration) {
@@ -732,31 +739,64 @@ impl AppState {
         self.banner = None;
         self.activity_collapse.on_run_started();
 
-        let effective_only = only_override.unwrap_or(&self.only);
-        for entry in &mut self.modules {
-            let excluded = (!effective_only.is_empty() && !effective_only.contains(&entry.id))
-                || self.skip.contains(&entry.id);
-            entry.excluded = excluded;
-            entry.enabled = self.config.is_enabled(entry.id);
-            entry.elapsed_ms = None;
-            entry.progress_percent = None;
-            entry.detail.clear();
-            if phase == RunPhase::Planning {
-                entry.plan_lines.clear();
+        match only_override {
+            None => {
+                self.drifts.clear();
+                self.notes.clear();
+                self.failed_modules.clear();
+                self.tally = ToolTally::default();
+
+                for entry in &mut self.modules {
+                    let excluded = (!self.only.is_empty() && !self.only.contains(&entry.id))
+                        || self.skip.contains(&entry.id);
+                    entry.excluded = excluded;
+                    entry.enabled = self.config.is_enabled(entry.id);
+                    entry.elapsed_ms = None;
+                    entry.progress_percent = None;
+                    entry.detail.clear();
+                    if phase == RunPhase::Planning {
+                        entry.plan_lines.clear();
+                    }
+                    entry.status = if excluded {
+                        ModuleVisualStatus::Excluded
+                    } else if entry.enabled {
+                        ModuleVisualStatus::Queued
+                    } else {
+                        ModuleVisualStatus::Disabled
+                    };
+                }
+                self.total_active = self
+                    .modules
+                    .iter()
+                    .filter(|m| m.enabled && !m.excluded)
+                    .count();
             }
-            entry.status = if excluded {
-                ModuleVisualStatus::Excluded
-            } else if entry.enabled {
-                ModuleVisualStatus::Queued
-            } else {
-                ModuleVisualStatus::Disabled
-            };
+            Some(targets) => {
+                self.drifts.retain(|d| !targets.contains(&d.module));
+                self.notes.retain(|n| !targets.contains(&n.module));
+                self.failed_modules.retain(|m| !targets.contains(m));
+
+                let mut active = 0usize;
+                for entry in &mut self.modules {
+                    if targets.contains(&entry.id) && !self.skip.contains(&entry.id) {
+                        entry.enabled = self.config.is_enabled(entry.id);
+                        entry.elapsed_ms = None;
+                        entry.progress_percent = None;
+                        entry.detail.clear();
+                        if phase == RunPhase::Planning {
+                            entry.plan_lines.clear();
+                        }
+                        if entry.enabled {
+                            entry.status = ModuleVisualStatus::Queued;
+                            active += 1;
+                        } else {
+                            entry.status = ModuleVisualStatus::Disabled;
+                        }
+                    }
+                }
+                self.total_active = active;
+            }
         }
-        self.total_active = self
-            .modules
-            .iter()
-            .filter(|m| m.enabled && !m.excluded)
-            .count();
     }
 
     pub fn set_banner(&mut self, tone: BannerTone, message: impl Into<String>) {
@@ -868,7 +908,13 @@ impl AppState {
                 let clean_detail = self.clean_text(detail);
                 let has_drift = self.drifts.iter().any(|d| d.module == *module);
                 let visual = match outcome.as_str() {
-                    "ok" => ModuleVisualStatus::Ok,
+                    "ok" => {
+                        if has_drift {
+                            ModuleVisualStatus::Drift
+                        } else {
+                            ModuleVisualStatus::Ok
+                        }
+                    }
                     "warned" => {
                         if has_drift || clean_detail.to_ascii_lowercase().contains("drift") {
                             ModuleVisualStatus::Drift
@@ -1046,15 +1092,22 @@ impl AppState {
             }
             AppEvent::Finished { exit_code, summary } => {
                 let clean = self.clean_text(summary);
+                let was_setup_plan =
+                    self.mode == TuiMode::Setup && self.phase == RunPhase::Planning;
                 self.exit_code = *exit_code;
                 self.finish_summary = Some(clean.clone());
                 self.active_module = None;
                 self.progress = None;
-                self.phase = if *exit_code == 0 {
-                    RunPhase::Complete
+                if was_setup_plan {
+                    self.phase = RunPhase::Setup;
+                    self.idle_elapsed = Duration::ZERO;
                 } else {
-                    RunPhase::Failed
-                };
+                    self.phase = if *exit_code == 0 {
+                        RunPhase::Complete
+                    } else {
+                        RunPhase::Failed
+                    };
+                }
                 self.push_system_log(
                     None,
                     if *exit_code == 0 {
@@ -1085,7 +1138,13 @@ impl AppState {
                 entry.last_outcome = rec.last_outcome.clone();
                 entry.progress_percent = None;
                 entry.status = match rec.status {
-                    ModuleStatus::Ok => ModuleVisualStatus::Ok,
+                    ModuleStatus::Ok => {
+                        if has_drift {
+                            ModuleVisualStatus::Drift
+                        } else {
+                            ModuleVisualStatus::Ok
+                        }
+                    }
                     ModuleStatus::Warned => {
                         if has_drift {
                             ModuleVisualStatus::Drift
@@ -1112,11 +1171,16 @@ impl AppState {
                 };
             }
         }
-        self.phase = if summary.exit_code == 0 {
-            RunPhase::Complete
+        if self.mode == TuiMode::Setup && summary.mode == RunMode::Plan {
+            self.phase = RunPhase::Setup;
+            self.idle_elapsed = Duration::ZERO;
         } else {
-            RunPhase::Failed
-        };
+            self.phase = if summary.exit_code == 0 {
+                RunPhase::Complete
+            } else {
+                RunPhase::Failed
+            };
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> UserAction {

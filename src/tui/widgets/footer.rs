@@ -41,6 +41,9 @@ pub fn render_footer(
         pills.push(("p", "Plan"));
         pills.push(("Enter", "Apply"));
         pills.push(("e", "Edit"));
+        if !state.drifts.is_empty() {
+            pills.push(("d", "Drift"));
+        }
         pills.push(("i/l", "Fold"));
         if tier == LayoutTier::Compact {
             pills.push(("m", "Modules"));
