@@ -20,6 +20,7 @@ use vm_init::config::accounts::TargetAccount;
 use vm_init::config::{load_and_validate, Config, ModuleId, ShellConfig};
 use vm_init::events::{AppEvent, LogLevel, NoteKind};
 use vm_init::forge::{ForgeClient, ForgeKind};
+use vm_init::inventory::Inventory;
 use vm_init::layout::Layout;
 use vm_init::modules::github_releases::{
     apply_with_github_base, decide_release_action, render_asset_name, version_lt,
@@ -323,6 +324,7 @@ fn make_ctx<'a>(
     layout: &'a Layout,
     state: &'a StateStore,
     reconciler: &'a mut Reconciler,
+    inventory: &'a mut Inventory,
     runner: &'a dyn CommandRunner,
     forge: Option<&'a ForgeClient>,
     target_users: &'a [TargetAccount],
@@ -335,6 +337,7 @@ fn make_ctx<'a>(
         layout,
         state,
         reconciler,
+        inventory,
         runner,
         forge,
         target_users,
@@ -610,11 +613,13 @@ github_releases:
 
     // 1. Run with upgrade enabled: badsha fails checksum, but all other tools install.
     let (tx, rx) = unbounded();
+    let mut inv = Inventory::default();
     let mut ctx = make_ctx(
         &cfg,
         &layout,
         &state,
         &mut reconciler,
+        &mut inv,
         &runner,
         Some(&forge),
         &[],
@@ -657,6 +662,7 @@ github_releases:
         &layout,
         &state,
         &mut reconciler,
+        &mut inv,
         &runner,
         Some(&forge),
         &[],
@@ -680,6 +686,7 @@ github_releases:
         &layout,
         &state,
         &mut reconciler,
+        &mut inv,
         &runner,
         Some(&forge),
         &[],
@@ -831,11 +838,13 @@ github_releases:
     let mut rec_amd = Reconciler::new(layout_amd.state_dir.clone(), ReconcileOptions::default());
     let runner_amd = FakeSystem::new(&["dpkg"]).with_arch("amd64");
     let (tx, rx) = unbounded();
+    let mut inv_amd = Inventory::default();
     let mut ctx_amd = make_ctx(
         &cfg,
         &layout_amd,
         &state_amd,
         &mut rec_amd,
+        &mut inv_amd,
         &runner_amd,
         Some(&forge),
         &[],
@@ -915,6 +924,7 @@ github_releases:
         &layout_amd,
         &state_amd,
         &mut rec_amd,
+        &mut inv_amd,
         &runner_verify,
         Some(&forge),
         &[],
@@ -937,11 +947,13 @@ github_releases:
     let state_arm = StateStore::open(layout_arm.state_dir.join("state"));
     let mut rec_arm = Reconciler::new(layout_arm.state_dir.clone(), ReconcileOptions::default());
     let runner_arm = FakeSystem::new(&["dpkg"]).with_arch("arm64");
+    let mut inv_arm = Inventory::default();
     let mut ctx_arm = make_ctx(
         &cfg,
         &layout_arm,
         &state_arm,
         &mut rec_arm,
+        &mut inv_arm,
         &runner_arm,
         Some(&forge),
         &[],
@@ -1209,11 +1221,13 @@ shell:
     )
     .expect("valid fish config");
 
+    let mut inv = Inventory::default();
     let mut ctx = make_ctx(
         &cfg_fish,
         &layout,
         &state,
         &mut reconciler,
+        &mut inv,
         &runner,
         Some(&forge),
         &users,
@@ -1292,6 +1306,7 @@ shell:
         &layout,
         &state,
         &mut reconciler,
+        &mut inv,
         &runner,
         Some(&forge),
         &users,
@@ -1319,6 +1334,7 @@ shell:
         &layout,
         &state,
         &mut reconciler,
+        &mut inv,
         &runner,
         Some(&forge),
         &alice_only,
@@ -1417,6 +1433,7 @@ shell:
         &layout,
         &state,
         &mut reconciler,
+        &mut inv,
         &fisher_runner,
         Some(&forge),
         &carol_only,
@@ -1434,6 +1451,7 @@ shell:
         &layout,
         &state,
         &mut reconciler,
+        &mut inv,
         &fisher_runner,
         Some(&forge),
         &carol_only,
@@ -1514,6 +1532,7 @@ shell:
         &layout,
         &state,
         &mut reconciler,
+        &mut inv,
         &bash_runner,
         Some(&forge),
         &special_only,
@@ -1634,11 +1653,13 @@ shell:
         fish_plugin_fingerprint(&sym_home).expect("fp ignores file symlink"),
         empty_fp
     );
+    let mut inv = Inventory::default();
     let mut ctx_sym = make_ctx(
         &cfg_fish,
         &layout,
         &state,
         &mut reconciler,
+        &mut inv,
         &sym_runner,
         None,
         &sym_user,
@@ -1675,6 +1696,7 @@ shell:
         &layout,
         &state,
         &mut reconciler,
+        &mut inv,
         &sym_runner,
         None,
         &sym_user,
@@ -1728,6 +1750,7 @@ shell:
         &layout,
         &state,
         &mut reconciler,
+        &mut inv,
         &bash_sym_runner,
         None,
         &bash_sym_user,
@@ -1787,6 +1810,7 @@ shell:
         &layout,
         &state,
         &mut reconciler,
+        &mut inv,
         &fifo_fish_runner,
         None,
         &fifo_user,
@@ -1829,6 +1853,7 @@ shell:
         &layout,
         &state,
         &mut reconciler,
+        &mut inv,
         &fifo_bash_runner,
         None,
         &fifo_user,
@@ -1942,11 +1967,13 @@ github_releases:
         let mut reconciler = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
         let runner = FakeSystem::new(&["dpkg"]).with_arch("amd64");
         let (tx, rx) = unbounded();
+        let mut inv = Inventory::default();
         let mut ctx = make_ctx(
             &cfg,
             &layout,
             &state,
             &mut reconciler,
+            &mut inv,
             &runner,
             Some(&forge),
             &[],

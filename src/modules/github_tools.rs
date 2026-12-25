@@ -11,7 +11,7 @@ use crate::modules::{
 use crate::reconcile::repository::{RepositoryMode, RepositorySpec};
 use crate::reconcile::{ReconcileAction, ReconcileError};
 
-const GH_PREREQS: [&str; 3] = ["ca-certificates", "curl", "gnupg"];
+pub(crate) const GH_PREREQS: [&str; 3] = ["ca-certificates", "curl", "gnupg"];
 const GH_LIST_PATH: &str = "/etc/apt/sources.list.d/github-cli.list";
 const GH_KEYRING_PATH: &str = "/usr/share/keyrings/githubcli-archive-keyring.gpg";
 const GH_KEY_URL: &str = "https://cli.github.com/packages/githubcli-archive-keyring.gpg";

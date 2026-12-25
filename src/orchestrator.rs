@@ -15,6 +15,7 @@ use crate::config::accounts::{resolve_accounts, AccountSelection, TargetAccount}
 use crate::config::{default_yaml, validate_forge_url, Config, ConfigError, ModuleId};
 use crate::events::{AppEvent, LogLevel, NoteKind};
 use crate::forge::ForgeClient;
+use crate::inventory::Inventory;
 use crate::layout::{write_atomic_file, Layout, LayoutError, ManagedMeta, DEFAULT_REPO};
 use crate::modules::ufw::detect_ssh_connection;
 use crate::modules::{
@@ -417,8 +418,8 @@ impl<'a> Orchestrator<'a> {
             self.flags.force,
             self.flags.restore_config,
             self.flags.no_upgrade,
-            false,
-            false,
+            self.flags.purge,
+            self.flags.cli_users_explicit,
         )?;
         let previous_users = self
             .previous_config_users
@@ -429,6 +430,7 @@ impl<'a> Orchestrator<'a> {
         let mut records = Vec::with_capacity(modules.len());
         let mut notes = Vec::new();
         let mut tally = ToolTally::default();
+        let mut inventory = Inventory::default();
         let mut apt_blocked = false;
         let mut apt_failed = false;
         let mut aborted = false;
@@ -520,6 +522,7 @@ impl<'a> Orchestrator<'a> {
                 &self.layout,
                 &self.state,
                 &mut reconciler,
+                &mut inventory,
                 self.runner,
                 self.forge,
                 &self.target_users,
@@ -565,6 +568,7 @@ impl<'a> Orchestrator<'a> {
             let mod_tally = ctx.tally;
             tally.installed += mod_tally.installed;
             tally.upgraded += mod_tally.upgraded;
+            tally.removed += mod_tally.removed;
             tally.current += mod_tally.current;
             notes.extend(mod_notes.iter().cloned());
 
@@ -749,6 +753,7 @@ impl<'a> Orchestrator<'a> {
         let mut flags = self.flags;
         flags.dry_run = true;
         let mut cancel_code: Option<i32> = None;
+        let mut inventory = Inventory::default();
 
         for module in &modules {
             let id = module.id();
@@ -813,6 +818,7 @@ impl<'a> Orchestrator<'a> {
                 &self.layout,
                 &self.state,
                 &mut reconciler,
+                &mut inventory,
                 self.runner,
                 self.forge,
                 &self.target_users,
@@ -954,6 +960,7 @@ impl<'a> Orchestrator<'a> {
         let mut flags = self.flags;
         flags.verify = true;
         let mut cancel_code: Option<i32> = None;
+        let mut inventory = Inventory::default();
 
         for module in &modules {
             let id = module.id();
@@ -1033,6 +1040,7 @@ impl<'a> Orchestrator<'a> {
                 &self.layout,
                 &self.state,
                 &mut reconciler,
+                &mut inventory,
                 self.runner,
                 self.forge,
                 &self.target_users,
@@ -1156,7 +1164,7 @@ impl<'a> Orchestrator<'a> {
                 config_path: self.config_path.clone(),
                 executable: self.executable.clone(),
                 target_users: self.target_users.iter().map(|u| u.name.clone()).collect(),
-                cli_users_explicit: false,
+                cli_users_explicit: self.flags.cli_users_explicit,
             },
         );
         if let Some(ref tx) = self.events {

@@ -1148,6 +1148,7 @@ impl AppState {
                 match level {
                     LogLevel::Installed => self.tally.installed += 1,
                     LogLevel::Upgraded => self.tally.upgraded += 1,
+                    LogLevel::Removed => self.tally.removed += 1,
                     LogLevel::Current => self.tally.current += 1,
                     _ => {}
                 }
@@ -1299,6 +1300,7 @@ impl AppState {
             self.tally = ToolTally {
                 installed: base.installed + summary.tally.installed,
                 upgraded: base.upgraded + summary.tally.upgraded,
+                removed: base.removed + summary.tally.removed,
                 current: base.current + summary.tally.current,
             };
             self.notes.retain(|n| !targeted.contains(&n.module));

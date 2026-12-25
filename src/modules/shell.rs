@@ -876,7 +876,7 @@ fn resolve_alias_value(value: &str, runner: &dyn CommandRunner) -> String {
     }
 }
 
-fn shell_required_packages(config: &ShellConfig) -> Vec<String> {
+pub(crate) fn shell_required_packages(config: &ShellConfig) -> Vec<String> {
     let mut pkgs = BTreeSet::new();
     pkgs.insert(config.default_shell.clone());
     if config.zoxide {

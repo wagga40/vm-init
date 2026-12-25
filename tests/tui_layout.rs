@@ -1244,6 +1244,7 @@ fn partial_rerun_apply_summary_preserves_untouched_modules_notes_drifts_and_fail
     initial_summary.tally = ToolTally {
         installed: 2,
         upgraded: 1,
+        removed: 0,
         current: 3,
     };
     state.apply_summary(&initial_summary);
@@ -1282,6 +1283,7 @@ fn partial_rerun_apply_summary_preserves_untouched_modules_notes_drifts_and_fail
     ufw_summary.tally = ToolTally {
         installed: 1,
         upgraded: 0,
+        removed: 0,
         current: 0,
     };
     state.apply_summary(&ufw_summary);
@@ -1313,6 +1315,7 @@ fn partial_rerun_apply_summary_preserves_untouched_modules_notes_drifts_and_fail
         ToolTally {
             installed: 3,
             upgraded: 1,
+            removed: 0,
             current: 3
         }
     );

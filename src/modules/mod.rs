@@ -11,6 +11,7 @@ pub mod shell;
 pub mod ufw;
 pub mod yazi;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -26,6 +27,7 @@ use crate::config::accounts::TargetAccount;
 use crate::config::{Config, ModuleId};
 use crate::events::{AppEvent, LogLevel, NoteKind};
 use crate::forge::ForgeClient;
+use crate::inventory::Inventory;
 use crate::layout::Layout;
 use crate::reconcile::repository::{self, RepositorySpec};
 use crate::reconcile::{CmdExec, CmdOutput, ReconcileAction, ReconcileError, Reconciler};
@@ -89,6 +91,8 @@ pub struct ModuleFlags {
     pub dry_run: bool,
     pub verify: bool,
     pub verbose: bool,
+    pub purge: bool,
+    pub cli_users_explicit: bool,
 }
 
 impl ModuleFlags {
@@ -111,6 +115,7 @@ impl ModuleFlags {
 pub struct ToolTally {
     pub installed: usize,
     pub upgraded: usize,
+    pub removed: usize,
     pub current: usize,
 }
 
@@ -129,6 +134,23 @@ pub trait Module {
     fn plan(&self, ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>>;
     fn apply(&self, ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome>;
     fn verify(&self, ctx: &mut ModuleCtx<'_>) -> Result<bool>;
+
+    // Temporary defaults until Task 6 implements removal hooks on all 11 modules.
+    fn inspect_remove(&self, _ctx: &mut ModuleCtx<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn plan_remove(&self, _ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    fn remove(&self, _ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome> {
+        Ok(ModuleOutcome::Ok)
+    }
+
+    fn verify_absent(&self, _ctx: &mut ModuleCtx<'_>) -> Result<bool> {
+        Ok(true)
+    }
 }
 
 pub struct ModuleCtx<'a> {
@@ -136,6 +158,7 @@ pub struct ModuleCtx<'a> {
     pub layout: &'a Layout,
     pub state: &'a StateStore,
     pub reconciler: &'a mut Reconciler,
+    pub inventory: &'a mut Inventory,
     pub runner: &'a dyn CommandRunner,
     pub forge: Option<&'a ForgeClient>,
     pub target_users: &'a [TargetAccount],
@@ -158,6 +181,7 @@ impl<'a> ModuleCtx<'a> {
         layout: &'a Layout,
         state: &'a StateStore,
         reconciler: &'a mut Reconciler,
+        inventory: &'a mut Inventory,
         runner: &'a dyn CommandRunner,
         forge: Option<&'a ForgeClient>,
         target_users: &'a [TargetAccount],
@@ -170,6 +194,7 @@ impl<'a> ModuleCtx<'a> {
             layout,
             state,
             reconciler,
+            inventory,
             runner,
             forge,
             target_users,
@@ -289,6 +314,15 @@ impl<'a> ModuleCtx<'a> {
             None => format!("{name} up to date"),
         };
         self.emit_log(Some(module), LogLevel::Current, msg);
+    }
+
+    pub fn record_removed(&mut self, module: ModuleId, name: &str, detail: Option<&str>) {
+        self.tally.removed += 1;
+        let msg = match detail.filter(|d| !d.is_empty()) {
+            Some(d) => format!("{name} removed ({d})"),
+            None => format!("{name} removed"),
+        };
+        self.emit_log(Some(module), LogLevel::Removed, msg);
     }
 
     pub fn outcome_since(&self, module: ModuleId, note_start: usize) -> ModuleOutcome {
@@ -946,4 +980,272 @@ pub(crate) fn plan_apt_packages(ctx: &ModuleCtx<'_>, pkgs: &[&str]) -> Result<Ve
         lines.push("All listed APT packages are currently installed".to_string());
     }
     Ok(lines)
+}
+
+const ESSENTIAL_OS_PACKAGES: [&str; 8] = [
+    "apt",
+    "dpkg",
+    "bash",
+    "sudo",
+    "openssh-server",
+    "systemd",
+    "libc6",
+    "coreutils",
+];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AptRemoveReport {
+    pub removed: Vec<String>,
+    pub protected_blocked: Vec<String>,
+    pub cascade_blocked: Vec<(String, Vec<String>)>,
+}
+
+/// Returns packages that must never be removed given the full desired config
+/// (ignoring `--only`/`--skip` filters): essential OS packages plus dependencies
+/// of every still-enabled module.
+pub fn protected_apt_packages(config: &Config) -> BTreeSet<String> {
+    let mut protected: BTreeSet<String> = ESSENTIAL_OS_PACKAGES
+        .iter()
+        .map(|&pkg| pkg.to_string())
+        .collect();
+
+    for id in ModuleId::ALL {
+        if !config.is_enabled(id) {
+            continue;
+        }
+        match id {
+            ModuleId::Apt => {
+                protected.extend(apt::configured_packages(config));
+            }
+            ModuleId::Shell => {
+                protected.extend(shell::shell_required_packages(&config.shell));
+            }
+            ModuleId::Docker => {
+                protected.extend(docker::DOCKER_PREREQS.iter().map(|&p| p.to_string()));
+                protected.extend(docker::DOCKER_PACKAGES.iter().map(|&p| p.to_string()));
+            }
+            ModuleId::Yazi => {
+                protected.extend(yazi::YAZI_PREREQS.iter().map(|&p| p.to_string()));
+                protected.insert("yazi".to_string());
+            }
+            ModuleId::GithubTools => {
+                if config.github_tools.gh {
+                    protected.extend(github_tools::GH_PREREQS.iter().map(|&p| p.to_string()));
+                    protected.insert("gh".to_string());
+                }
+            }
+            ModuleId::Python => {
+                protected.insert("pipx".to_string());
+            }
+            ModuleId::Ufw => {
+                protected.insert("ufw".to_string());
+            }
+            ModuleId::Fail2ban => {
+                protected.insert("fail2ban".to_string());
+            }
+            ModuleId::Dns => {
+                protected.insert("dnsutils".to_string());
+                protected.insert("systemd-resolved".to_string());
+            }
+            ModuleId::Kernel | ModuleId::GithubReleases => {}
+        }
+    }
+
+    protected
+}
+
+/// Parses `Remv <pkg> ...` and `Purg <pkg> ...` action lines from `apt-get -s` output,
+/// preserving first-seen order without duplicates.
+pub fn parse_apt_simulated_removals(stdout: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim_start();
+        let rest = trimmed
+            .strip_prefix("Remv ")
+            .or_else(|| trimmed.strip_prefix("Purg "));
+        let Some(pkg) = rest.and_then(|s| s.split_whitespace().next()) else {
+            continue;
+        };
+        if !pkg.is_empty() && seen.insert(pkg.to_string()) {
+            out.push(pkg.to_string());
+        }
+    }
+    out
+}
+
+fn is_pkg_protected(pkg: &str, protected: &BTreeSet<String>) -> bool {
+    protected.contains(pkg)
+        || pkg
+            .split_once(':')
+            .is_some_and(|(base, _)| protected.contains(base))
+}
+
+fn protected_hits(simulated: &[String], protected: &BTreeSet<String>) -> Vec<String> {
+    let mut hits = BTreeSet::new();
+    for pkg in simulated {
+        if is_pkg_protected(pkg, protected) {
+            hits.insert(pkg.clone());
+        }
+    }
+    hits.into_iter().collect()
+}
+
+fn apt_sim_remove_args(purge: bool, pkgs: &[String]) -> Vec<&str> {
+    let mut args = if purge {
+        vec!["-s", "purge", "--auto-remove"]
+    } else {
+        vec!["-s", "remove"]
+    };
+    args.extend(pkgs.iter().map(String::as_str));
+    args
+}
+
+fn apt_real_remove_args(purge: bool, pkgs: &[String]) -> Vec<&str> {
+    let mut args = if purge {
+        vec!["purge", "-y", "-q", "--auto-remove"]
+    } else {
+        vec!["remove", "-y", "-q"]
+    };
+    args.extend(pkgs.iter().map(String::as_str));
+    args
+}
+
+fn simulate_apt_removals(
+    runner: &dyn CommandRunner,
+    purge: bool,
+    pkgs: &[String],
+) -> Result<Vec<String>> {
+    let sim_args = apt_sim_remove_args(purge, pkgs);
+    let out = runner.probe("apt-get", &sim_args)?;
+    if !out.success() {
+        return Err(ModuleError::CommandFailed {
+            command: format!("apt-get {}", sim_args.join(" ")),
+            message: out.stderr.trim().to_string(),
+        }
+        .into());
+    }
+    Ok(parse_apt_simulated_removals(&out.stdout))
+}
+
+/// Removes installed, unprotected APT packages while simulating removals first to prevent
+/// reverse-dependency (or `--auto-remove`) cascades onto any protected package.
+pub fn apt_remove_packages(
+    ctx: &mut ModuleCtx<'_>,
+    module: ModuleId,
+    pkgs: &[String],
+    protected: &BTreeSet<String>,
+) -> Result<AptRemoveReport> {
+    let mut report = AptRemoveReport::default();
+    let mut seen = BTreeSet::new();
+    let mut candidates = Vec::new();
+
+    for pkg in pkgs {
+        if pkg.is_empty() || !seen.insert(pkg.clone()) {
+            continue;
+        }
+        if !apt_is_installed(ctx.runner, pkg)? {
+            continue;
+        }
+        if is_pkg_protected(pkg, protected) {
+            ctx.emit_warn(
+                module,
+                format!("Keeping protected package {pkg} required by system or enabled module"),
+            );
+            report.protected_blocked.push(pkg.clone());
+            continue;
+        }
+        candidates.push(pkg.clone());
+    }
+
+    let purge = ctx.flags.purge;
+    let safe_candidates = loop {
+        if candidates.is_empty() {
+            break Vec::new();
+        }
+        let batch_sim = simulate_apt_removals(ctx.runner, purge, &candidates)?;
+        let batch_hits = protected_hits(&batch_sim, protected);
+        if batch_hits.is_empty() {
+            break candidates;
+        }
+
+        if candidates.len() == 1 {
+            let cand = candidates.remove(0);
+            ctx.emit_warn(
+                module,
+                format!(
+                    "Keeping {cand}: removing it would also remove protected package(s): {}",
+                    batch_hits.join(", ")
+                ),
+            );
+            report.cascade_blocked.push((cand, batch_hits));
+            break Vec::new();
+        }
+
+        let mut remaining = Vec::new();
+        for cand in &candidates {
+            let single_sim = simulate_apt_removals(ctx.runner, purge, std::slice::from_ref(cand))?;
+            let hits = protected_hits(&single_sim, protected);
+            if hits.is_empty() {
+                remaining.push(cand.clone());
+            } else {
+                ctx.emit_warn(
+                    module,
+                    format!(
+                        "Keeping {cand}: removing it would also remove protected package(s): {}",
+                        hits.join(", ")
+                    ),
+                );
+                report.cascade_blocked.push((cand.clone(), hits));
+            }
+        }
+
+        if remaining.len() == candidates.len() {
+            // No single candidate reproduced the cascade alone (e.g. combined --auto-remove).
+            for cand in remaining {
+                ctx.emit_warn(
+                    module,
+                    format!(
+                        "Keeping {cand}: combined removal would also remove protected package(s): {}",
+                        batch_hits.join(", ")
+                    ),
+                );
+                report.cascade_blocked.push((cand, batch_hits.clone()));
+            }
+            break Vec::new();
+        }
+
+        if remaining.len() <= 1 {
+            // Already simulated individually above with zero protected hits.
+            break remaining;
+        }
+
+        candidates = remaining;
+    };
+
+    if safe_candidates.is_empty() {
+        return Ok(report);
+    }
+
+    let real_args = apt_real_remove_args(purge, &safe_candidates);
+    let out = ctx.runner.run_apt(&real_args)?;
+    if !out.success() {
+        ctx.emit_log(
+            Some(module),
+            LogLevel::Fail,
+            format!("Failed to remove {}", safe_candidates.join(" ")),
+        );
+        return Err(ModuleError::CommandFailed {
+            command: format!("apt-get {}", real_args.join(" ")),
+            message: out.stderr.trim().to_string(),
+        }
+        .into());
+    }
+
+    let detail = if purge { Some("purged") } else { None };
+    for pkg in safe_candidates {
+        ctx.record_removed(module, &pkg, detail);
+        report.removed.push(pkg);
+    }
+    Ok(report)
 }

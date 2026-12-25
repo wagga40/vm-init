@@ -11,22 +11,13 @@ use crate::config::accounts::TargetAccount;
 use crate::config::{Config, ModuleId};
 use crate::layout::write_atomic_file;
 use crate::modules::apt_is_installed;
-use crate::modules::docker::docker_group_key;
+use crate::modules::docker::{docker_group_key, DOCKER_PACKAGES};
 use crate::modules::shell::shell_account_key;
 use crate::reconcile::Baseline;
 use crate::runtime::CommandRunner;
 use crate::state::StateStore;
 
 pub const INVENTORY_SCHEMA_VERSION: u32 = 1;
-
-// Mirrors `crate::modules::docker::DOCKER_PACKAGES` for legacy v2.0.x bootstrap.
-const LEGACY_DOCKER_PACKAGES: [&str; 5] = [
-    "docker-ce",
-    "docker-ce-cli",
-    "containerd.io",
-    "docker-buildx-plugin",
-    "docker-compose-plugin",
-];
 
 #[derive(Debug, Error)]
 pub enum InventoryError {
@@ -544,7 +535,7 @@ fn bootstrap_legacy(
 
 fn bootstrap_docker_packages(runner: Option<&dyn CommandRunner>) -> BTreeSet<String> {
     let all = || {
-        LEGACY_DOCKER_PACKAGES
+        DOCKER_PACKAGES
             .iter()
             .map(|&p| p.to_string())
             .collect::<BTreeSet<_>>()
@@ -554,7 +545,7 @@ fn bootstrap_docker_packages(runner: Option<&dyn CommandRunner>) -> BTreeSet<Str
     };
     let mut any_ok = false;
     let mut found = BTreeSet::new();
-    for pkg in LEGACY_DOCKER_PACKAGES {
+    for pkg in DOCKER_PACKAGES {
         if let Ok(installed) = apt_is_installed(r, pkg) {
             any_ok = true;
             if installed {

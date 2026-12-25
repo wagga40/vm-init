@@ -11,6 +11,7 @@ use tempfile::tempdir;
 use vm_init::config::accounts::TargetAccount;
 use vm_init::config::{load_and_validate, Config, ModuleId};
 use vm_init::events::{AppEvent, NoteKind};
+use vm_init::inventory::Inventory;
 use vm_init::layout::Layout;
 use vm_init::modules::dns::{dns_target, DnsModule};
 use vm_init::modules::fail2ban::{
@@ -200,6 +201,7 @@ fn make_ctx<'a>(
     layout: &'a Layout,
     state: &'a StateStore,
     reconciler: &'a mut Reconciler,
+    inventory: &'a mut Inventory,
     runner: &'a dyn CommandRunner,
     target_users: &'a [TargetAccount],
     flags: ModuleFlags,
@@ -211,6 +213,7 @@ fn make_ctx<'a>(
         layout,
         state,
         reconciler,
+        inventory,
         runner,
         None,
         target_users,
@@ -450,11 +453,13 @@ Status: active
             ..ReconcileOptions::default()
         },
     );
+    let mut inv = Inventory::default();
     let mut ctx = make_ctx(
         &cfg,
         &layout,
         &state,
         &mut rec,
+        &mut inv,
         &sys,
         &[],
         ModuleFlags::default(),
@@ -744,6 +749,7 @@ fail2ban:
         });
 
     let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
     let f2b_mod = Fail2banModule;
     {
         let mut ctx = make_ctx(
@@ -751,6 +757,7 @@ fail2ban:
             &layout,
             &state,
             &mut rec,
+            &mut inv,
             &sys,
             &[],
             ModuleFlags::default(),
@@ -806,6 +813,7 @@ fail2ban:
             &layout,
             &state,
             &mut rec,
+            &mut inv,
             &installed_sys,
             &[],
             ModuleFlags::default(),
@@ -910,12 +918,14 @@ dns:
 
     // First pass: succeeds, stages all 6 files with IPv6 brackets and exact systemd boot ordering.
     let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
     {
         let mut ctx = make_ctx(
             &cfg,
             &layout,
             &state,
             &mut rec,
+            &mut inv,
             &sys,
             &[],
             ModuleFlags::default(),
@@ -979,6 +989,7 @@ dns:
             &layout,
             &state,
             &mut rec,
+            &mut inv,
             &sys,
             &[],
             ModuleFlags {
@@ -1011,12 +1022,14 @@ dns:
     *should_pass_routing.borrow_mut() = false;
     *active_dnsproxy.borrow_mut() = false;
     let mut rec2 = Reconciler::new(layout2.state_dir.clone(), ReconcileOptions::default());
+    let mut inv2 = Inventory::default();
     {
         let mut ctx = make_ctx(
             &cfg,
             &layout2,
             &state2,
             &mut rec2,
+            &mut inv2,
             &sys,
             &[],
             ModuleFlags::default(),
@@ -1419,11 +1432,13 @@ dns:
     });
 
     let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
     let mut ctx = make_ctx(
         &cfg,
         &layout,
         &state,
         &mut rec,
+        &mut inv,
         &sys,
         &[],
         ModuleFlags::default(),
@@ -1509,12 +1524,14 @@ fail2ban:
         .with_status(|_, _| 0);
 
     // First apply with fail2ban-client installed returns Ok and checks sshd jail loaded.
+    let mut inv = Inventory::default();
     {
         let mut ctx = make_ctx(
             &cfg_v1,
             &layout,
             &state,
             &mut rec,
+            &mut inv,
             &sys,
             &[],
             ModuleFlags::default(),
@@ -1557,6 +1574,7 @@ fail2ban:
             &layout,
             &state,
             &mut rec,
+            &mut inv,
             &sys,
             &[],
             ModuleFlags::default(),

@@ -840,6 +840,8 @@ fn start_run_worker(
             dry_run: run_mode == RunMode::Plan,
             verify: run_mode == RunMode::Status,
             verbose: ctx.verbose,
+            purge: false,
+            cli_users_explicit: false,
         },
         only: effective_only,
         skip: ctx.skip.to_vec(),

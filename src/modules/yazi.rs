@@ -11,7 +11,7 @@ use crate::modules::{
 use crate::reconcile::repository::{RepositoryMode, RepositorySpec};
 use crate::reconcile::{ReconcileAction, ReconcileError};
 
-const YAZI_PREREQS: [&str; 3] = ["ca-certificates", "curl", "gnupg"];
+pub(crate) const YAZI_PREREQS: [&str; 3] = ["ca-certificates", "curl", "gnupg"];
 const YAZI_KEYRING_PATH: &str = "/usr/share/keyrings/yazi-keyring.gpg";
 const YAZI_LIST_PATH: &str = "/etc/apt/sources.list.d/yazi.list";
 const YAZI_KEY_URL: &str = "https://yazi-rs.github.io/builds/yazi-keyring.gpg";

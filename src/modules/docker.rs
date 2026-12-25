@@ -11,8 +11,8 @@ use crate::reconcile::repository::{RepositoryMode, RepositorySpec};
 use crate::reconcile::service::{inspect_service, reconcile_service};
 use crate::reconcile::{ReconcileAction, ReconcileError};
 
-const DOCKER_PREREQS: [&str; 4] = ["ca-certificates", "curl", "gnupg", "lsb-release"];
-const DOCKER_PACKAGES: [&str; 5] = [
+pub(crate) const DOCKER_PREREQS: [&str; 4] = ["ca-certificates", "curl", "gnupg", "lsb-release"];
+pub(crate) const DOCKER_PACKAGES: [&str; 5] = [
     "docker-ce",
     "docker-ce-cli",
     "containerd.io",

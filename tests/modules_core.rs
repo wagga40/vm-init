@@ -10,8 +10,12 @@ use tempfile::tempdir;
 use vm_init::config::accounts::TargetAccount;
 use vm_init::config::{load_and_validate, Config, ModuleId};
 use vm_init::events::{AppEvent, LogLevel, NoteKind};
+use vm_init::inventory::Inventory;
 use vm_init::layout::Layout;
-use vm_init::modules::{blocked_reason, registry, ModuleCtx, ModuleFlags, ModuleOutcome};
+use vm_init::modules::{
+    apt_remove_packages, blocked_reason, parse_apt_simulated_removals, protected_apt_packages,
+    registry, ModuleCtx, ModuleFlags, ModuleOutcome,
+};
 use vm_init::reconcile::{CmdExec, CmdOutput, ReconcileOptions, Reconciler};
 use vm_init::runtime::{CommandRunner, RuntimeError};
 use vm_init::state::StateStore;
@@ -246,6 +250,7 @@ fn make_ctx<'a>(
     layout: &'a Layout,
     state: &'a StateStore,
     reconciler: &'a mut Reconciler,
+    inventory: &'a mut Inventory,
     runner: &'a dyn CommandRunner,
     target_users: &'a [TargetAccount],
     flags: ModuleFlags,
@@ -257,6 +262,7 @@ fn make_ctx<'a>(
         layout,
         state,
         reconciler,
+        inventory,
         runner,
         None,
         target_users,
@@ -368,12 +374,14 @@ virtpkg:
         });
 
     let mut reconciler = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
     let (tx, _rx) = unbounded();
     let mut ctx = make_ctx(
         &config,
         &layout,
         &state,
         &mut reconciler,
+        &mut inv,
         &sys,
         &[],
         ModuleFlags::default(),
@@ -425,6 +433,7 @@ virtpkg:
         &layout,
         &state,
         &mut reconciler2,
+        &mut inv,
         &no_upg_sys,
         &[],
         ModuleFlags {
@@ -460,6 +469,7 @@ virtpkg:
         &layout,
         &state,
         &mut reconciler3,
+        &mut inv,
         &force_sys,
         &[],
         ModuleFlags {
@@ -501,6 +511,7 @@ fn kernel_adds_removes_mitigations_off_backs_up_grub_once_and_detects_pending_re
     let cfg_on =
         load_and_validate("kernel:\n  enabled: true\n  mitigations_off: true\n").expect("cfg");
     let mut reconciler = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
     let kernel_mod = module_by_id(ModuleId::Kernel);
 
     {
@@ -509,6 +520,7 @@ fn kernel_adds_removes_mitigations_off_backs_up_grub_once_and_detects_pending_re
             &layout,
             &state,
             &mut reconciler,
+            &mut inv,
             &sys,
             &[],
             ModuleFlags::default(),
@@ -539,6 +551,7 @@ fn kernel_adds_removes_mitigations_off_backs_up_grub_once_and_detects_pending_re
             &layout,
             &state,
             &mut reconciler,
+            &mut inv,
             &sys,
             &[],
             ModuleFlags {
@@ -564,6 +577,7 @@ fn kernel_adds_removes_mitigations_off_backs_up_grub_once_and_detects_pending_re
             &layout,
             &state,
             &mut reconciler,
+            &mut inv,
             &sys,
             &[],
             ModuleFlags::default(),
@@ -593,11 +607,13 @@ fn kernel_adds_removes_mitigations_off_backs_up_grub_once_and_detects_pending_re
     )
     .expect("write");
     let mut bad_rec = Reconciler::new(bad_layout.state_dir.clone(), ReconcileOptions::default());
+    let mut bad_inv = Inventory::default();
     let mut bad_ctx = make_ctx(
         &cfg_on,
         &bad_layout,
         &bad_state,
         &mut bad_rec,
+        &mut bad_inv,
         &sys,
         &[],
         ModuleFlags::default(),
@@ -624,6 +640,7 @@ fn kernel_adds_removes_mitigations_off_backs_up_grub_once_and_detects_pending_re
             &layout,
             &state,
             &mut reconciler,
+            &mut inv,
             &pending_sys,
             &[],
             ModuleFlags::default(),
@@ -753,12 +770,14 @@ fn docker_reconciles_repo_service_and_per_user_group_excluding_root() {
 
     let docker_mod = module_by_id(ModuleId::Docker);
     let mut reconciler = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
     {
         let mut ctx = make_ctx(
             &config,
             &layout,
             &state,
             &mut reconciler,
+            &mut inv,
             &sys,
             &users,
             ModuleFlags::default(),
@@ -804,6 +823,7 @@ fn docker_reconciles_repo_service_and_per_user_group_excluding_root() {
             &layout,
             &state,
             &mut reconciler,
+            &mut inv,
             &sys,
             &users,
             ModuleFlags {
@@ -835,6 +855,7 @@ fn docker_reconciles_repo_service_and_per_user_group_excluding_root() {
             &layout,
             &state,
             &mut rec_drift,
+            &mut inv,
             &sys,
             &users,
             ModuleFlags::default(),
@@ -893,11 +914,13 @@ python:
         });
 
     let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
     let mut ctx = make_ctx(
         &config,
         &layout,
         &state,
         &mut rec,
+        &mut inv,
         &sys,
         &[],
         ModuleFlags::default(),
@@ -928,6 +951,7 @@ python:
         &layout,
         &state,
         &mut rec2,
+        &mut inv,
         &no_upg_sys,
         &[],
         ModuleFlags {
@@ -958,6 +982,7 @@ python:
         &layout,
         &state,
         &mut rec3,
+        &mut inv,
         &force_sys,
         &[],
         ModuleFlags {
@@ -1029,6 +1054,7 @@ github_tools:
 
     let (tx, rx) = unbounded();
     let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
     let yazi_mod = module_by_id(ModuleId::Yazi);
     let gh_mod = module_by_id(ModuleId::GithubTools);
 
@@ -1038,6 +1064,7 @@ github_tools:
             &layout,
             &state,
             &mut rec,
+            &mut inv,
             &sys,
             &[],
             ModuleFlags::default(),
@@ -1111,6 +1138,7 @@ github_tools:
             &layout,
             &state,
             &mut rec_no_upg,
+            &mut inv,
             &no_upg_sys,
             &[],
             ModuleFlags {
@@ -1139,11 +1167,13 @@ fn dependency_blocker_blocks_only_apt_dependent_modules_when_apt_blocked() {
         .expect("cfg");
     let sys_none = FakeSystem::new(&[]);
     let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
     let mut ctx = make_ctx(
         &cfg,
         &layout,
         &state,
         &mut rec,
+        &mut inv,
         &sys_none,
         &[],
         ModuleFlags::default(),
@@ -1197,11 +1227,13 @@ fn dependency_blocker_blocks_only_apt_dependent_modules_when_apt_blocked() {
     let cfg_no_gh = load_and_validate("github_tools:\n  enabled: true\n  gh: false\n  act: true\n")
         .expect("cfg");
     let mut rec2 = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv2 = Inventory::default();
     let mut ctx2 = make_ctx(
         &cfg_no_gh,
         &layout,
         &state,
         &mut rec2,
+        &mut inv2,
         &sys_present,
         &[],
         ModuleFlags::default(),
@@ -1222,4 +1254,497 @@ fn dependency_blocker_blocks_only_apt_dependent_modules_when_apt_blocked() {
         blocked_reason(ModuleId::Fail2ban, &ctx2).as_deref(),
         Some("fail2ban needs APT")
     );
+}
+
+#[test]
+fn protected_apt_packages_includes_essentials_and_enabled_module_deps() {
+    let cfg = load_and_validate(
+        r#"
+apt:
+  enabled: false
+  packages:
+    core: [btop]
+ufw:
+  enabled: false
+fail2ban:
+  enabled: true
+dns:
+  enabled: true
+docker:
+  enabled: true
+python:
+  enabled: true
+github_tools:
+  enabled: true
+  gh: true
+yazi:
+  enabled: false
+shell:
+  enabled: true
+  default_shell: fish
+  zoxide: false
+  direnv: true
+  aliases:
+    cat: "bat --paging=never"
+"#,
+    )
+    .expect("cfg");
+
+    let protected = protected_apt_packages(&cfg);
+    for expected in [
+        "apt",
+        "dpkg",
+        "bash",
+        "sudo",
+        "openssh-server",
+        "systemd",
+        "libc6",
+        "coreutils",
+        "fish",
+        "direnv",
+        "bat",
+        "pipx",
+        "docker-ce",
+        "curl",
+        "gh",
+        "fail2ban",
+        "dnsutils",
+        "systemd-resolved",
+    ] {
+        assert!(
+            protected.contains(expected),
+            "expected {expected} in protected set: {protected:?}"
+        );
+    }
+    assert!(!protected.contains("yazi"));
+    assert!(!protected.contains("ufw"));
+    assert!(!protected.contains("zoxide"));
+    assert!(!protected.contains("btop"));
+
+    let cfg_apt_on_no_gh = load_and_validate(
+        r#"
+apt:
+  enabled: true
+  packages:
+    core: [btop]
+github_tools:
+  enabled: true
+  gh: false
+"#,
+    )
+    .expect("cfg2");
+    let protected2 = protected_apt_packages(&cfg_apt_on_no_gh);
+    assert!(protected2.contains("btop"));
+    assert!(!protected2.contains("gh"));
+}
+
+#[test]
+fn parse_apt_simulated_removals_parses_remv_and_purg_lines() {
+    let stdout = "\
+Reading package lists...
+Building dependency tree...
+Inst foo [1.0] (1.1 Ubuntu)
+Remv btop [1.2.13-1]
+  Remv python3-venv [3.12.3-0ubuntu2]
+Purg pipx [1.4.3-1]
+Remv btop [1.2.13-1]
+Conf foo (1.1 Ubuntu)
+";
+    assert_eq!(
+        parse_apt_simulated_removals(stdout),
+        vec!["btop", "python3-venv", "pipx"]
+    );
+}
+
+#[test]
+fn apt_remove_packages_blocks_reverse_dep_cascade_onto_protected_package() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let cfg = load_and_validate("python:\n  enabled: true\n").expect("cfg");
+    let protected = protected_apt_packages(&cfg);
+    assert!(protected.contains("pipx"));
+
+    let sys = FakeSystem::new(&["apt-get", "dpkg-query"]).with_probe(|prog, args| match prog {
+        "dpkg-query" => ok_out("install ok installed"),
+        "apt-get" => {
+            assert_eq!(args.first(), Some(&"-s"));
+            assert_eq!(args.get(1), Some(&"remove"));
+            let pkgs = &args[2..];
+            match pkgs {
+                ["btop", "python3-venv"] => {
+                    ok_out("Remv btop [1.2.13]\nRemv python3-venv [3.12.3]\nRemv pipx [1.4.3]\n")
+                }
+                ["btop"] => ok_out("Remv btop [1.2.13]\n"),
+                ["python3-venv"] => ok_out("Remv python3-venv [3.12.3]\nRemv pipx [1.4.3]\n"),
+                other => panic!("unexpected simulation args: {other:?}"),
+            }
+        }
+        _ => ok_out(""),
+    });
+
+    let (tx, rx) = unbounded();
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inventory = Inventory::default();
+    let mut ctx = ModuleCtx::new(
+        &cfg,
+        &layout,
+        &state,
+        &mut rec,
+        &mut inventory,
+        &sys,
+        None,
+        &[],
+        ModuleFlags::default(),
+        Some(&tx),
+        None,
+    );
+
+    let report = apt_remove_packages(
+        &mut ctx,
+        ModuleId::Apt,
+        &["btop".to_string(), "python3-venv".to_string()],
+        &protected,
+    )
+    .expect("apt_remove_packages");
+
+    assert_eq!(report.removed, vec!["btop"]);
+    assert!(report.protected_blocked.is_empty());
+    assert_eq!(
+        report.cascade_blocked,
+        vec![("python3-venv".to_string(), vec!["pipx".to_string()])]
+    );
+    assert_eq!(ctx.tally.removed, 1);
+
+    let apt_calls: Vec<_> = sys
+        .recorded()
+        .into_iter()
+        .filter(|c| c.kind == "run_apt")
+        .collect();
+    assert_eq!(apt_calls.len(), 1);
+    assert_eq!(apt_calls[0].args, vec!["remove", "-y", "-q", "btop"]);
+
+    let events: Vec<_> = rx.try_iter().collect();
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        AppEvent::LogLine {
+            module: Some(ModuleId::Apt),
+            level: LogLevel::Warn,
+            message,
+        } if message.contains("python3-venv") && message.contains("pipx")
+    )));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        AppEvent::LogLine {
+            module: Some(ModuleId::Apt),
+            level: LogLevel::Removed,
+            message,
+        } if message.contains("btop")
+    )));
+}
+
+#[test]
+fn apt_remove_packages_uses_purge_and_autoremove_when_purge_flag_set() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let cfg = load_and_validate("python:\n  enabled: true\n").expect("cfg");
+    let protected = protected_apt_packages(&cfg);
+
+    let sys = FakeSystem::new(&["apt-get", "dpkg-query"]).with_probe(|prog, args| match prog {
+        "dpkg-query" => ok_out("install ok installed"),
+        "apt-get" => {
+            assert_eq!(args, &["-s", "purge", "--auto-remove", "btop"]);
+            ok_out("Purg btop [1.2.13]\n")
+        }
+        _ => ok_out(""),
+    });
+
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inventory = Inventory::default();
+    let mut ctx = ModuleCtx::new(
+        &cfg,
+        &layout,
+        &state,
+        &mut rec,
+        &mut inventory,
+        &sys,
+        None,
+        &[],
+        ModuleFlags {
+            purge: true,
+            ..ModuleFlags::default()
+        },
+        None,
+        None,
+    );
+
+    let report = apt_remove_packages(&mut ctx, ModuleId::Apt, &["btop".to_string()], &protected)
+        .expect("apt_remove_packages purge");
+    assert_eq!(report.removed, vec!["btop"]);
+
+    let sim_calls: Vec<_> = sys
+        .recorded()
+        .into_iter()
+        .filter(|c| c.kind == "probe" && c.program == "apt-get")
+        .collect();
+    assert_eq!(sim_calls.len(), 1);
+    assert_eq!(
+        sim_calls[0].args,
+        vec!["-s", "purge", "--auto-remove", "btop"]
+    );
+
+    let apt_calls: Vec<_> = sys
+        .recorded()
+        .into_iter()
+        .filter(|c| c.kind == "run_apt")
+        .collect();
+    assert_eq!(apt_calls.len(), 1);
+    assert_eq!(
+        apt_calls[0].args,
+        vec!["purge", "-y", "-q", "--auto-remove", "btop"]
+    );
+
+    // Also verify `Purg` cascade lines block removal under --purge.
+    let cascade_sys =
+        FakeSystem::new(&["apt-get", "dpkg-query"]).with_probe(|prog, args| match prog {
+            "dpkg-query" => ok_out("install ok installed"),
+            "apt-get" => {
+                assert_eq!(args, &["-s", "purge", "--auto-remove", "helper"]);
+                ok_out("Purg helper [1.0]\nPurg pipx [1.4.3]\n")
+            }
+            _ => ok_out(""),
+        });
+    let mut rec2 = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inventory2 = Inventory::default();
+    let mut ctx2 = ModuleCtx::new(
+        &cfg,
+        &layout,
+        &state,
+        &mut rec2,
+        &mut inventory2,
+        &cascade_sys,
+        None,
+        &[],
+        ModuleFlags {
+            purge: true,
+            ..ModuleFlags::default()
+        },
+        None,
+        None,
+    );
+    let report2 = apt_remove_packages(
+        &mut ctx2,
+        ModuleId::Apt,
+        &["helper".to_string()],
+        &protected,
+    )
+    .expect("apt_remove_packages purg cascade");
+    assert!(report2.removed.is_empty());
+    assert_eq!(
+        report2.cascade_blocked,
+        vec![("helper".to_string(), vec!["pipx".to_string()])]
+    );
+    assert_eq!(
+        cascade_sys
+            .recorded()
+            .iter()
+            .filter(|c| c.kind == "probe" && c.program == "apt-get")
+            .count(),
+        1,
+        "single-candidate cascade must not re-simulate identically"
+    );
+    assert!(!cascade_sys.recorded().iter().any(|c| c.kind == "run_apt"));
+}
+
+#[test]
+fn apt_remove_packages_skips_uninstalled_and_blocks_directly_protected() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let cfg = load_and_validate("python:\n  enabled: true\n").expect("cfg");
+    let protected = protected_apt_packages(&cfg);
+
+    let sys = FakeSystem::new(&["apt-get", "dpkg-query"]).with_probe(|prog, args| match prog {
+        "dpkg-query" => {
+            if args.last() == Some(&"missing-pkg") {
+                fail_out(1, "not installed")
+            } else {
+                ok_out("install ok installed")
+            }
+        }
+        "apt-get" => ok_out("Remv btop [1.2.13]\n"),
+        _ => ok_out(""),
+    });
+
+    let (tx, rx) = unbounded();
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inventory = Inventory::default();
+    let mut ctx = ModuleCtx::new(
+        &cfg,
+        &layout,
+        &state,
+        &mut rec,
+        &mut inventory,
+        &sys,
+        None,
+        &[],
+        ModuleFlags::default(),
+        Some(&tx),
+        None,
+    );
+
+    let report = apt_remove_packages(
+        &mut ctx,
+        ModuleId::Apt,
+        &[
+            "missing-pkg".to_string(),
+            "pipx".to_string(),
+            "btop".to_string(),
+        ],
+        &protected,
+    )
+    .expect("apt_remove_packages");
+    assert_eq!(report.removed, vec!["btop"]);
+    assert_eq!(report.protected_blocked, vec!["pipx"]);
+    assert!(report.cascade_blocked.is_empty());
+
+    let apt_calls: Vec<_> = sys
+        .recorded()
+        .into_iter()
+        .filter(|c| c.kind == "run_apt")
+        .collect();
+    assert_eq!(apt_calls.len(), 1);
+    assert_eq!(apt_calls[0].args, vec!["remove", "-y", "-q", "btop"]);
+
+    let events: Vec<_> = rx.try_iter().collect();
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        AppEvent::LogLine {
+            module: Some(ModuleId::Apt),
+            level: LogLevel::Warn,
+            message,
+        } if message.contains("pipx")
+    )));
+    assert!(!events.iter().any(|ev| matches!(
+        ev,
+        AppEvent::LogLine { message, .. } if message.contains("missing-pkg")
+    )));
+}
+
+#[test]
+fn apt_remove_packages_fails_when_simulation_fails_and_blocks_combined_cascade() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let cfg = load_and_validate("docker:\n  enabled: true\n").expect("cfg");
+    let protected = protected_apt_packages(&cfg);
+    assert!(protected.contains("curl"));
+
+    let fail_sys = FakeSystem::new(&["apt-get", "dpkg-query"]).with_probe(|prog, _| match prog {
+        "dpkg-query" => ok_out("install ok installed"),
+        "apt-get" => fail_out(100, "E: dpkg was interrupted"),
+        _ => ok_out(""),
+    });
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inventory = Inventory::default();
+    let mut ctx = ModuleCtx::new(
+        &cfg,
+        &layout,
+        &state,
+        &mut rec,
+        &mut inventory,
+        &fail_sys,
+        None,
+        &[],
+        ModuleFlags::default(),
+        None,
+        None,
+    );
+    let err = apt_remove_packages(&mut ctx, ModuleId::Apt, &["btop".to_string()], &protected)
+        .expect_err("simulation failure must error");
+    assert!(err.to_string().contains("dpkg was interrupted"));
+    assert!(!fail_sys.recorded().iter().any(|c| c.kind == "run_apt"));
+
+    let combo_sys =
+        FakeSystem::new(&["apt-get", "dpkg-query"]).with_probe(|prog, args| match prog {
+            "dpkg-query" => ok_out("install ok installed"),
+            "apt-get" => match &args[3..] {
+                ["pkg-a", "pkg-b"] => ok_out("Purg pkg-a [1]\nPurg pkg-b [1]\nPurg curl [8]\n"),
+                ["pkg-a"] => ok_out("Purg pkg-a [1]\n"),
+                ["pkg-b"] => ok_out("Purg pkg-b [1]\n"),
+                other => panic!("unexpected combo sim args: {other:?}"),
+            },
+            _ => ok_out(""),
+        });
+    let mut rec2 = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inventory2 = Inventory::default();
+    let mut ctx2 = ModuleCtx::new(
+        &cfg,
+        &layout,
+        &state,
+        &mut rec2,
+        &mut inventory2,
+        &combo_sys,
+        None,
+        &[],
+        ModuleFlags {
+            purge: true,
+            ..ModuleFlags::default()
+        },
+        None,
+        None,
+    );
+    let report = apt_remove_packages(
+        &mut ctx2,
+        ModuleId::Apt,
+        &["pkg-a".to_string(), "pkg-b".to_string()],
+        &protected,
+    )
+    .expect("combo cascade");
+    assert!(report.removed.is_empty());
+    assert_eq!(
+        report.cascade_blocked,
+        vec![
+            ("pkg-a".to_string(), vec!["curl".to_string()]),
+            ("pkg-b".to_string(), vec!["curl".to_string()]),
+        ]
+    );
+    assert!(!combo_sys.recorded().iter().any(|c| c.kind == "run_apt"));
+}
+
+#[test]
+fn module_ctx_record_removed_increments_tally_and_emits_removed_event() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let cfg = load_and_validate("apt:\n  enabled: true\n").expect("cfg");
+    let sys = FakeSystem::new(&[]);
+    let (tx, rx) = unbounded();
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inventory = Inventory::default();
+    let mut ctx = ModuleCtx::new(
+        &cfg,
+        &layout,
+        &state,
+        &mut rec,
+        &mut inventory,
+        &sys,
+        None,
+        &[],
+        ModuleFlags::default(),
+        Some(&tx),
+        None,
+    );
+    ctx.record_removed(ModuleId::Apt, "btop", Some("purged"));
+    assert_eq!(ctx.tally.removed, 1);
+    let events: Vec<_> = rx.try_iter().collect();
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        AppEvent::LogLine {
+            module: Some(ModuleId::Apt),
+            level: LogLevel::Removed,
+            message,
+        } if message == "btop removed (purged)"
+    )));
 }
