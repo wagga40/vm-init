@@ -2,12 +2,15 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
+use crossbeam_channel::unbounded;
 use serde_json::json;
 use tempfile::TempDir;
 
 use vm_init::config::ModuleId;
+use vm_init::events::{AppEvent, LogLevel};
 use vm_init::layout::{
     migrate_legacy_layout, select_config, validate_prefix, ConfigOrigin, Layout, LayoutError,
     ManagedMeta,
@@ -15,9 +18,7 @@ use vm_init::layout::{
 use vm_init::reconcile::file::{
     file_value, reconcile_system_file, reconcile_system_file_with_hook, FileReconcileRequest,
 };
-use vm_init::reconcile::report::{
-    build_status_json, has_failure, ModuleReportInput, ModuleStatus, StatusMessage,
-};
+use vm_init::reconcile::report::{has_failure, ModuleReportInput, ModuleStatus, StatusMessage};
 use vm_init::reconcile::repository::{reconcile_repository, RepositoryMode, RepositorySpec};
 use vm_init::reconcile::service::reconcile_service;
 use vm_init::reconcile::{
@@ -143,9 +144,14 @@ fn layout_rejects_unsafe_prefixes_and_symlinks() {
     let bad_prefixes = [
         "",
         "/",
+        "/.",
+        "//etc",
         "/etc",
+        "/etc/.",
+        "/./opt",
         "/usr",
         "/usr/local",
+        "/usr/./local",
         "/opt",
         "/root",
         "/home",
@@ -266,13 +272,13 @@ fn layout_legacy_migration_refuses_conflicts_and_pending_firewall() {
         fs::create_dir_all(&legacy_state).unwrap();
         fs::write(legacy_state.join("firewall-pending"), "1").unwrap();
 
-        let layout = Layout::new(
+        let mut layout = Layout::new(
             prefix,
             PathBuf::from("/usr/local/bin"),
             false,
             Some(legacy_root),
         );
-        let err = migrate_legacy_layout(&layout).unwrap_err();
+        let err = migrate_legacy_layout(&mut layout).unwrap_err();
         assert!(
             matches!(err, LayoutError::PendingFirewall),
             "expected PendingFirewall, got {err:?}"
@@ -292,13 +298,13 @@ fn layout_legacy_migration_refuses_conflicts_and_pending_firewall() {
         fs::write(legacy_state.join("state"), "a=1\n").unwrap();
         fs::write(canonical_state.join("state"), "b=2\n").unwrap();
 
-        let layout = Layout::new(
+        let mut layout = Layout::new(
             prefix,
             PathBuf::from("/usr/local/bin"),
             false,
             Some(legacy_root),
         );
-        let err = migrate_legacy_layout(&layout).unwrap_err();
+        let err = migrate_legacy_layout(&mut layout).unwrap_err();
         assert!(
             matches!(err, LayoutError::Conflict { .. }),
             "expected Conflict, got {err:?}"
@@ -323,17 +329,56 @@ fn layout_legacy_migration_refuses_conflicts_and_pending_firewall() {
         fs::create_dir_all(&legacy_cfg_dir).unwrap();
         fs::create_dir_all(&prefix_cfg_dir).unwrap();
 
-        let layout = Layout::new(
+        let mut layout = Layout::new(
             prefix,
             PathBuf::from("/usr/local/bin"),
             false,
             Some(legacy_root),
         );
-        let err = migrate_legacy_layout(&layout).unwrap_err();
+        let err = migrate_legacy_layout(&mut layout).unwrap_err();
         assert!(matches!(err, LayoutError::Conflict { .. }));
     }
 
-    // Clean migration moves state, config, logs, leaves symlinks, sets 0700
+    // Symlink legacy_config is left untouched whether config_dir exists or not
+    for create_dest in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let prefix = tmp.path().join("vm-init");
+        let legacy_root = tmp.path().join("root");
+        let external_cfg = tmp.path().join("external-cfg");
+        let legacy_cfg = legacy_root.join("etc/vm-init");
+        fs::create_dir_all(&external_cfg).unwrap();
+        fs::create_dir_all(legacy_cfg.parent().unwrap()).unwrap();
+        symlink(&external_cfg, &legacy_cfg).unwrap();
+        if create_dest {
+            fs::create_dir_all(prefix.join("config")).unwrap();
+            fs::write(prefix.join("config/vm-init.yml"), "users: []\n").unwrap();
+        }
+
+        let mut layout = Layout::new(
+            prefix.clone(),
+            PathBuf::from("/usr/local/bin"),
+            false,
+            Some(legacy_root),
+        );
+        let outcome = migrate_legacy_layout(&mut layout).unwrap();
+        assert!(outcome.new_run_lock.is_none());
+        assert!(legacy_cfg
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&legacy_cfg).unwrap(), external_cfg);
+        if create_dest {
+            assert_eq!(
+                fs::read_to_string(prefix.join("config/vm-init.yml")).unwrap(),
+                "users: []\n"
+            );
+        } else {
+            assert!(!prefix.join("config").exists());
+        }
+    }
+
+    // Clean migration moves state, config, logs, leaves symlinks, updates layout, holds lock, sets 0700
     {
         let tmp = TempDir::new().unwrap();
         let prefix = tmp.path().join("vm-init");
@@ -349,17 +394,44 @@ fn layout_legacy_migration_refuses_conflicts_and_pending_firewall() {
         fs::write(legacy_logs.join("vm-init-2026.log"), "hello\n").unwrap();
         fs::write(legacy_logs.join("other.log"), "untouched\n").unwrap();
 
-        let layout = Layout::new(
+        let mut layout = Layout::new(
             prefix.clone(),
             PathBuf::from("/usr/local/bin"),
             false,
             Some(legacy_root),
         );
-        migrate_legacy_layout(&layout).unwrap();
+        let outcome = migrate_legacy_layout(&mut layout).unwrap();
 
         let canonical_state = prefix.join("state");
         let canonical_cfg = prefix.join("config");
         let canonical_logs = prefix.join("logs");
+
+        assert_eq!(layout.state_dir, canonical_state);
+        assert_eq!(layout.state_file, canonical_state.join("state"));
+        assert!(outcome.new_run_lock.is_some());
+
+        // Second open cannot acquire exclusive flock while MigrationOutcome holds new_run_lock
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(canonical_state.join("run.lock"))
+            .unwrap();
+        // SAFETY: `probe` owns a valid open file descriptor.
+        let rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_ne!(rc, 0, "expected canonical run.lock to remain held");
+        let err = std::io::Error::last_os_error();
+        assert!(
+            err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                || err.raw_os_error() == Some(libc::EAGAIN)
+        );
+        drop(outcome);
+        // SAFETY: `probe` owns a valid open file descriptor.
+        let rc_after = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(
+            rc_after, 0,
+            "expected canonical run.lock to release on drop"
+        );
+        drop(probe);
 
         assert!(legacy_state
             .symlink_metadata()
@@ -766,7 +838,7 @@ fn status_json_matches_schema_v1_exact_shape() {
     last_outcomes.insert(ModuleId::Apt, "failed".to_string());
     last_outcomes.insert(ModuleId::Shell, "ok".to_string());
 
-    let status = build_status_json(
+    let status = rec.build_status_json(
         "2.0.0",
         "run-99",
         "/opt/vm-init/config/vm-init.yml",
@@ -813,7 +885,6 @@ fn status_json_matches_schema_v1_exact_shape() {
             summary: "check apt".to_string(),
             message: "re-run with --restore-config".to_string(),
         }],
-        &rec,
     );
 
     assert!(has_failure(&status));
@@ -927,5 +998,84 @@ fn reconcile_service_and_repository_use_cmd_exec() {
         assert!(cmd
             .recorded_calls()
             .contains(&"apt-get update -q".to_string()));
+    }
+
+    // Repository: corrupt baseline JSON reports Unknown and emits LogLevel::Fail
+    {
+        let corrupt_state = tmp.path().join("corrupt-repo-state");
+        let baselines = corrupt_state.join("baselines");
+        fs::create_dir_all(&baselines).unwrap();
+        fs::write(baselines.join("docker.repository.json"), "{corrupt").unwrap();
+        let (tx, rx) = unbounded();
+        let mut rec =
+            Reconciler::new(corrupt_state, default_reconcile_opts("repo-corrupt")).with_events(tx);
+        let cmd = FakeCmd::new(&["gpg"]);
+        let spec = RepositorySpec {
+            module: ModuleId::Docker,
+            list_path: &tmp.path().join("missing.list"),
+            keyring_path: &tmp.path().join("missing.gpg"),
+            key_url: "https://example.invalid/docker.asc",
+            source_line: "deb https://example.invalid noble stable",
+            legacy: false,
+            mode: RepositoryMode::Apply,
+        };
+        let err = reconcile_repository(&mut rec, &cmd, &spec).unwrap_err();
+        assert!(matches!(err, ReconcileError::InvalidBaseline { .. }));
+        assert_eq!(
+            rec.module_summary(ModuleId::Docker).configuration_state,
+            "unknown"
+        );
+        let events: Vec<AppEvent> = rx.try_iter().collect();
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AppEvent::LogLine {
+                module: Some(ModuleId::Docker),
+                level: LogLevel::Fail,
+                ..
+            }
+        )));
+    }
+
+    // Repository: valid baseline envelope with malformed desired JSON reports Unknown and fails
+    {
+        let bad_desired_state = tmp.path().join("bad-desired-repo-state");
+        let baselines = bad_desired_state.join("baselines");
+        fs::create_dir_all(&baselines).unwrap();
+        fs::write(
+            baselines.join("docker.repository.json"),
+            r#"{"schema_version":1,"desired":"not-json","observed":"{}","run_id":"r0"}"#,
+        )
+        .unwrap();
+        let (tx, rx) = unbounded();
+        let mut rec = Reconciler::new(
+            bad_desired_state,
+            default_reconcile_opts("repo-bad-desired"),
+        )
+        .with_events(tx);
+        let cmd = FakeCmd::new(&["gpg"]);
+        let spec = RepositorySpec {
+            module: ModuleId::Docker,
+            list_path: &tmp.path().join("missing.list"),
+            keyring_path: &tmp.path().join("missing.gpg"),
+            key_url: "https://example.invalid/docker.asc",
+            source_line: "deb https://example.invalid noble stable",
+            legacy: false,
+            mode: RepositoryMode::Apply,
+        };
+        let err = reconcile_repository(&mut rec, &cmd, &spec).unwrap_err();
+        assert!(matches!(err, ReconcileError::InvalidBaseline { .. }));
+        assert_eq!(
+            rec.module_summary(ModuleId::Docker).configuration_state,
+            "unknown"
+        );
+        let events: Vec<AppEvent> = rx.try_iter().collect();
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AppEvent::LogLine {
+                module: Some(ModuleId::Docker),
+                level: LogLevel::Fail,
+                ..
+            }
+        )));
     }
 }

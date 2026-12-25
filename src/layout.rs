@@ -278,11 +278,22 @@ fn normalize_trailing_slashes(path: &Path) -> PathBuf {
     }
 }
 
+fn canonicalize_lexical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        if !matches!(component, Component::CurDir) {
+            normalized.push(component);
+        }
+    }
+    normalized
+}
+
 pub fn validate_prefix(p: &Path) -> Result<(), LayoutError> {
-    let normalized = normalize_trailing_slashes(p);
+    let input_raw = p.to_string_lossy();
+    let normalized = canonicalize_lexical(&normalize_trailing_slashes(p));
     let raw = normalized.to_string_lossy();
 
-    if raw.is_empty() {
+    if input_raw.is_empty() || raw.is_empty() {
         return Err(LayoutError::InvalidPrefix(
             "Choose a dedicated absolute installation directory".to_string(),
         ));
@@ -293,6 +304,7 @@ pub fn validate_prefix(p: &Path) -> Result<(), LayoutError> {
         ));
     }
     if FORBIDDEN_PREFIXES.contains(&raw.as_ref())
+        || input_raw.contains("..")
         || raw.contains("..")
         || normalized
             .components()
@@ -408,10 +420,15 @@ pub fn select_config(
     })
 }
 
-pub fn migrate_legacy_layout(layout: &Layout) -> Result<(), LayoutError> {
+#[derive(Debug)]
+pub struct MigrationOutcome {
+    pub new_run_lock: Option<File>,
+}
+
+pub fn migrate_legacy_layout(layout: &mut Layout) -> Result<MigrationOutcome, LayoutError> {
     validate_prefix(&layout.prefix)?;
     if !layout.uses_legacy_layout() {
-        return Ok(());
+        return Ok(MigrationOutcome { new_run_lock: None });
     }
 
     let legacy_state = layout.legacy_state_dir();
@@ -488,18 +505,20 @@ pub fn migrate_legacy_layout(layout: &Layout) -> Result<(), LayoutError> {
         }
     }
 
-    let _new_run_lock =
-        if is_real_dir(&legacy_state) && !same_entry(&legacy_state, &canonical_state) {
-            Some(migrate_state(
-                &layout.prefix,
-                &legacy_state,
-                &canonical_state,
-            )?)
-        } else {
-            None
-        };
+    let old_state = layout.state_dir.clone();
+    let new_run_lock = if is_real_dir(&legacy_state) && !same_entry(&legacy_state, &canonical_state)
+    {
+        let lock = migrate_state(&layout.prefix, &legacy_state, &canonical_state)?;
+        layout.state_dir = canonical_state.clone();
+        if layout.state_file == old_state.join("state") {
+            layout.state_file = layout.state_dir.join("state");
+        }
+        lock.into_inner()
+    } else {
+        None
+    };
 
-    if exists_or_symlink(&legacy_config) && !same_entry(&legacy_config, &layout.config_dir) {
+    if is_real_dir(&legacy_config) && !same_entry(&legacy_config, &layout.config_dir) {
         move_and_link(&legacy_config, &layout.config_dir)?;
     }
     for (source, destination) in log_moves {
@@ -518,7 +537,7 @@ pub fn migrate_legacy_layout(layout: &Layout) -> Result<(), LayoutError> {
         }
     }
 
-    Ok(())
+    Ok(MigrationOutcome { new_run_lock })
 }
 
 fn migrate_state(prefix: &Path, old: &Path, destination: &Path) -> Result<FileLock, LayoutError> {
@@ -733,7 +752,7 @@ fn ensure_readable_file(path: &Path) -> Result<(), LayoutError> {
 }
 
 struct FileLock {
-    file: File,
+    file: Option<File>,
 }
 
 impl FileLock {
@@ -761,15 +780,21 @@ impl FileLock {
                 source: err,
             });
         }
-        Ok(Self { file })
+        Ok(Self { file: Some(file) })
+    }
+
+    fn into_inner(mut self) -> Option<File> {
+        self.file.take()
     }
 }
 
 impl Drop for FileLock {
     fn drop(&mut self) {
-        // SAFETY: `self.file` owns a valid open file descriptor.
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        if let Some(ref file) = self.file {
+            // SAFETY: `file` owns a valid open file descriptor.
+            unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
         }
     }
 }

@@ -15,7 +15,7 @@ use thiserror::Error;
 use crate::config::ModuleId;
 use crate::events::{AppEvent, LogLevel};
 use crate::layout::write_atomic_file;
-use crate::reconcile::report::ModuleConfigSummary;
+use crate::reconcile::report::{ModuleConfigSummary, ModuleReportInput, StatusMessage};
 
 pub use report::{build_status_json, has_failure, ReportRow, StatusJson};
 
@@ -477,6 +477,26 @@ impl Reconciler {
 
     pub fn module_summary(&self, module: ModuleId) -> ModuleConfigSummary {
         report::module_summary(&self.rows, module)
+    }
+
+    pub fn build_status_json(
+        &self,
+        version: &str,
+        run_id: &str,
+        config: &str,
+        config_sha256: &str,
+        modules: &[ModuleReportInput],
+        messages: &[StatusMessage],
+    ) -> StatusJson {
+        report::build_status_json(
+            version,
+            run_id,
+            config,
+            config_sha256,
+            modules,
+            messages,
+            self,
+        )
     }
 
     pub fn emit_log(&self, module: Option<ModuleId>, level: LogLevel, message: String) {

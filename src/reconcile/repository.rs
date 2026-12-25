@@ -75,22 +75,51 @@ pub fn reconcile_repository(
         actual_key = "invalid".to_string();
     }
 
-    let saved = reconciler.load_baseline(&identity)?;
+    let observed = canonical_repo_json(&source_actual, &actual_key)?;
+    let saved = match reconciler.load_baseline(&identity) {
+        Ok(baseline) => baseline,
+        Err(err) => {
+            report_unknown_baseline(
+                reconciler,
+                spec.module,
+                &identity,
+                spec.source_line,
+                &observed,
+            );
+            return Err(err);
+        }
+    };
     let mut wanted_key = if let Some(baseline) = saved {
-        let parsed: serde_json::Value = serde_json::from_str(&baseline.desired).map_err(|err| {
-            ReconcileError::InvalidBaseline {
-                key: identity.clone(),
-                message: err.to_string(),
+        let parsed: serde_json::Value = match serde_json::from_str(&baseline.desired) {
+            Ok(value) => value,
+            Err(err) => {
+                report_unknown_baseline(
+                    reconciler,
+                    spec.module,
+                    &identity,
+                    spec.source_line,
+                    &observed,
+                );
+                return Err(ReconcileError::InvalidBaseline {
+                    key: identity,
+                    message: err.to_string(),
+                });
             }
-        })?;
-        parsed
-            .get("key")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| ReconcileError::InvalidBaseline {
-                key: identity.clone(),
+        };
+        let Some(key) = parsed.get("key").and_then(serde_json::Value::as_str) else {
+            report_unknown_baseline(
+                reconciler,
+                spec.module,
+                &identity,
+                spec.source_line,
+                &observed,
+            );
+            return Err(ReconcileError::InvalidBaseline {
+                key: identity,
                 message: "baseline desired JSON missing string field 'key'".to_string(),
-            })?
-            .to_string()
+            });
+        };
+        key.to_string()
     } else if actual_key == "absent" || actual_key == "invalid" {
         "valid upstream key".to_string()
     } else {
@@ -98,7 +127,6 @@ pub fn reconcile_repository(
     };
 
     let mut desired = canonical_repo_json(spec.source_line, &wanted_key)?;
-    let observed = canonical_repo_json(&source_actual, &actual_key)?;
     let action = reconciler.decide(
         spec.module,
         &identity,
@@ -263,6 +291,30 @@ pub fn reconcile_repository(
         true,
     )?;
     Ok(action)
+}
+
+fn report_unknown_baseline(
+    reconciler: &mut Reconciler,
+    module: ModuleId,
+    identity: &str,
+    desired: &str,
+    observed: &str,
+) {
+    reconciler.report(
+        module,
+        identity,
+        None,
+        ResourceState::Unknown,
+        desired,
+        observed,
+        "Baseline is unreadable or invalid",
+        false,
+    );
+    reconciler.emit_log(
+        Some(module),
+        LogLevel::Fail,
+        format!("{identity}: cannot read a valid configuration baseline"),
+    );
 }
 
 fn canonical_repo_json(source: &str, key: &str) -> Result<String, ReconcileError> {
