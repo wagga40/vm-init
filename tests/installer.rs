@@ -1272,3 +1272,326 @@ _bridge_main "{bin_dir}/vm-init" status --json
         fs::canonicalize(&prefix).unwrap().join("bin/vm-init")
     );
 }
+
+#[test]
+fn legacy_bridge_single_file_upgrades_v1_11_managed_app_bundle() {
+    let bridge_builder =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/build-legacy-bridge.sh");
+    let tmp = tempdir().unwrap();
+    let dist_dir = tmp.path().join("dist");
+    let build = run_bash(&[
+        bridge_builder.to_str().unwrap(),
+        "--version",
+        "2.1.2",
+        "--output-dir",
+        dist_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        build.status.success(),
+        "build-legacy-bridge.sh failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let bundle = dist_dir.join("vm-init");
+    let sha_file = dist_dir.join("vm-init.sha256");
+    assert!(bundle.is_file(), "missing dist/vm-init bridge");
+    assert!(sha_file.is_file(), "missing dist/vm-init.sha256");
+
+    // Verify exact checksum format consumed by v1.6-v1.12 update_bundled_single_file.
+    let sha_contents = fs::read_to_string(&sha_file).unwrap();
+    let expected_hex = sha256_hex(&fs::read(&bundle).unwrap());
+    assert_eq!(sha_contents.trim(), format!("{expected_hex}  vm-init"));
+
+    // v1.11.1 checks `bash -n`, and v1.12.0 validate_release checks `bash -n`, `--version`, `--help`.
+    let syntax = run_bash(&["-n", bundle.to_str().unwrap()]);
+    assert!(
+        syntax.status.success(),
+        "bash -n failed on dist/vm-init: {}",
+        String::from_utf8_lossy(&syntax.stderr)
+    );
+    let ver = Command::new(&bundle)
+        .arg("--version")
+        .env_remove("VM_INIT_BUNDLED")
+        .env_remove("VM_INIT_BUNDLED_VERSION")
+        .env_remove("VM_INIT_VERSION")
+        .env("VM_INIT_UPDATE_CHECK", "0")
+        .output()
+        .expect("dist/vm-init --version must run");
+    assert!(ver.status.success());
+    assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), "vm-init 2.1.2");
+
+    let help = Command::new(&bundle)
+        .arg("--help")
+        .env_remove("VM_INIT_BUNDLED")
+        .env_remove("VM_INIT_BUNDLED_VERSION")
+        .env_remove("VM_INIT_VERSION")
+        .env("VM_INIT_UPDATE_CHECK", "0")
+        .output()
+        .expect("dist/vm-init --help must run");
+    assert!(help.status.success());
+
+    let prep = Command::new(&bundle)
+        .arg("prepare")
+        .output()
+        .expect("dist/vm-init prepare must run");
+    assert!(prep.status.success());
+
+    // Simulate the exact v1.11.1 managed bundle layout after `vm-init -u` replaces /opt/vm-init/app/vm-init.
+    let prefix = tmp.path().join("opt-vm-init");
+    let bin_dir = tmp.path().join("usr-local-bin");
+    fs::create_dir_all(prefix.join("app")).unwrap();
+    fs::create_dir_all(prefix.join("bin")).unwrap();
+    fs::create_dir_all(prefix.join("config")).unwrap();
+    fs::create_dir_all(prefix.join("state")).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::copy(&bundle, prefix.join("app/vm-init")).unwrap();
+    fs::write(
+        prefix.join("app/.vm-init-managed"),
+        format!("{}\n0\n", bin_dir.display()),
+    )
+    .unwrap();
+    fs::write(prefix.join("bin/yq"), "legacy-yq").unwrap();
+    fs::write(
+        prefix.join("config/vm-init.yml"),
+        "docker:\n  enabled: true\n",
+    )
+    .unwrap();
+    fs::write(prefix.join("state/state.env"), "last.run=v1.11.1\n").unwrap();
+    std::os::unix::fs::symlink("../app/vm-init", prefix.join("bin/vm-init")).unwrap();
+    std::os::unix::fs::symlink(prefix.join("bin/vm-init"), bin_dir.join("vm-init")).unwrap();
+    std::os::unix::fs::symlink(
+        prefix.join("modules/recover-dns.sh"),
+        bin_dir.join("vm-init-recover-dns"),
+    )
+    .unwrap();
+
+    if unsafe { libc::geteuid() } != 0 {
+        let non_root = Command::new(bin_dir.join("vm-init"))
+            .arg("status")
+            .output()
+            .expect("non-root managed bridge run must execute");
+        assert_eq!(non_root.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&non_root.stderr).contains("sudo vm-init"),
+            "expected sudo guidance on non-root managed bundle run, got: {}",
+            String::from_utf8_lossy(&non_root.stderr)
+        );
+    }
+
+    let v2_bin = b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'vm-init 2.1.2'; exit 0; fi\nif [ \"$1\" = \"--help\" ]; then echo 'Usage: vm-init'; exit 0; fi\necho \"managed-handoff:$*\"\n".to_vec();
+    let v2_sha = format!("{}  vm-init-linux-amd64\n", sha256_hex(&v2_bin));
+
+    let server = Server::http("127.0.0.1:0").expect("bind mock server");
+    let addr = server.server_addr().to_ip().expect("tcp addr");
+    let base_url = format!("http://{addr}");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let bin_for_thread = v2_bin.clone();
+    let sha_for_thread = v2_sha.clone();
+
+    let handle = thread::spawn(move || {
+        while !stop_flag.load(Ordering::Acquire) {
+            let Ok(Some(req)) = server.recv_timeout(std::time::Duration::from_millis(50)) else {
+                continue;
+            };
+            match req.url() {
+                "/owner/repo/releases/download/v2.1.2/vm-init-linux-amd64" => {
+                    let _ = req.respond(Response::new(
+                        StatusCode(200),
+                        vec![],
+                        Cursor::new(bin_for_thread.clone()),
+                        Some(bin_for_thread.len()),
+                        None,
+                    ));
+                }
+                "/owner/repo/releases/download/v2.1.2/vm-init-linux-amd64.sha256" => {
+                    let _ = req.respond(
+                        Response::from_string(sha_for_thread.clone()).with_status_code(200),
+                    );
+                }
+                _ => {
+                    let _ = req.respond(Response::empty(StatusCode(404)));
+                }
+            }
+        }
+    });
+
+    let handoff = Command::new("bash")
+        .arg("-euo")
+        .arg("pipefail")
+        .arg("-c")
+        .arg(format!(
+            r#"
+VM_INIT_FORGE_URL="{base_url}"
+VM_INIT_REPO="owner/repo"
+source "{prefix}/app/vm-init"
+_legacy_bundle_require_root() {{ return 0; }}
+require_root_and_ubuntu() {{ return 0; }}
+detect_arch() {{ echo "amd64"; }}
+_legacy_bundle_main "{bin_dir}/vm-init" status --json
+"#,
+            prefix = prefix.display(),
+            bin_dir = bin_dir.display(),
+        ))
+        .output()
+        .expect("v1.11 managed bundle handoff must run");
+
+    stop.store(true, Ordering::Release);
+    handle.join().unwrap();
+
+    let stdout = String::from_utf8_lossy(&handoff.stdout);
+    let stderr = String::from_utf8_lossy(&handoff.stderr);
+    assert!(
+        handoff.status.success(),
+        "v1.11 managed bundle handoff failed:\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stdout.contains("managed-handoff:status --json"),
+        "expected exec into new v2 binary with forwarded args, got:\n{stdout}"
+    );
+    assert!(prefix.join("bin/vm-init").is_file());
+    assert!(!prefix
+        .join("bin/vm-init")
+        .symlink_metadata()
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(!prefix.join("app").exists());
+    assert!(!prefix.join("bin/yq").exists());
+    assert!(!bin_dir.join("vm-init-recover-dns").exists());
+    assert!(prefix.join("config/vm-init.yml").is_file());
+    assert!(prefix.join("state/state.env").is_file());
+    assert_eq!(
+        fs::read_link(bin_dir.join("vm-init")).unwrap(),
+        fs::canonicalize(&prefix).unwrap().join("bin/vm-init")
+    );
+    let meta = ManagedMeta::parse(&fs::read_to_string(prefix.join(MANAGED_META_FILE)).unwrap())
+        .expect("v2 managed metadata must parse");
+    assert_eq!(meta.bin_dir, bin_dir);
+    assert!(!meta.no_symlink);
+    assert_eq!(meta.forge_url, base_url);
+    assert_eq!(meta.repo, "owner/repo");
+}
+
+#[test]
+fn legacy_bridge_single_file_upgrades_standalone_bundle_in_place() {
+    let bridge_builder =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/build-legacy-bridge.sh");
+    let tmp = tempdir().unwrap();
+    let dist_dir = tmp.path().join("dist");
+    let build = run_bash(&[
+        bridge_builder.to_str().unwrap(),
+        "--version",
+        "2.1.2",
+        "--output-dir",
+        dist_dir.to_str().unwrap(),
+    ]);
+    assert!(build.status.success());
+
+    let standalone_dir = tmp.path().join("standalone-bin");
+    fs::create_dir_all(&standalone_dir).unwrap();
+    let standalone = standalone_dir.join("vm-init");
+    fs::copy(dist_dir.join("vm-init"), &standalone).unwrap();
+
+    let v2_bin = b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'vm-init 2.1.2'; exit 0; fi\nif [ \"$1\" = \"--help\" ]; then echo 'Usage: vm-init'; exit 0; fi\necho \"standalone-handoff:$*\"\n".to_vec();
+    let v2_sha = format!("{}  vm-init-linux-amd64\n", sha256_hex(&v2_bin));
+
+    let server = Server::http("127.0.0.1:0").expect("bind mock server");
+    let addr = server.server_addr().to_ip().expect("tcp addr");
+    let base_url = format!("http://{addr}");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let bin_for_thread = v2_bin.clone();
+    let sha_for_thread = v2_sha.clone();
+
+    let handle = thread::spawn(move || {
+        while !stop_flag.load(Ordering::Acquire) {
+            let Ok(Some(req)) = server.recv_timeout(std::time::Duration::from_millis(50)) else {
+                continue;
+            };
+            match req.url() {
+                "/owner/repo/releases/download/v2.1.2/vm-init-linux-amd64" => {
+                    let _ = req.respond(Response::new(
+                        StatusCode(200),
+                        vec![],
+                        Cursor::new(bin_for_thread.clone()),
+                        Some(bin_for_thread.len()),
+                        None,
+                    ));
+                }
+                "/owner/repo/releases/download/v2.1.2/vm-init-linux-amd64.sha256" => {
+                    let _ = req.respond(
+                        Response::from_string(sha_for_thread.clone()).with_status_code(200),
+                    );
+                }
+                _ => {
+                    let _ = req.respond(Response::empty(StatusCode(404)));
+                }
+            }
+        }
+    });
+
+    // 1. Missing repo fails cleanly without clobbering the staged bridge.
+    let failed = Command::new("bash")
+        .arg("-euo")
+        .arg("pipefail")
+        .arg("-c")
+        .arg(format!(
+            r#"
+VM_INIT_FORGE_URL="{base_url}"
+VM_INIT_REPO="missing/repo"
+source "{standalone}"
+detect_arch() {{ echo "amd64"; }}
+_legacy_bundle_main "{standalone}" status
+"#,
+            standalone = standalone.display(),
+        ))
+        .output()
+        .expect("failed standalone bridge run must execute");
+    assert!(!failed.status.success());
+    assert_eq!(
+        fs::read(&standalone).unwrap(),
+        fs::read(dist_dir.join("vm-init")).unwrap()
+    );
+
+    // 2. Valid repo atomically replaces the standalone bundle in place and execs into v2.
+    let handoff = Command::new("bash")
+        .arg("-euo")
+        .arg("pipefail")
+        .arg("-c")
+        .arg(format!(
+            r#"
+VM_INIT_FORGE_URL="{base_url}"
+VM_INIT_REPO="owner/repo"
+source "{standalone}"
+detect_arch() {{ echo "amd64"; }}
+_legacy_bundle_main "{standalone}" --list-modules
+"#,
+            standalone = standalone.display(),
+        ))
+        .output()
+        .expect("standalone bridge handoff must run");
+
+    stop.store(true, Ordering::Release);
+    handle.join().unwrap();
+
+    let stdout = String::from_utf8_lossy(&handoff.stdout);
+    let stderr = String::from_utf8_lossy(&handoff.stderr);
+    assert!(
+        handoff.status.success(),
+        "standalone bridge handoff failed:\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stdout.contains("standalone-handoff:--list-modules"),
+        "expected exec into replaced standalone v2 binary, got:\n{stdout}"
+    );
+    assert_eq!(fs::read(&standalone).unwrap(), v2_bin);
+
+    // Ensure no leftover staging files remain in standalone_dir.
+    let entries: Vec<String> = fs::read_dir(&standalone_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["vm-init".to_string()]);
+}

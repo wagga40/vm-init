@@ -143,6 +143,7 @@ jobs:
               cat dist/vm-init-linux-amd64.sha256
               cat dist/vm-init-linux-arm64.sha256
               cat dist/vm-init.tar.gz.sha256
+              cat dist/vm-init.sha256
               echo '```'
             }
           )
@@ -175,7 +176,9 @@ jobs:
             dist/vm-init-linux-arm64 \
             dist/vm-init-linux-arm64.sha256 \
             dist/vm-init.tar.gz \
-            dist/vm-init.tar.gz.sha256; do
+            dist/vm-init.tar.gz.sha256 \
+            dist/vm-init \
+            dist/vm-init.sha256; do
             asset_name=$(basename "$asset_path")
             old_id=$(printf '%s' "$existing_assets" | jq -r --arg n "$asset_name" '.[] | select(.name == $n) | .id' | head -n 1)
             if [[ -n "$old_id" && "$old_id" != "null" ]]; then

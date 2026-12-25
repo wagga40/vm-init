@@ -101,9 +101,10 @@ copy the checkout together with `vendor/` and `.cargo/config.toml`.
 
 Running `sudo vm-init --update` on an existing v1.x installation (or running
 `scripts/install.sh`) upgrades in place:
-- Releases include a small `vm-init.tar.gz` compatibility bridge so v1.11–v1.12
-  installations switch directly to the v2 static binary in one command, and v1.6–v1.10
-  installations finish switching automatically on the next `sudo vm-init` run.
+- Releases include small `vm-init.tar.gz` (tarball) and `vm-init` (single-file bundle)
+  compatibility bridges so v1.11–v1.12 tarball installs switch directly to the v2 static
+  binary in one command, and v1.6–v1.12 single-file bundles (including `/opt/vm-init/app/vm-init`)
+  as well as v1.6–v1.10 flat installs finish switching automatically on the next `sudo vm-init` run.
 - Preserves `/opt/vm-init/{config,state,logs}` and converts two-line `.vm-init-managed`
   metadata to the v2 `key=value` format.
 - Retires legacy `<prefix>/app/`, `<prefix>/.app-previous`, `<prefix>/bin/yq`, and
