@@ -2,10 +2,12 @@ pub mod apt;
 pub mod dns;
 pub mod docker;
 pub mod fail2ban;
+pub mod github_releases;
 pub mod github_tools;
 pub mod kernel;
 pub mod python;
 pub mod recover_dns;
+pub mod shell;
 pub mod ufw;
 pub mod yazi;
 
@@ -410,7 +412,6 @@ impl CmdExec for CtxCmdExec<'_> {
 }
 
 /// Registered modules in canonical execution order.
-/// Task 7 will insert `github_releases` and `shell`.
 pub fn registry() -> Vec<Box<dyn Module>> {
     vec![
         Box::new(apt::AptModule),
@@ -421,7 +422,9 @@ pub fn registry() -> Vec<Box<dyn Module>> {
         Box::new(docker::DockerModule),
         Box::new(python::PythonModule),
         Box::new(github_tools::GithubToolsModule),
+        Box::new(github_releases::GithubReleasesModule),
         Box::new(yazi::YaziModule),
+        Box::new(shell::ShellModule),
     ]
 }
 

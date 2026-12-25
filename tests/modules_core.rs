@@ -287,7 +287,9 @@ fn registry_contains_implemented_modules_in_canonical_order() {
             ModuleId::Docker,
             ModuleId::Python,
             ModuleId::GithubTools,
+            ModuleId::GithubReleases,
             ModuleId::Yazi,
+            ModuleId::Shell,
         ]
     );
 }
