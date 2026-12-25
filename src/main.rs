@@ -1,37 +1,64 @@
 use std::fs;
-use std::io::IsTerminal;
+use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use anyhow::{anyhow, Result};
+use crossbeam_channel::unbounded;
+
 use vm_init::cli::{
-    parse_args, render_help, render_recover_dns_help, Action, RepairTarget, VERSION,
+    parse_args, render_help, render_recover_dns_help, Action, CliArgs, ProgressMode, RepairTarget,
+    ThemeChoice, VERSION,
 };
-use vm_init::layout::{validate_prefix, Layout, DEFAULT_BIN_DIR, DEFAULT_PREFIX};
+use vm_init::config::accounts::{resolve_accounts, AccountSelection, TargetAccount};
+use vm_init::config::{
+    default_yaml, load_and_validate, validate_forge_url, Config, ModuleId, VALID_THEMES,
+};
+use vm_init::forge::ForgeClient;
+use vm_init::layout::{
+    migrate_legacy_layout, select_config, validate_prefix, ConfigOrigin, Layout, DEFAULT_BIN_DIR,
+    DEFAULT_PREFIX,
+};
 use vm_init::modules::recover_dns::{recover_dns, RecoverDnsArgs};
 use vm_init::modules::ufw::{confirm_firewall, detect_ssh_connection, internal_ufw_rollback};
-use vm_init::runtime::{Cancellation, EnvConfig, FileLock, RealSystem, Redactor};
+use vm_init::modules::ModuleFlags;
+use vm_init::orchestrator::{
+    apply_setup_choices, generate_run_id, load_failed_run, load_passwd_entries, run_list_modules,
+    run_plain_setup_wizard, run_prepare, run_write_default_config, Orchestrator, RunMode,
+    SetupWizardOutcome, SetupWizardRequest, StdinPrompt,
+};
+use vm_init::output::{
+    detect_color, detect_unicode, EventDispatcher, EventSink, JsonStatusSink, LogFileSink,
+    PlainSink, PlainSinkOptions, RetryContext,
+};
+use vm_init::runtime::{check_os_release, Cancellation, EnvConfig, FileLock, RealSystem, Redactor};
+use vm_init::state::StateStore;
+use vm_init::update::{
+    check_passive_notice, install_self_if_standalone, resolve_forge_and_repo, run_update,
+    UpdateAction as RuntimeUpdateAction,
+};
 
-fn detect_color() -> bool {
-    if std::env::var_os("VM_INIT_FORCE_COLOR").is_some_and(|v| v == "1") {
-        return true;
-    }
-    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-    let vm_no_color = std::env::var_os("VM_INIT_NO_COLOR").is_some_and(|v| v == "1");
-    !no_color && !vm_no_color && std::io::stdout().is_terminal()
-}
+const PASSWD_PATH: &str = "/etc/passwd";
+const OS_RELEASE_PATH: &str = "/etc/os-release";
 
-fn detect_unicode() -> bool {
-    for key in ["LC_ALL", "LC_CTYPE", "LANG"] {
-        if let Some(val) = std::env::var_os(key) {
-            let lower = val.to_string_lossy().to_ascii_lowercase();
-            if lower.contains("utf-8") || lower.contains("utf8") {
-                return true;
-            }
-        }
-    }
-    false
+/// Predicate ready for Task 9 to plug in the `ratatui` full-screen TUI.
+#[allow(dead_code)]
+fn should_launch_tui(args: &CliArgs, is_stdin_tty: bool, is_stdout_tty: bool) -> bool {
+    is_stdin_tty
+        && is_stdout_tty
+        && args.progress == ProgressMode::Auto
+        && !args.json
+        && !args.yes
+        && matches!(
+            args.action,
+            Action::Apply
+                | Action::Setup
+                | Action::Plan
+                | Action::Status
+                | Action::Repair(RepairTarget::Failed)
+        )
 }
 
 fn is_root() -> bool {
@@ -39,12 +66,12 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-fn resolve_layout_from_env() -> Result<Layout, String> {
+fn resolve_layout_from_env() -> Result<Layout> {
     let prefix = std::env::var_os("VM_INIT_PREFIX")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_PREFIX));
-    validate_prefix(&prefix).map_err(|e| e.to_string())?;
+    validate_prefix(&prefix)?;
     let bin_dir = std::env::var_os("VM_INIT_BIN_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -53,56 +80,109 @@ fn resolve_layout_from_env() -> Result<Layout, String> {
     Ok(Layout::new(prefix, bin_dir, no_symlink, None))
 }
 
-fn build_real_system(verbose: bool) -> Result<RealSystem, String> {
-    let env = EnvConfig::from_env_and_validate().map_err(|e| e.to_string())?;
-    Ok(RealSystem::new(env, Cancellation::new(), Redactor::from_env()).with_verbose(verbose))
+fn resolve_forge_override(args: &CliArgs) -> Result<Option<(String, String)>> {
+    let cli = args.forge_url.as_deref().filter(|s| !s.is_empty());
+    let env_url = std::env::var("VM_INIT_FORGE_URL")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let env_repo = std::env::var("VM_INIT_REPO").ok().filter(|s| !s.is_empty());
+    let chosen_url = cli.or(env_url.as_deref());
+    if let Some(url) = chosen_url {
+        validate_forge_url(url).map_err(|msg| anyhow!(msg))?;
+        let repo = env_repo.unwrap_or_else(|| vm_init::layout::DEFAULT_REPO.to_string());
+        return Ok(Some((url.to_string(), repo)));
+    }
+    Ok(None)
+}
+
+fn resolve_theme(args: &CliArgs, config: Option<&Config>) -> Result<ThemeChoice> {
+    if let Some(theme) = args.theme {
+        return Ok(theme);
+    }
+    if let Ok(raw) = std::env::var("VM_INIT_THEME") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return match trimmed {
+                "midnight" => Ok(ThemeChoice::Midnight),
+                "catppuccin" => Ok(ThemeChoice::Catppuccin),
+                "nord" => Ok(ThemeChoice::Nord),
+                "ansi" => Ok(ThemeChoice::Ansi),
+                _ => Err(anyhow!(
+                    "VM_INIT_THEME must be one of: {}",
+                    VALID_THEMES.join(", ")
+                )),
+            };
+        }
+    }
+    if let Some(theme_str) = config.and_then(|c| c.ui.theme.as_deref()) {
+        return match theme_str {
+            "midnight" => Ok(ThemeChoice::Midnight),
+            "catppuccin" => Ok(ThemeChoice::Catppuccin),
+            "nord" => Ok(ThemeChoice::Nord),
+            "ansi" => Ok(ThemeChoice::Ansi),
+            _ => Err(anyhow!(
+                "ui.theme must be one of: {}",
+                VALID_THEMES.join(", ")
+            )),
+        };
+    }
+    Ok(ThemeChoice::Midnight)
+}
+
+fn effective_progress(args: &CliArgs, env: &EnvConfig) -> ProgressMode {
+    if args.progress != ProgressMode::Auto {
+        args.progress
+    } else {
+        env.progress
+    }
+}
+
+fn current_executable_name() -> String {
+    std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "vm-init".to_string())
+}
+
+fn build_real_system(env: EnvConfig, cancel: Cancellation, verbose: bool) -> RealSystem {
+    RealSystem::new(env, cancel, Redactor::from_env()).with_verbose(verbose)
 }
 
 fn main() -> ExitCode {
-    let args = match parse_args(std::env::args_os()) {
-        Ok(args) => args,
+    match try_main() {
+        Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(err) => {
             eprintln!("{err}");
-            return ExitCode::from(1);
+            ExitCode::from(1)
         }
-    };
+    }
+}
 
-    let use_color = detect_color();
+fn try_main() -> Result<i32> {
+    let args = parse_args(std::env::args_os())?;
+    let use_color = detect_color(io::stdout().is_terminal());
     let use_unicode = detect_unicode();
 
     match args.action {
         Action::Help { repair_dns: true } => {
             print!("{}", render_recover_dns_help(use_color));
-            ExitCode::SUCCESS
+            Ok(0)
         }
         Action::Help { repair_dns: false } => {
             print!("{}", render_help(use_color, use_unicode));
-            ExitCode::SUCCESS
+            Ok(0)
         }
         Action::Version => {
             println!("vm-init {VERSION}");
-            ExitCode::SUCCESS
+            Ok(0)
         }
-        Action::InternalWriteUserFile(dest) => {
-            match vm_init::runtime::user_exec::internal_write_user_file(
-                &dest,
-                std::io::stdin().lock(),
-            ) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(err) => {
-                    eprintln!("{err}");
-                    ExitCode::from(1)
-                }
-            }
+        Action::InternalWriteUserFile(ref dest) => {
+            vm_init::runtime::user_exec::internal_write_user_file(dest, io::stdin().lock())?;
+            Ok(0)
         }
-        Action::InternalUfwRollback(snapshot) => {
-            let layout = match resolve_layout_from_env() {
-                Ok(l) => l,
-                Err(err) => {
-                    eprintln!("{err}");
-                    return ExitCode::from(1);
-                }
-            };
+        Action::InternalUfwRollback(ref snapshot) => {
+            let env = EnvConfig::from_env_and_validate()?;
+            let layout = resolve_layout_from_env()?;
             let state_dir = if std::env::var_os("VM_INIT_PREFIX").is_some_and(|v| !v.is_empty()) {
                 layout.state_dir
             } else {
@@ -111,108 +191,584 @@ fn main() -> ExitCode {
                     .map(PathBuf::from)
                     .unwrap_or(layout.state_dir)
             };
-            let runner = match build_real_system(args.verbose) {
-                Ok(r) => r,
-                Err(err) => {
-                    eprintln!("{err}");
-                    return ExitCode::from(1);
-                }
-            };
-            match internal_ufw_rollback(&state_dir, &snapshot, &runner, Duration::from_secs(60)) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(err) => {
-                    eprintln!("{err}");
-                    ExitCode::from(1)
-                }
-            }
+            let runner = build_real_system(env, Cancellation::new(), args.verbose);
+            internal_ufw_rollback(&state_dir, snapshot, &runner, Duration::from_secs(60))?;
+            Ok(0)
         }
         Action::ConfirmFirewall => {
             if !is_root() {
-                eprintln!("Run this command as root (sudo vm-init confirm-firewall)");
-                return ExitCode::from(1);
+                return Err(anyhow!(
+                    "Run this command as root (sudo vm-init confirm-firewall)"
+                ));
             }
-            let layout = match resolve_layout_from_env() {
-                Ok(l) => l,
-                Err(err) => {
-                    eprintln!("{err}");
-                    return ExitCode::from(1);
-                }
-            };
-            let runner = match build_real_system(args.verbose) {
-                Ok(r) => r,
-                Err(err) => {
-                    eprintln!("{err}");
-                    return ExitCode::from(1);
-                }
-            };
+            let env = EnvConfig::from_env_and_validate()?;
+            let layout = resolve_layout_from_env()?;
+            let runner = build_real_system(env, Cancellation::new(), args.verbose);
             let ssh_conn = detect_ssh_connection();
-            match confirm_firewall(&layout.state_dir, &runner, ssh_conn.as_deref(), None) {
-                Ok(()) => {
-                    println!("Firewall changes kept.");
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("{err}");
-                    ExitCode::from(1)
-                }
-            }
+            confirm_firewall(&layout.state_dir, &runner, ssh_conn.as_deref(), None)?;
+            println!("Firewall changes kept.");
+            Ok(0)
         }
         Action::Repair(RepairTarget::Dns) => {
             if !is_root() {
-                eprintln!("Run as root: sudo vm-init repair dns");
-                return ExitCode::from(1);
+                return Err(anyhow!("Run as root: sudo vm-init repair dns"));
             }
-            let layout = match resolve_layout_from_env() {
-                Ok(l) => l,
-                Err(err) => {
-                    eprintln!("{err}");
-                    return ExitCode::from(1);
-                }
-            };
-            if let Err(err) = fs::create_dir_all(&layout.state_dir) {
-                eprintln!("{err}");
-                return ExitCode::from(1);
-            }
-            if let Err(err) =
-                fs::set_permissions(&layout.state_dir, fs::Permissions::from_mode(0o700))
-            {
-                eprintln!("{err}");
-                return ExitCode::from(1);
-            }
-            let _run_lock = match FileLock::try_acquire(&layout.state_dir.join("run.lock")) {
-                Ok(guard) => guard,
-                Err(err) => {
-                    eprintln!("{err}");
-                    return ExitCode::from(1);
-                }
-            };
-            let runner = match build_real_system(args.verbose) {
-                Ok(r) => r,
-                Err(err) => {
-                    eprintln!("{err}");
-                    return ExitCode::from(1);
-                }
-            };
+            let env = EnvConfig::from_env_and_validate()?;
+            let layout = resolve_layout_from_env()?;
+            fs::create_dir_all(&layout.state_dir)?;
+            fs::set_permissions(&layout.state_dir, fs::Permissions::from_mode(0o700))?;
+            let _run_lock = FileLock::try_acquire(&layout.state_dir.join("run.lock"))?;
+            let runner = build_real_system(env, Cancellation::new(), args.verbose);
             let recover_args = RecoverDnsArgs {
                 iface: args.iface,
                 with_fallback: args.with_fallback,
                 fallback: args.fallback,
             };
-            match recover_dns(&layout.state_dir, &runner, &recover_args, None, None) {
-                Ok(()) => {
-                    println!("DNS recovery complete.");
-                    println!("Set dns.enabled: false before applying this configuration again.");
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("{err}");
-                    ExitCode::from(1)
-                }
-            }
+            recover_dns(&layout.state_dir, &runner, &recover_args, None, None)?;
+            println!("DNS recovery complete.");
+            println!("Set dns.enabled: false before applying this configuration again.");
+            Ok(0)
         }
-        other => {
-            eprintln!("Action not yet implemented: {other:?}");
-            ExitCode::from(1)
+        Action::Prepare => {
+            run_prepare(&mut io::stdout())?;
+            Ok(0)
+        }
+        Action::WriteDefaultConfig => {
+            let cwd = std::env::current_dir()?;
+            run_write_default_config(&cwd, &mut io::stdout())?;
+            Ok(0)
+        }
+        Action::ListModules => {
+            let layout = resolve_layout_from_env()?;
+            let cwd = std::env::current_dir()?;
+            let selected = select_config(&layout, args.config_path.as_deref(), &cwd)?;
+            let (cfg, label) = match selected.path {
+                Some(ref path) => {
+                    let yaml = fs::read_to_string(path)?;
+                    (
+                        load_and_validate(&yaml)?,
+                        path.to_string_lossy().into_owned(),
+                    )
+                }
+                None => (
+                    load_and_validate(default_yaml())?,
+                    selected.origin.as_str().to_string(),
+                ),
+            };
+            run_list_modules(
+                &cfg,
+                &label,
+                &args.only,
+                &args.skip,
+                &mut io::stdout(),
+                use_color,
+            )?;
+            Ok(0)
+        }
+        Action::Update(ref update_action) => {
+            let env = EnvConfig::from_env_and_validate()?;
+            let layout = resolve_layout_from_env()?;
+            let cancel = Cancellation::new();
+            let _signals = cancel.register_signals()?;
+            let (tx, rx) = unbounded();
+            let plain = PlainSink::new(
+                Box::new(io::stdout()),
+                PlainSinkOptions {
+                    use_color,
+                    use_unicode,
+                    progress: effective_progress(&args, &env),
+                    verbose: args.verbose,
+                    mode: RunMode::Apply,
+                },
+            );
+            let handle = EventDispatcher::new(vec![Box::new(plain)]).spawn(rx);
+            let forge = ForgeClient::new(env, cancel.clone(), Redactor::from_env()).with_events(tx);
+            let forge_override = resolve_forge_override(&args)?;
+            let forge_ref = forge_override
+                .as_ref()
+                .map(|(u, r)| (u.as_str(), r.as_str()));
+            let exe = std::env::current_exe()?;
+            let res = run_update(
+                &layout,
+                &forge,
+                RuntimeUpdateAction::from(update_action.clone()),
+                &exe,
+                VERSION,
+                forge_ref,
+            );
+            drop(forge);
+            let _ = handle.join();
+            res?;
+            Ok(cancel.exit_code().unwrap_or(0))
+        }
+        Action::Plan => run_readonly_command(&args, RunMode::Plan),
+        Action::Status => run_readonly_command(&args, RunMode::Status),
+        Action::Apply | Action::Setup | Action::Repair(RepairTarget::Failed) => {
+            run_apply_command(&args)
         }
     }
+}
+
+fn load_config_and_origin(
+    layout: &Layout,
+    explicit: Option<&Path>,
+) -> Result<(Config, Option<PathBuf>, ConfigOrigin, String)> {
+    let cwd = std::env::current_dir()?;
+    let selected = select_config(layout, explicit, &cwd)?;
+    match selected.path {
+        Some(path) => {
+            let yaml = fs::read_to_string(&path)?;
+            let cfg = load_and_validate(&yaml)?;
+            Ok((cfg, Some(path), selected.origin, yaml))
+        }
+        None => {
+            let yaml = default_yaml().to_string();
+            let cfg = load_and_validate(&yaml)?;
+            Ok((cfg, None, selected.origin, yaml))
+        }
+    }
+}
+
+fn maybe_resolve_users(
+    args: &CliArgs,
+    cfg: &Config,
+    only: &[ModuleId],
+    skip: &[ModuleId],
+) -> Result<Vec<TargetAccount>> {
+    let is_excluded =
+        |id: ModuleId| (!only.is_empty() && !only.contains(&id)) || skip.contains(&id);
+    let needs_users = (!is_excluded(ModuleId::Shell) && cfg.shell.enabled)
+        || (!is_excluded(ModuleId::Docker) && cfg.docker.enabled);
+    if !needs_users {
+        return Ok(Vec::new());
+    }
+    let passwd = load_passwd_entries(Path::new(PASSWD_PATH))?;
+    let sudo_user = std::env::var("SUDO_USER").ok();
+    let current_user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
+    let users = resolve_accounts(
+        &AccountSelection {
+            all_users: args.all_users,
+            cli_users: args.users.clone(),
+            config_users: cfg.users.clone(),
+        },
+        &passwd,
+        sudo_user.as_deref(),
+        &current_user,
+    )?;
+    Ok(users)
+}
+
+fn open_log_sink(
+    args: &CliArgs,
+    layout: &Layout,
+    run_id: &str,
+    mode: RunMode,
+    protected: &[PathBuf],
+) -> Option<LogFileSink> {
+    if args.no_log || mode == RunMode::Plan || (mode == RunMode::Status && args.log_file.is_none())
+    {
+        return None;
+    }
+    let redactor = Redactor::from_env();
+    let result = match args.log_file {
+        Some(ref explicit) => LogFileSink::create(explicit, redactor, protected),
+        None => {
+            let default_path = layout.log_dir.join(format!("vm-init-{run_id}.log"));
+            LogFileSink::create_in_private_dir(&default_path, redactor, protected)
+        }
+    };
+    match result {
+        Ok(sink) => Some(sink),
+        Err(err) => {
+            eprintln!("Warning: cannot write log file ({err}). Continuing without a log.");
+            None
+        }
+    }
+}
+
+fn print_passive_update_notice(
+    layout: &Layout,
+    forge: &ForgeClient,
+    forge_override: Option<(&str, &str)>,
+    out: &mut impl Write,
+) {
+    if let Some(notice) = check_passive_notice(layout, forge, VERSION, forge_override) {
+        let _ = writeln!(
+            out,
+            "  Update available: {} -> {} (run: sudo vm-init update)",
+            notice.current_version, notice.latest_version
+        );
+    }
+}
+
+fn run_readonly_command(args: &CliArgs, mode: RunMode) -> Result<i32> {
+    let env = EnvConfig::from_env_and_validate()?;
+    let layout = resolve_layout_from_env()?;
+    let cancel = Cancellation::new();
+    let _signals = cancel.register_signals()?;
+    let run_id = generate_run_id();
+    let (mut cfg, cfg_path, origin, _) =
+        load_config_and_origin(&layout, args.config_path.as_deref())?;
+    let _theme = resolve_theme(args, Some(&cfg))?;
+
+    if args.setup && mode == RunMode::Plan {
+        let is_template = origin == ConfigOrigin::EmbeddedDefault;
+        let user_names = if !args.users.is_empty() {
+            args.users.clone()
+        } else {
+            cfg.users.clone()
+        };
+        cfg = apply_setup_choices(&cfg, is_template, &user_names, &args.features)?;
+    }
+
+    let target_users = maybe_resolve_users(args, &cfg, &args.only, &args.skip)?;
+    let forge_override = resolve_forge_override(args)?;
+    let forge_ref = forge_override
+        .as_ref()
+        .map(|(u, r)| (u.as_str(), r.as_str()));
+
+    let use_color = detect_color(io::stdout().is_terminal());
+    let use_unicode = detect_unicode();
+    let progress = effective_progress(args, &env);
+    let _ = should_launch_tui(args, io::stdin().is_terminal(), io::stdout().is_terminal());
+
+    let mut protected = vec![layout.state_file.clone()];
+    if let Some(ref p) = cfg_path {
+        protected.push(p.clone());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        protected.push(exe);
+    }
+    let log_sink = open_log_sink(args, &layout, &run_id, mode, &protected);
+    let log_path = log_sink.as_ref().map(|s| s.path().to_path_buf());
+
+    let (tx, rx) = unbounded();
+    let forge = ForgeClient::new(env.clone(), cancel.clone(), Redactor::from_env());
+    let mut sinks: Vec<Box<dyn EventSink>> = Vec::new();
+    if args.json {
+        sinks.push(Box::new(JsonStatusSink::new(
+            Box::new(io::sink()),
+            Box::new(io::stderr()),
+        )));
+    } else {
+        let mut plain = PlainSink::new(
+            Box::new(io::stdout()),
+            PlainSinkOptions {
+                use_color,
+                use_unicode,
+                progress,
+                verbose: args.verbose,
+                mode,
+            },
+        );
+        plain.print_banner(VERSION);
+        print_passive_update_notice(&layout, &forge, forge_ref, &mut io::stdout());
+        sinks.push(Box::new(plain));
+    }
+    if let Some(log) = log_sink {
+        sinks.push(Box::new(log));
+    }
+    let handle = EventDispatcher::new(sinks).spawn(rx);
+
+    let runner =
+        build_real_system(env.clone(), cancel.clone(), args.verbose).with_events(tx.clone());
+    let forge = forge.with_events(tx.clone());
+
+    let mut orch = Orchestrator::new(
+        &runner,
+        Some(&forge),
+        layout,
+        cfg,
+        target_users.clone(),
+        ModuleFlags {
+            force: args.force,
+            no_upgrade: args.no_upgrade,
+            restore_config: args.restore_config,
+            dry_run: mode == RunMode::Plan,
+            verify: mode == RunMode::Status,
+            verbose: args.verbose,
+        },
+        args.only.clone(),
+        args.skip.clone(),
+        args.fail_fast,
+        cancel.clone(),
+    )
+    .with_events(tx)
+    .with_run_id(run_id)
+    .with_config_path(cfg_path.clone())
+    .with_config_origin(origin.as_str())
+    .with_executable(current_executable_name())
+    .with_env_config(env);
+
+    let summary = match mode {
+        RunMode::Plan => orch.run_plan(),
+        RunMode::Status => orch.run_status(),
+        RunMode::Apply => unreachable!("readonly handler"),
+    };
+    drop(orch);
+    drop(runner);
+    drop(forge);
+    let _ = handle.join();
+    let summary = summary?;
+
+    if args.json {
+        JsonStatusSink::emit_status_json(&mut io::stdout(), &summary.status_json)?;
+    } else {
+        let mut plain = PlainSink::new(
+            Box::new(io::stdout()),
+            PlainSinkOptions {
+                use_color,
+                use_unicode,
+                progress,
+                verbose: args.verbose,
+                mode,
+            },
+        );
+        plain.render_summary(
+            &summary,
+            log_path.as_deref(),
+            &RetryContext {
+                executable: current_executable_name(),
+                config_path: cfg_path,
+                target_users: target_users.iter().map(|u| u.name.clone()).collect(),
+                force: args.force,
+                restore_config: args.restore_config,
+                no_upgrade: args.no_upgrade,
+                verbose: args.verbose,
+            },
+        );
+    }
+
+    Ok(summary.exit_code)
+}
+
+fn run_apply_command(args: &CliArgs) -> Result<i32> {
+    let env = EnvConfig::from_env_and_validate()?;
+    let mut layout = resolve_layout_from_env()?;
+    let cancel = Cancellation::new();
+    let _signals = cancel.register_signals()?;
+    let run_id = generate_run_id();
+
+    if !is_root() {
+        return Err(anyhow!("Run this command as root (sudo vm-init)"));
+    }
+    check_os_release(Path::new(OS_RELEASE_PATH))?;
+
+    // Handle `repair failed` config & flags restoration before acquiring run lock.
+    let mut effective_only = args.only.clone();
+    let mut effective_force = args.force;
+    let mut effective_restore = args.restore_config;
+    let mut effective_no_upgrade = args.no_upgrade;
+    let mut explicit_cfg = args.config_path.clone();
+    if args.action == Action::Repair(RepairTarget::Failed) {
+        let state = StateStore::open(layout.state_file.clone());
+        let failed = load_failed_run(&state, args.restore_config)?;
+        explicit_cfg = Some(failed.config_path);
+        effective_only = failed.failed_modules;
+        effective_force = failed.force;
+        effective_restore = failed.restore_config;
+        effective_no_upgrade = failed.no_upgrade;
+    }
+
+    // Acquire lock safely before migration; replace lock if migration moves state_dir.
+    if !layout.state_dir.exists() {
+        fs::create_dir_all(&layout.state_dir)?;
+        fs::set_permissions(&layout.state_dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let mut _run_lock = FileLock::try_acquire(&layout.state_dir.join("run.lock"))?;
+    let migration = migrate_legacy_layout(&mut layout)?;
+    if let Some(new_lock) = migration.new_run_lock {
+        _run_lock = FileLock::from_file(new_lock)?;
+    }
+
+    let (mut cfg, mut cfg_path, mut origin, _) =
+        load_config_and_origin(&layout, explicit_cfg.as_deref())?;
+    let _theme = resolve_theme(args, Some(&cfg))?;
+    let needs_setup = args.setup
+        || args.action == Action::Setup
+        || (args.action == Action::Apply
+            && explicit_cfg.is_none()
+            && origin == ConfigOrigin::EmbeddedDefault);
+
+    let forge_override = resolve_forge_override(args)?;
+    let forge_ref = forge_override
+        .as_ref()
+        .map(|(u, r)| (u.as_str(), r.as_str()));
+    if let Ok((forge_url, repo)) = resolve_forge_and_repo(&layout, forge_ref) {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = install_self_if_standalone(&layout, &exe, &forge_url, &repo, VERSION, &cancel)?;
+        }
+    }
+
+    let mut target_users: Option<Vec<TargetAccount>> = None;
+    let is_stdin_tty = io::stdin().is_terminal();
+    let is_stdout_tty = io::stdout().is_terminal();
+    let _ = should_launch_tui(args, is_stdin_tty, is_stdout_tty);
+
+    if needs_setup {
+        if !args.yes && !is_stdin_tty {
+            return Err(anyhow!(
+                "First-run configuration needs a terminal. For automation use: sudo vm-init --yes --user root --features shell"
+            ));
+        }
+        let passwd = load_passwd_entries(Path::new(PASSWD_PATH))?;
+        let default_users = if args.all_users {
+            resolve_accounts(
+                &AccountSelection {
+                    all_users: true,
+                    cli_users: Vec::new(),
+                    config_users: Vec::new(),
+                },
+                &passwd,
+                None,
+                "",
+            )?
+            .into_iter()
+            .map(|u| u.name)
+            .collect()
+        } else {
+            args.users.clone()
+        };
+        let dest_path = explicit_cfg
+            .clone()
+            .unwrap_or_else(|| layout.config_dir.join("vm-init.yml"));
+        let is_template = origin == ConfigOrigin::EmbeddedDefault;
+        let mut reader = StdinPrompt;
+        let mut stdout = io::stdout();
+        let outcome = run_plain_setup_wizard(
+            &SetupWizardRequest {
+                base_config: &cfg,
+                is_template,
+                dest_path: &dest_path,
+                passwd_entries: &passwd,
+                default_users,
+                initial_features: args.features.clone(),
+                yes: args.yes,
+                run_id: &run_id,
+                timeout: env.prompt_timeout,
+                only: &effective_only,
+                skip: &args.skip,
+                force: effective_force,
+                no_upgrade: effective_no_upgrade,
+            },
+            &mut reader,
+            &mut stdout,
+        )?;
+        match outcome {
+            SetupWizardOutcome::Confirmed {
+                config,
+                users,
+                saved_path,
+                ..
+            } => {
+                cfg = *config;
+                cfg_path = Some(saved_path);
+                origin = ConfigOrigin::SavedConfiguration;
+                target_users = Some(users);
+            }
+            SetupWizardOutcome::Cancelled | SetupWizardOutcome::TimedOut => return Ok(0),
+        }
+    }
+
+    let resolved_users = match target_users {
+        Some(users) => users,
+        None => maybe_resolve_users(args, &cfg, &effective_only, &args.skip)?,
+    };
+
+    let use_color = detect_color(is_stdout_tty);
+    let use_unicode = detect_unicode();
+    let progress = effective_progress(args, &env);
+
+    let mut protected = vec![layout.state_file.clone()];
+    if let Some(ref p) = cfg_path {
+        protected.push(p.clone());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        protected.push(exe);
+    }
+    let log_sink = open_log_sink(args, &layout, &run_id, RunMode::Apply, &protected);
+    let log_path = log_sink.as_ref().map(|s| s.path().to_path_buf());
+
+    let (tx, rx) = unbounded();
+    let mut plain = PlainSink::new(
+        Box::new(io::stdout()),
+        PlainSinkOptions {
+            use_color,
+            use_unicode,
+            progress,
+            verbose: args.verbose,
+            mode: RunMode::Apply,
+        },
+    );
+    plain.print_banner(VERSION);
+    let forge = ForgeClient::new(env.clone(), cancel.clone(), Redactor::from_env());
+    print_passive_update_notice(&layout, &forge, forge_ref, &mut io::stdout());
+    let mut sinks: Vec<Box<dyn EventSink>> = vec![Box::new(plain)];
+    if let Some(log) = log_sink {
+        sinks.push(Box::new(log));
+    }
+    let handle = EventDispatcher::new(sinks).spawn(rx);
+
+    let runner =
+        build_real_system(env.clone(), cancel.clone(), args.verbose).with_events(tx.clone());
+    let forge = forge.with_events(tx.clone());
+
+    let mut orch = Orchestrator::new(
+        &runner,
+        Some(&forge),
+        layout,
+        cfg,
+        resolved_users.clone(),
+        ModuleFlags {
+            force: effective_force,
+            no_upgrade: effective_no_upgrade,
+            restore_config: effective_restore,
+            dry_run: false,
+            verify: false,
+            verbose: args.verbose,
+        },
+        effective_only,
+        args.skip.clone(),
+        args.fail_fast,
+        cancel.clone(),
+    )
+    .with_events(tx)
+    .with_run_id(run_id)
+    .with_config_path(cfg_path.clone())
+    .with_config_origin(origin.as_str())
+    .with_executable(current_executable_name())
+    .with_env_config(env);
+
+    let summary = orch.run_apply();
+    drop(orch);
+    drop(runner);
+    drop(forge);
+    let _ = handle.join();
+    let summary = summary?;
+
+    let mut plain = PlainSink::new(
+        Box::new(io::stdout()),
+        PlainSinkOptions {
+            use_color,
+            use_unicode,
+            progress,
+            verbose: args.verbose,
+            mode: RunMode::Apply,
+        },
+    );
+    plain.render_summary(
+        &summary,
+        log_path.as_deref(),
+        &RetryContext {
+            executable: current_executable_name(),
+            config_path: cfg_path,
+            target_users: resolved_users.iter().map(|u| u.name.clone()).collect(),
+            force: effective_force,
+            restore_config: effective_restore,
+            no_upgrade: effective_no_upgrade,
+            verbose: args.verbose,
+        },
+    );
+
+    Ok(summary.exit_code)
 }

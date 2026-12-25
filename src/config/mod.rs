@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod editor;
 
 use std::collections::BTreeMap;
 use std::fmt;

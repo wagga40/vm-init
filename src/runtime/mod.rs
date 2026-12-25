@@ -118,6 +118,10 @@ pub trait CommandRunner: CmdExec {
     ) -> Result<CmdOutput, RuntimeError>;
     fn dpkg_arch(&self) -> Result<String, RuntimeError>;
     fn as_cmd_exec(&self) -> &dyn CmdExec;
+    fn is_apt_blocked(&self) -> bool {
+        false
+    }
+    fn set_current_module(&self, _module: Option<ModuleId>) {}
 }
 
 /// Production [`CommandRunner`] backed by process-group supervision, POSIX APT locking,
@@ -468,6 +472,14 @@ impl CommandRunner for RealSystem {
 
     fn as_cmd_exec(&self) -> &dyn CmdExec {
         self
+    }
+
+    fn is_apt_blocked(&self) -> bool {
+        RealSystem::is_apt_blocked(self)
+    }
+
+    fn set_current_module(&self, module: Option<ModuleId>) {
+        RealSystem::set_current_module(self, module);
     }
 }
 

@@ -4,6 +4,8 @@ pub mod events;
 pub mod forge;
 pub mod layout;
 pub mod modules;
+pub mod orchestrator;
+pub mod output;
 pub mod reconcile;
 pub mod runtime;
 pub mod state;
