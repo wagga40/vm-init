@@ -12,10 +12,10 @@ use thiserror::Error;
 
 use crate::cli::VERSION;
 use crate::config::accounts::{resolve_accounts, AccountSelection, TargetAccount};
-use crate::config::{default_yaml, Config, ConfigError, ModuleId};
+use crate::config::{default_yaml, validate_forge_url, Config, ConfigError, ModuleId};
 use crate::events::{AppEvent, LogLevel, NoteKind};
 use crate::forge::ForgeClient;
-use crate::layout::{write_atomic_file, Layout, LayoutError};
+use crate::layout::{write_atomic_file, Layout, LayoutError, ManagedMeta, DEFAULT_REPO};
 use crate::modules::ufw::detect_ssh_connection;
 use crate::modules::{
     blocked_reason, registry, Module, ModuleCtx, ModuleFlags, ModuleOutcome, NoteRecord, ToolTally,
@@ -29,6 +29,8 @@ use crate::state::{FailedRun, StateError, StateStore};
 pub enum OrchestratorError {
     #[error("{0} already exists — remove or back up first")]
     ConfigExists(PathBuf),
+    #[error("{0}")]
+    InvalidForgeUrl(String),
     #[error(transparent)]
     Config(#[from] ConfigError),
     #[error(transparent)]
@@ -170,30 +172,33 @@ impl<F: AsRawFd + Read> PromptReader for FdPrompt<F> {
     }
 }
 
-/// Standard input prompt reader enforcing `VM_INIT_PROMPT_TIMEOUT` via `poll(2)`.
-pub struct StdinPrompt;
+/// Standard input prompt reader enforcing `VM_INIT_PROMPT_TIMEOUT` via `poll(2)`
+/// while keeping a persistent buffered reader so pasted/piped multi-line input never stalls.
+pub struct StdinPrompt {
+    inner: FdPrompt<io::Stdin>,
+}
+
+impl Default for StdinPrompt {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StdinPrompt {
+    pub fn new() -> Self {
+        Self {
+            inner: FdPrompt::new(io::stdin()),
+        }
+    }
+}
 
 impl PromptReader for StdinPrompt {
     fn read_line_with_timeout(
         &mut self,
-        _prompt: &str,
+        prompt: &str,
         timeout: Duration,
     ) -> io::Result<PromptInput> {
-        if !poll_readable(libc::STDIN_FILENO, timeout)? {
-            return Ok(PromptInput::TimedOut);
-        }
-        let mut line = String::new();
-        let n = io::stdin().lock().read_line(&mut line)?;
-        if n == 0 {
-            return Ok(PromptInput::Eof);
-        }
-        if line.ends_with('\n') {
-            line.pop();
-            if line.ends_with('\r') {
-                line.pop();
-            }
-        }
-        Ok(PromptInput::Line(line))
+        self.inner.read_line_with_timeout(prompt, timeout)
     }
 }
 
@@ -565,9 +570,18 @@ impl<'a> Orchestrator<'a> {
                 cancel_code = Some(code);
             }
 
+            let cfg_summary = reconciler.module_summary(id);
             let (status, mut detail) = match &apply_res {
                 Ok(ModuleOutcome::Failed) => (ModuleStatus::Failed, "failed".to_string()),
-                Ok(outcome) => classify_module_result(id, true, *outcome, &mod_notes, "", "failed"),
+                Ok(outcome) => classify_module_result(
+                    id,
+                    true,
+                    *outcome,
+                    &mod_notes,
+                    &cfg_summary.configuration_state,
+                    "",
+                    "failed",
+                ),
                 Err(err) => {
                     let msg = err.to_string();
                     self.emit_log(Some(id), LogLevel::Fail, msg.clone());
@@ -575,7 +589,6 @@ impl<'a> Orchestrator<'a> {
                 }
             };
 
-            let cfg_summary = reconciler.module_summary(id);
             if status == ModuleStatus::Ok && cfg_summary.configuration_state == "in_sync" {
                 detail = if cfg_summary.changed {
                     "changed; verified".to_string()
@@ -646,7 +659,7 @@ impl<'a> Orchestrator<'a> {
             &self.run_id,
             &self.state,
             &mut records,
-            &notes,
+            &mut notes,
         );
 
         let failed_modules: Vec<ModuleId> = records
@@ -703,6 +716,19 @@ impl<'a> Orchestrator<'a> {
         let modules = self.take_modules();
         let mut reconciler = self.build_reconciler(true, false);
 
+        if let Some(code) = self.cancel.exit_code() {
+            return Ok(self.finish_cancelled(
+                RunMode::Plan,
+                &config_sha256,
+                Vec::new(),
+                Vec::new(),
+                ToolTally::default(),
+                &reconciler,
+                start,
+                code,
+            ));
+        }
+
         self.emit(AppEvent::PhaseChanged {
             phase: "plan".to_string(),
         });
@@ -720,6 +746,7 @@ impl<'a> Orchestrator<'a> {
         let mut notes = Vec::new();
         let mut flags = self.flags;
         flags.dry_run = true;
+        let mut cancel_code: Option<i32> = None;
 
         for module in &modules {
             let id = module.id();
@@ -727,6 +754,28 @@ impl<'a> Orchestrator<'a> {
                 .state
                 .get(&format!("module.{}.status", id.as_str()))
                 .unwrap_or_default();
+
+            if let Some(code) = self.cancel.exit_code() {
+                cancel_code = Some(code);
+                if !self.is_excluded(id) && self.config.is_enabled(id) {
+                    records.push(ModuleRunRecord {
+                        module: id,
+                        status: ModuleStatus::NotRun,
+                        detail: "interrupted".to_string(),
+                        elapsed_ms: 0,
+                        last_outcome,
+                    });
+                } else {
+                    records.push(ModuleRunRecord {
+                        module: id,
+                        status: ModuleStatus::Skipped,
+                        detail: "not selected".to_string(),
+                        elapsed_ms: 0,
+                        last_outcome,
+                    });
+                }
+                continue;
+            }
             if self.is_excluded(id) {
                 records.push(ModuleRunRecord {
                     module: id,
@@ -780,6 +829,10 @@ impl<'a> Orchestrator<'a> {
             notes.extend(std::mem::take(&mut ctx.notes));
             self.runner.set_current_module(None);
 
+            if let Some(code) = self.cancel.exit_code() {
+                cancel_code = Some(code);
+            }
+
             let cfg_summary = reconciler.module_summary(id);
             self.emit_log(
                 Some(id),
@@ -828,11 +881,22 @@ impl<'a> Orchestrator<'a> {
             });
         }
 
+        let failed_modules: Vec<ModuleId> = records
+            .iter()
+            .filter(|r| matches!(r.status, ModuleStatus::Failed | ModuleStatus::NotRun))
+            .map(|r| r.module)
+            .collect();
         let status_json = self.build_status_json(&reconciler, &config_sha256, &records, &notes);
+        let exit_code = cancel_code.unwrap_or(0);
         let elapsed_ms = start.elapsed().as_millis() as u64;
+        let summary_line = if cancel_code.is_some() {
+            format!("Cancelled (exit {exit_code})")
+        } else {
+            "Dry run complete".to_string()
+        };
         self.emit(AppEvent::Finished {
-            exit_code: 0,
-            summary: "Dry run complete".to_string(),
+            exit_code,
+            summary: summary_line,
         });
 
         Ok(RunSummary {
@@ -845,9 +909,9 @@ impl<'a> Orchestrator<'a> {
             notes,
             tally: ToolTally::default(),
             elapsed_ms,
-            exit_code: 0,
+            exit_code,
             status_json,
-            failed_modules: Vec::new(),
+            failed_modules,
         })
     }
 
@@ -856,6 +920,19 @@ impl<'a> Orchestrator<'a> {
         let config_sha256 = compute_config_sha256(&self.config)?;
         let modules = self.take_modules();
         let mut reconciler = self.build_reconciler(true, true);
+
+        if let Some(code) = self.cancel.exit_code() {
+            return Ok(self.finish_cancelled(
+                RunMode::Status,
+                &config_sha256,
+                Vec::new(),
+                Vec::new(),
+                ToolTally::default(),
+                &reconciler,
+                start,
+                code,
+            ));
+        }
 
         self.emit(AppEvent::PhaseChanged {
             phase: "status".to_string(),
@@ -874,12 +951,35 @@ impl<'a> Orchestrator<'a> {
         let mut notes = Vec::new();
         let mut flags = self.flags;
         flags.verify = true;
+        let mut cancel_code: Option<i32> = None;
 
         for module in &modules {
             let id = module.id();
             let last_status = self.state.get(&format!("module.{}.status", id.as_str()));
             let last_ts = self.state.get(&format!("module.{}.ts", id.as_str()));
             let last_outcome = last_status.clone().unwrap_or_default();
+
+            if let Some(code) = self.cancel.exit_code() {
+                cancel_code = Some(code);
+                if !self.is_excluded(id) && self.config.is_enabled(id) {
+                    records.push(ModuleRunRecord {
+                        module: id,
+                        status: ModuleStatus::NotRun,
+                        detail: "interrupted".to_string(),
+                        elapsed_ms: 0,
+                        last_outcome,
+                    });
+                } else {
+                    records.push(ModuleRunRecord {
+                        module: id,
+                        status: ModuleStatus::Skipped,
+                        detail: "not selected".to_string(),
+                        elapsed_ms: 0,
+                        last_outcome,
+                    });
+                }
+                continue;
+            }
 
             if self.is_excluded(id) {
                 records.push(ModuleRunRecord {
@@ -957,6 +1057,10 @@ impl<'a> Orchestrator<'a> {
             self.runner.set_current_module(None);
             let elapsed_ms = mod_start.elapsed().as_millis() as u64;
 
+            if let Some(code) = self.cancel.exit_code() {
+                cancel_code = Some(code);
+            }
+
             let cfg_state = reconciler.module_summary(id).configuration_state;
             let cfg_bad = matches!(cfg_state.as_str(), "drifted" | "pending" | "unknown");
             let passed = inspect_ok && verify_ok && !cfg_bad;
@@ -969,6 +1073,7 @@ impl<'a> Orchestrator<'a> {
                     ModuleOutcome::Failed
                 },
                 &mod_notes,
+                "",
                 "verified",
                 "verification failed",
             );
@@ -994,7 +1099,7 @@ impl<'a> Orchestrator<'a> {
             .map(|r| r.module)
             .collect();
         let status_json = self.build_status_json(&reconciler, &config_sha256, &records, &notes);
-        let exit_code = if has_failure(&status_json) { 1 } else { 0 };
+        let exit_code = cancel_code.unwrap_or(if has_failure(&status_json) { 1 } else { 0 });
         let elapsed_ms = start.elapsed().as_millis() as u64;
 
         self.emit(AppEvent::Finished {
@@ -1160,11 +1265,18 @@ fn classify_module_result(
     succeeded: bool,
     outcome: ModuleOutcome,
     notes: &[NoteRecord],
+    configuration_state: &str,
     success_detail: &str,
     failure_detail: &str,
 ) -> (ModuleStatus, String) {
-    if !succeeded {
+    if !succeeded || outcome == ModuleOutcome::Failed {
         return (ModuleStatus::Failed, failure_detail.to_string());
+    }
+    if configuration_state == "unknown" {
+        return (
+            ModuleStatus::Failed,
+            "configuration baseline is unreadable or invalid".to_string(),
+        );
     }
     let action = notes
         .iter()
@@ -1183,6 +1295,17 @@ fn classify_module_result(
             detail.push_str(&format!("; {warning_count} warning(s)"));
         }
         (ModuleStatus::NeedsAction, detail)
+    } else if outcome == ModuleOutcome::NeedsAction {
+        let mut detail = "action required".to_string();
+        if warning_count > 0 {
+            detail.push_str(&format!("; {warning_count} warning(s)"));
+        }
+        (ModuleStatus::NeedsAction, detail)
+    } else if outcome == ModuleOutcome::Drift || configuration_state == "drifted" {
+        (
+            ModuleStatus::Warned,
+            "configuration drift preserved".to_string(),
+        )
     } else if warning_count > 0 || outcome == ModuleOutcome::Warned {
         let count = warning_count.max(1);
         (
@@ -1210,7 +1333,7 @@ fn reconcile_firewall_result(
     run_id: &str,
     state: &StateStore,
     records: &mut [ModuleRunRecord],
-    notes: &[NoteRecord],
+    notes: &mut Vec<NoteRecord>,
 ) {
     let result_path = state_dir.join("firewall-result");
     let Ok(content) = fs::read_to_string(&result_path) else {
@@ -1226,6 +1349,7 @@ fn reconcile_firewall_result(
     let has_ufw_warning = notes
         .iter()
         .any(|n| n.module == ModuleId::Ufw && n.kind == NoteKind::Warning);
+    let mut resolved = false;
     for row in records.iter_mut() {
         if row.module != ModuleId::Ufw || row.status == ModuleStatus::Failed {
             continue;
@@ -1234,6 +1358,7 @@ fn reconcile_firewall_result(
             "rolled_back" => {
                 row.status = ModuleStatus::Failed;
                 row.detail = "confirmation expired; previous firewall restored".to_string();
+                resolved = true;
             }
             "confirmed" => {
                 if has_ufw_warning {
@@ -1243,10 +1368,19 @@ fn reconcile_firewall_result(
                     row.status = ModuleStatus::Ok;
                     row.detail = "confirmed from a new session".to_string();
                 }
+                resolved = true;
             }
             _ => continue,
         }
         let _ = state.set("module.ufw.status", module_status_str(row.status));
+    }
+    if resolved {
+        notes.retain(|n| {
+            !(n.module == ModuleId::Ufw
+                && n.kind == NoteKind::Action
+                && (n.summary.to_ascii_lowercase().contains("confirm")
+                    || n.message.to_ascii_lowercase().contains("confirm firewall")))
+        });
     }
 }
 
@@ -1283,6 +1417,32 @@ pub fn compute_config_sha256(config: &Config) -> Result<String, OrchestratorErro
     let mut hasher = Sha256::new();
     hasher.update(&encoded);
     Ok(hex::encode(hasher.finalize()))
+}
+
+pub fn resolve_forge_override(
+    cli_forge_url: Option<&str>,
+    env_forge_url: Option<&str>,
+    env_repo: Option<&str>,
+    layout: &Layout,
+) -> Result<Option<(String, String)>, OrchestratorError> {
+    let chosen_url = cli_forge_url
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_forge_url.filter(|s| !s.is_empty()));
+    let Some(url) = chosen_url else {
+        return Ok(None);
+    };
+    validate_forge_url(url).map_err(OrchestratorError::InvalidForgeUrl)?;
+    let repo = env_repo
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            ManagedMeta::read_from(&layout.prefix)
+                .ok()
+                .flatten()
+                .map(|m| m.repo)
+        })
+        .unwrap_or_else(|| DEFAULT_REPO.to_string());
+    Ok(Some((url.to_string(), repo)))
 }
 
 pub fn load_failed_run(

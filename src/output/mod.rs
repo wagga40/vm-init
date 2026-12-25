@@ -157,17 +157,6 @@ impl LogFileSink {
         protected_paths: &[PathBuf],
         chmod_parent: bool,
     ) -> Result<Self, OutputError> {
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(OutputError::UnsafeLogPath(path.to_path_buf()));
-            }
-        }
-        for protected in protected_paths {
-            if same_path_or_inode(path, protected) {
-                return Err(OutputError::UnsafeLogPath(path.to_path_buf()));
-            }
-        }
-
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let parent_existed = parent.exists();
             fs::create_dir_all(parent).map_err(|source| OutputError::Io {
@@ -181,20 +170,50 @@ impl LogFileSink {
 
         let file = OpenOptions::new()
             .create(true)
-            .truncate(true)
             .write(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(path)
+            .map_err(|source| {
+                if matches!(
+                    source.raw_os_error(),
+                    Some(libc::ELOOP | libc::ENXIO | libc::EISDIR)
+                ) {
+                    OutputError::UnsafeLogPath(path.to_path_buf())
+                } else {
+                    OutputError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    }
+                }
+            })?;
+
+        let meta = file.metadata().map_err(|source| OutputError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(OutputError::UnsafeLogPath(path.to_path_buf()));
+        }
+        for protected in protected_paths {
+            if path == protected {
+                return Err(OutputError::UnsafeLogPath(path.to_path_buf()));
+            }
+            if let Ok(prot_meta) = fs::metadata(protected) {
+                if meta.dev() == prot_meta.dev() && meta.ino() == prot_meta.ino() {
+                    return Err(OutputError::UnsafeLogPath(path.to_path_buf()));
+                }
+            }
+        }
+
+        file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|source| OutputError::Io {
                 path: path.to_path_buf(),
                 source,
             })?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|source| {
-            OutputError::Io {
-                path: path.to_path_buf(),
-                source,
-            }
+        file.set_len(0).map_err(|source| OutputError::Io {
+            path: path.to_path_buf(),
+            source,
         })?;
 
         Ok(Self {
@@ -225,16 +244,6 @@ impl EventSink for LogFileSink {
 
     fn finish(&mut self) {
         let _ = self.file.flush();
-    }
-}
-
-fn same_path_or_inode(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (fs::metadata(a), fs::metadata(b)) {
-        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
-        _ => false,
     }
 }
 

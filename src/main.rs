@@ -13,9 +13,7 @@ use vm_init::cli::{
     ThemeChoice, VERSION,
 };
 use vm_init::config::accounts::{resolve_accounts, AccountSelection, TargetAccount};
-use vm_init::config::{
-    default_yaml, load_and_validate, validate_forge_url, Config, ModuleId, VALID_THEMES,
-};
+use vm_init::config::{default_yaml, load_and_validate, Config, ModuleId, VALID_THEMES};
 use vm_init::forge::ForgeClient;
 use vm_init::layout::{
     migrate_legacy_layout, select_config, validate_prefix, ConfigOrigin, Layout, DEFAULT_BIN_DIR,
@@ -25,7 +23,8 @@ use vm_init::modules::recover_dns::{recover_dns, RecoverDnsArgs};
 use vm_init::modules::ufw::{confirm_firewall, detect_ssh_connection, internal_ufw_rollback};
 use vm_init::modules::ModuleFlags;
 use vm_init::orchestrator::{
-    apply_setup_choices, generate_run_id, load_failed_run, load_passwd_entries, run_list_modules,
+    apply_setup_choices, generate_run_id, load_failed_run, load_passwd_entries,
+    resolve_forge_override as resolve_forge_override_for_layout, run_list_modules,
     run_plain_setup_wizard, run_prepare, run_write_default_config, Orchestrator, RunMode,
     SetupWizardOutcome, SetupWizardRequest, StdinPrompt,
 };
@@ -80,19 +79,15 @@ fn resolve_layout_from_env() -> Result<Layout> {
     Ok(Layout::new(prefix, bin_dir, no_symlink, None))
 }
 
-fn resolve_forge_override(args: &CliArgs) -> Result<Option<(String, String)>> {
-    let cli = args.forge_url.as_deref().filter(|s| !s.is_empty());
-    let env_url = std::env::var("VM_INIT_FORGE_URL")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let env_repo = std::env::var("VM_INIT_REPO").ok().filter(|s| !s.is_empty());
-    let chosen_url = cli.or(env_url.as_deref());
-    if let Some(url) = chosen_url {
-        validate_forge_url(url).map_err(|msg| anyhow!(msg))?;
-        let repo = env_repo.unwrap_or_else(|| vm_init::layout::DEFAULT_REPO.to_string());
-        return Ok(Some((url.to_string(), repo)));
-    }
-    Ok(None)
+fn resolve_forge_override(args: &CliArgs, layout: &Layout) -> Result<Option<(String, String)>> {
+    let env_url = std::env::var("VM_INIT_FORGE_URL").ok();
+    let env_repo = std::env::var("VM_INIT_REPO").ok();
+    Ok(resolve_forge_override_for_layout(
+        args.forge_url.as_deref(),
+        env_url.as_deref(),
+        env_repo.as_deref(),
+        layout,
+    )?)
 }
 
 fn resolve_theme(args: &CliArgs, config: Option<&Config>) -> Result<ThemeChoice> {
@@ -283,7 +278,7 @@ fn try_main() -> Result<i32> {
             );
             let handle = EventDispatcher::new(vec![Box::new(plain)]).spawn(rx);
             let forge = ForgeClient::new(env, cancel.clone(), Redactor::from_env()).with_events(tx);
-            let forge_override = resolve_forge_override(&args)?;
+            let forge_override = resolve_forge_override(&args, &layout)?;
             let forge_ref = forge_override
                 .as_ref()
                 .map(|(u, r)| (u.as_str(), r.as_str()));
@@ -365,8 +360,7 @@ fn open_log_sink(
     mode: RunMode,
     protected: &[PathBuf],
 ) -> Option<LogFileSink> {
-    if args.no_log || mode == RunMode::Plan || (mode == RunMode::Status && args.log_file.is_none())
-    {
+    if args.no_log || (matches!(mode, RunMode::Plan | RunMode::Status) && args.log_file.is_none()) {
         return None;
     }
     let redactor = Redactor::from_env();
@@ -422,7 +416,7 @@ fn run_readonly_command(args: &CliArgs, mode: RunMode) -> Result<i32> {
     }
 
     let target_users = maybe_resolve_users(args, &cfg, &args.only, &args.skip)?;
-    let forge_override = resolve_forge_override(args)?;
+    let forge_override = resolve_forge_override(args, &layout)?;
     let forge_ref = forge_override
         .as_ref()
         .map(|(u, r)| (u.as_str(), r.as_str()));
@@ -590,7 +584,7 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
             && explicit_cfg.is_none()
             && origin == ConfigOrigin::EmbeddedDefault);
 
-    let forge_override = resolve_forge_override(args)?;
+    let forge_override = resolve_forge_override(args, &layout)?;
     let forge_ref = forge_override
         .as_ref()
         .map(|(u, r)| (u.as_str(), r.as_str()));
@@ -633,7 +627,7 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
             .clone()
             .unwrap_or_else(|| layout.config_dir.join("vm-init.yml"));
         let is_template = origin == ConfigOrigin::EmbeddedDefault;
-        let mut reader = StdinPrompt;
+        let mut reader = StdinPrompt::new();
         let mut stdout = io::stdout();
         let outcome = run_plain_setup_wizard(
             &SetupWizardRequest {

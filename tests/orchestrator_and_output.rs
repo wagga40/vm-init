@@ -20,15 +20,15 @@ use vm_init::config::accounts::TargetAccount;
 use vm_init::config::editor::{open_in_editor_with, EditorResult};
 use vm_init::config::{load_and_validate, Config, ModuleId};
 use vm_init::events::{AppEvent, LogLevel, NoteKind, ProgressUpdate};
-use vm_init::layout::Layout;
+use vm_init::layout::{Layout, ManagedMeta};
 use vm_init::modules::{Module, ModuleCtx, ModuleFlags, ModuleOutcome};
 use vm_init::orchestrator::{
-    load_failed_run, run_list_modules, run_plain_setup_wizard, run_prepare,
+    load_failed_run, resolve_forge_override, run_list_modules, run_plain_setup_wizard, run_prepare,
     run_write_default_config, BufReadPrompt, FdPrompt, Orchestrator, PromptInput, PromptReader,
     RunMode, SetupWizardOutcome, SetupWizardRequest,
 };
 use vm_init::output::{
-    strip_ansi, EventDispatcher, EventSink, JsonStatusSink, LogFileSink, PlainSink,
+    strip_ansi, EventDispatcher, EventSink, JsonStatusSink, LogFileSink, OutputError, PlainSink,
     PlainSinkOptions, RetryContext,
 };
 use vm_init::reconcile::report::ModuleStatus;
@@ -107,6 +107,11 @@ impl StubModule {
 
     fn with_verify(mut self, ok: bool) -> Self {
         self.verify_result = ok;
+        self
+    }
+
+    fn with_outcome(mut self, outcome: ModuleOutcome) -> Self {
+        self.apply_result = Some(Ok(outcome));
         self
     }
 }
@@ -391,6 +396,21 @@ fn orchestrator_reconciles_firewall_result_after_downstream_modules_finish() {
     let state = StateStore::open(layout.state_file.clone());
     assert_eq!(state.get("module.ufw.status").as_deref(), Some("ok"));
     assert_eq!(state.get("last.failed"), None);
+    assert!(
+        !summary_ok
+            .notes
+            .iter()
+            .any(|n| n.module == ModuleId::Ufw && n.kind == NoteKind::Action),
+        "resolved firewall confirmation action note must be removed"
+    );
+    assert!(
+        !summary_ok
+            .status_json
+            .messages
+            .iter()
+            .any(|m| m.module == "ufw" && m.kind == "action"),
+        "resolved firewall confirmation action must not remain in status_json.messages"
+    );
 
     // Case 2: rolled_back while downstream shell runs
     let run_id_rb = "20261225T120200Z-fwrb";
@@ -444,6 +464,21 @@ fn orchestrator_reconciles_firewall_result_after_downstream_modules_finish() {
     assert!(ufw_rb.detail.contains("confirmation expired"));
     assert_eq!(state.get("module.ufw.status").as_deref(), Some("failed"));
     assert_eq!(state.get("last.failed").as_deref(), Some("ufw"));
+    assert!(
+        !summary_rb
+            .notes
+            .iter()
+            .any(|n| n.module == ModuleId::Ufw && n.kind == NoteKind::Action),
+        "rolled-back firewall confirmation action note must be removed"
+    );
+    assert!(
+        !summary_rb
+            .status_json
+            .messages
+            .iter()
+            .any(|m| m.module == "ufw" && m.kind == "action"),
+        "rolled-back firewall confirmation action must not remain in status_json.messages"
+    );
 }
 
 #[test]
@@ -972,6 +1007,384 @@ fn cli_non_tui_commands_work_end_to_end() {
         serde_json::from_slice(&status_out.stdout).expect("clean schema v1 JSON on stdout");
     assert_eq!(parsed.schema_version, 1);
     assert_eq!(parsed.modules.len(), 11);
+
+    // Default plan creates no log directory/file; explicit --log-file creates one (0600)
+    let prefix = temp.path().join("prefix-plan");
+    Command::cargo_bin("vm-init")
+        .expect("bin")
+        .env("VM_INIT_PREFIX", &prefix)
+        .env("VM_INIT_UPDATE_CHECK", "0")
+        .args(["plan", "--config", cfg_path.to_str().expect("utf8")])
+        .assert()
+        .success();
+    assert!(!prefix.join("logs").exists());
+
+    let explicit_plan_log = temp.path().join("plan-explicit.log");
+    Command::cargo_bin("vm-init")
+        .expect("bin")
+        .env("VM_INIT_PREFIX", &prefix)
+        .env("VM_INIT_UPDATE_CHECK", "0")
+        .args([
+            "plan",
+            "--config",
+            cfg_path.to_str().expect("utf8"),
+            "--log-file",
+            explicit_plan_log.to_str().expect("utf8"),
+        ])
+        .assert()
+        .success();
+    assert!(explicit_plan_log.is_file());
+    assert_eq!(
+        fs::metadata(&explicit_plan_log)
+            .expect("plan log meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn orchestrator_classifies_drift_needs_action_warned_and_unknown_accurately() {
+    let temp = TempDir::new().expect("tempdir");
+    let layout = make_layout(&temp);
+    let runner = MockSystem::new(&[]);
+    let cfg = config_with_enabled(&[ModuleId::Apt, ModuleId::Dns, ModuleId::Ufw, ModuleId::Shell]);
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let modules: Vec<Box<dyn Module>> = vec![
+        Box::new(
+            StubModule::ok(ModuleId::Apt, Arc::clone(&ran)).with_outcome(ModuleOutcome::Drift),
+        ),
+        Box::new(
+            StubModule::ok(ModuleId::Dns, Arc::clone(&ran)).with_on_apply(|ctx| {
+                ctx.reconciler.report(
+                    ModuleId::Dns,
+                    "dns.state",
+                    None,
+                    ResourceState::Drifted,
+                    "expected",
+                    "observed",
+                    "local drift",
+                    false,
+                );
+            }),
+        ),
+        Box::new(
+            StubModule::ok(ModuleId::Ufw, Arc::clone(&ran))
+                .with_outcome(ModuleOutcome::NeedsAction),
+        ),
+        Box::new(
+            StubModule::ok(ModuleId::Shell, Arc::clone(&ran)).with_outcome(ModuleOutcome::Warned),
+        ),
+    ];
+
+    let mut apply_orch = Orchestrator::new(
+        &runner,
+        None,
+        layout.clone(),
+        cfg.clone(),
+        sample_accounts(),
+        ModuleFlags::default(),
+        vec![],
+        vec![],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("20261225T121000Z-outcomes")
+    .with_skip_preflight(true)
+    .with_modules(modules);
+
+    let summary = apply_orch.run_apply().expect("run_apply outcomes");
+    assert_eq!(summary.exit_code, 0, "drift in apply must not abort run");
+    let row = |id: ModuleId| {
+        summary
+            .modules
+            .iter()
+            .find(|m| m.module == id)
+            .expect("module row")
+    };
+    assert_eq!(row(ModuleId::Apt).status, ModuleStatus::Warned);
+    assert_eq!(row(ModuleId::Apt).detail, "configuration drift preserved");
+    assert_eq!(row(ModuleId::Dns).status, ModuleStatus::Warned);
+    assert_eq!(row(ModuleId::Dns).detail, "configuration drift preserved");
+    assert_eq!(row(ModuleId::Ufw).status, ModuleStatus::NeedsAction);
+    assert_eq!(row(ModuleId::Shell).status, ModuleStatus::Warned);
+
+    let state = StateStore::open(layout.state_file.clone());
+    assert_eq!(state.get("module.apt.status").as_deref(), Some("warned"));
+    assert_eq!(
+        state.get("module.ufw.status").as_deref(),
+        Some("needs_action")
+    );
+    assert_eq!(state.get("module.shell.status").as_deref(), Some("warned"));
+
+    // Unknown baseline state in run_apply must fail with exit 1
+    let mut unknown_orch = Orchestrator::new(
+        &runner,
+        None,
+        layout.clone(),
+        config_with_enabled(&[ModuleId::Dns]),
+        sample_accounts(),
+        ModuleFlags::default(),
+        vec![],
+        vec![],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("20261225T121100Z-unknown")
+    .with_skip_preflight(true)
+    .with_modules(vec![Box::new(
+        StubModule::ok(ModuleId::Dns, Arc::clone(&ran)).with_on_apply(|ctx| {
+            ctx.reconciler.report(
+                ModuleId::Dns,
+                "dns.state",
+                None,
+                ResourceState::Unknown,
+                "expected",
+                "observed",
+                "unreadable baseline",
+                false,
+            );
+        }),
+    )]);
+    let unknown_summary = unknown_orch.run_apply().expect("run_apply unknown");
+    assert_eq!(unknown_summary.exit_code, 1);
+    assert_eq!(unknown_summary.modules[0].status, ModuleStatus::Failed);
+
+    // run_status on drifted state must still fail with exit 1
+    let mut status_orch = Orchestrator::new(
+        &runner,
+        None,
+        layout,
+        config_with_enabled(&[ModuleId::Dns]),
+        sample_accounts(),
+        ModuleFlags {
+            verify: true,
+            ..Default::default()
+        },
+        vec![],
+        vec![],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("20261225T121200Z-drift-status")
+    .with_modules(vec![Box::new(
+        StubModule::ok(ModuleId::Dns, Arc::clone(&ran))
+            .with_inspect_state(ResourceState::Drifted)
+            .with_verify(true),
+    )]);
+    let status_summary = status_orch.run_status().expect("run_status drift");
+    assert_eq!(status_summary.exit_code, 1);
+    assert_eq!(status_summary.modules[0].status, ModuleStatus::Failed);
+}
+
+#[test]
+fn orchestrator_plan_and_status_respect_signal_cancellation() {
+    let temp = TempDir::new().expect("tempdir");
+    let layout = make_layout(&temp);
+    let runner = MockSystem::new(&[]);
+    let cfg = config_with_enabled(&[ModuleId::Apt, ModuleId::Shell]);
+
+    // Pre-cancelled plan exits 130
+    let pre_cancel = Cancellation::new();
+    pre_cancel.cancel(130);
+    let mut pre_plan = Orchestrator::new(
+        &runner,
+        None,
+        layout.clone(),
+        cfg.clone(),
+        sample_accounts(),
+        ModuleFlags::default(),
+        vec![],
+        vec![],
+        false,
+        pre_cancel,
+    )
+    .with_modules(vec![
+        Box::new(StubModule::ok(
+            ModuleId::Apt,
+            Arc::new(Mutex::new(Vec::new())),
+        )),
+        Box::new(StubModule::ok(
+            ModuleId::Shell,
+            Arc::new(Mutex::new(Vec::new())),
+        )),
+    ]);
+    assert_eq!(pre_plan.run_plan().expect("cancelled plan").exit_code, 130);
+
+    // Mid-run cancelled status exits 143 and marks remaining module NotRun
+    let mid_cancel = Cancellation::new();
+    let mid_cancel_hook = mid_cancel.clone();
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    struct CancelingInspectModule {
+        id: ModuleId,
+        cancel: Cancellation,
+    }
+    impl Module for CancelingInspectModule {
+        fn id(&self) -> ModuleId {
+            self.id
+        }
+        fn description(&self) -> &'static str {
+            "canceling"
+        }
+        fn inspect(&self, _ctx: &mut ModuleCtx<'_>) -> Result<()> {
+            self.cancel.cancel(143);
+            Ok(())
+        }
+        fn plan(&self, _ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
+            self.cancel.cancel(143);
+            Ok(vec![])
+        }
+        fn apply(&self, _ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome> {
+            Ok(ModuleOutcome::Ok)
+        }
+        fn verify(&self, _ctx: &mut ModuleCtx<'_>) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    let mut mid_status = Orchestrator::new(
+        &runner,
+        None,
+        layout.clone(),
+        cfg.clone(),
+        sample_accounts(),
+        ModuleFlags::default(),
+        vec![],
+        vec![],
+        false,
+        mid_cancel,
+    )
+    .with_modules(vec![
+        Box::new(CancelingInspectModule {
+            id: ModuleId::Apt,
+            cancel: mid_cancel_hook.clone(),
+        }),
+        Box::new(StubModule::ok(ModuleId::Shell, Arc::clone(&ran))),
+    ]);
+    let st_summary = mid_status.run_status().expect("mid-cancelled status");
+    assert_eq!(st_summary.exit_code, 143);
+    assert_eq!(st_summary.modules[1].status, ModuleStatus::NotRun);
+
+    let mid_plan_cancel = Cancellation::new();
+    let mid_plan_hook = mid_plan_cancel.clone();
+    let mut mid_plan = Orchestrator::new(
+        &runner,
+        None,
+        layout,
+        cfg,
+        sample_accounts(),
+        ModuleFlags::default(),
+        vec![],
+        vec![],
+        false,
+        mid_plan_cancel,
+    )
+    .with_modules(vec![
+        Box::new(CancelingInspectModule {
+            id: ModuleId::Apt,
+            cancel: mid_plan_hook,
+        }),
+        Box::new(StubModule::ok(ModuleId::Shell, ran)),
+    ]);
+    let pl_summary = mid_plan.run_plan().expect("mid-cancelled plan");
+    assert_eq!(pl_summary.exit_code, 143);
+    assert_eq!(pl_summary.modules[1].status, ModuleStatus::NotRun);
+}
+
+#[test]
+fn resolve_forge_override_preserves_saved_repo_in_managed_meta() {
+    let temp = TempDir::new().expect("tempdir");
+    let layout = make_layout(&temp);
+    fs::create_dir_all(&layout.prefix).expect("prefix dir");
+    ManagedMeta {
+        bin_dir: layout.bin_dir.clone(),
+        no_symlink: false,
+        forge_url: "https://old.example".to_string(),
+        repo: "team/custom-vm-init".to_string(),
+    }
+    .write_to(&layout.prefix)
+    .expect("write managed meta");
+
+    assert_eq!(
+        resolve_forge_override(Some("https://new.example"), None, None, &layout)
+            .expect("override ok"),
+        Some((
+            "https://new.example".to_string(),
+            "team/custom-vm-init".to_string()
+        ))
+    );
+    assert_eq!(
+        resolve_forge_override(
+            Some("https://new.example"),
+            None,
+            Some("other/repo"),
+            &layout
+        )
+        .expect("override repo ok"),
+        Some(("https://new.example".to_string(), "other/repo".to_string()))
+    );
+    assert_eq!(
+        resolve_forge_override(None, None, None, &layout).expect("no override ok"),
+        None
+    );
+}
+
+#[test]
+fn fd_prompt_reads_buffered_multiline_input_without_stalling() {
+    let (read_end, mut write_end) = io::pipe().expect("pipe");
+    write_end
+        .write_all(b"alice\n1,docker\ny\n")
+        .expect("write burst");
+    drop(write_end);
+
+    let mut prompt = FdPrompt::new(read_end);
+    for expected in ["alice", "1,docker", "y"] {
+        match prompt
+            .read_line_with_timeout("> ", Duration::from_millis(200))
+            .expect("read line")
+        {
+            PromptInput::Line(line) => assert_eq!(line, expected),
+            PromptInput::TimedOut => panic!("unexpected timeout reading '{expected}'"),
+            PromptInput::Eof => panic!("unexpected EOF reading '{expected}'"),
+        }
+    }
+}
+
+#[test]
+fn log_file_sink_refuses_fifo_symlink_and_hardlink_without_truncating() {
+    let temp = TempDir::new().expect("tempdir");
+
+    // 1. FIFO (no reader): fails immediately with UnsafeLogPath without blocking
+    let fifo_path = temp.path().join("pipe.log");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("mkfifo");
+    assert!(status.success());
+    let fifo_err = LogFileSink::create(&fifo_path, Redactor::default(), &[]);
+    assert!(matches!(fifo_err, Err(OutputError::UnsafeLogPath(_))));
+
+    // 2. Hardlink to protected file: fails without truncating sentinel content
+    let protected = temp.path().join("vm-init.yml");
+    let sentinel = "users: [alice]\n";
+    fs::write(&protected, sentinel).expect("write protected");
+    let hardlink = temp.path().join("hardlink.log");
+    fs::hard_link(&protected, &hardlink).expect("hardlink");
+    let hl_err = LogFileSink::create(
+        &hardlink,
+        Redactor::default(),
+        std::slice::from_ref(&protected),
+    );
+    assert!(matches!(hl_err, Err(OutputError::UnsafeLogPath(_))));
+    assert_eq!(fs::read_to_string(&protected).expect("intact"), sentinel);
+
+    // 3. Symlink to regular file: fails without truncating target content
+    let symlink = temp.path().join("symlink.log");
+    std::os::unix::fs::symlink(&protected, &symlink).expect("symlink");
+    let sl_err = LogFileSink::create(&symlink, Redactor::default(), &[]);
+    assert!(matches!(sl_err, Err(OutputError::UnsafeLogPath(_))));
+    assert_eq!(fs::read_to_string(&protected).expect("intact"), sentinel);
 }
 
 trait TapMut: Sized {
