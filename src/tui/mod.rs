@@ -1,3 +1,4 @@
+pub mod hit_map;
 pub mod layout;
 pub mod state;
 pub mod theme;
@@ -694,6 +695,7 @@ fn run_tui_event_loop(
                     let action = state.handle_key(key_ev);
                     match action {
                         UserAction::None => {}
+                        UserAction::SetMouseCapture(_) => {}
                         UserAction::Quit(code) => {
                             return Ok(code);
                         }

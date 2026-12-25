@@ -122,6 +122,7 @@ pub struct CliArgs {
     pub fallback: Option<String>,
     pub forge_url: Option<String>,
     pub theme: Option<ThemeChoice>,
+    pub no_mouse: bool,
 }
 
 #[derive(Debug, Error)]
@@ -206,6 +207,8 @@ struct RawCli {
     forge_url: Option<String>,
     #[arg(long = "theme", value_enum)]
     theme: Option<ThemeChoice>,
+    #[arg(long = "no-mouse")]
+    no_mouse: bool,
 
     // Execution & logging options
     #[arg(long = "fail-fast")]
@@ -529,6 +532,7 @@ where
             && env_flag_enabled(&lookup, "VM_INIT_RESTORE_CONFIG"));
     let purge = raw.purge
         || (supports_restore_config(&action) && env_flag_enabled(&lookup, "VM_INIT_PURGE"));
+    let no_mouse = raw.no_mouse || env_flag_enabled(&lookup, "VM_INIT_NO_MOUSE");
 
     if raw.json && action != Action::Status {
         return Err(CliError::Conflict(
@@ -568,6 +572,7 @@ where
         fallback: raw.fallback,
         forge_url: raw.forge_url,
         theme: raw.theme,
+        no_mouse,
     })
 }
 
@@ -628,6 +633,7 @@ fn empty_args(action: Action, raw: &RawCli) -> CliArgs {
         fallback: raw.fallback.clone(),
         forge_url: raw.forge_url.clone(),
         theme: raw.theme,
+        no_mouse: raw.no_mouse,
     }
 }
 
@@ -825,6 +831,12 @@ pub fn render_help(use_color: bool, use_unicode: bool) -> String {
         "--theme <name>",
         "TUI theme (midnight, catppuccin, nord, ansi)",
     );
+    push_opt(
+        &mut out,
+        &p,
+        "--no-mouse",
+        "Disable TUI mouse capture (allow normal terminal text selection)",
+    );
 
     let _ = writeln!(out, "\n  {}Execution{}", p.dim, p.reset);
     push_opt(
@@ -1020,7 +1032,7 @@ pub fn render_help(use_color: bool, use_unicode: bool) -> String {
 
     let _ = writeln!(
         out,
-        "\n{}Environment: NO_COLOR / VM_INIT_NO_COLOR disable color, VM_INIT_FORCE_COLOR=1 forces it, VM_INIT_PURGE=1 enables purge, VM_INIT_THEME sets theme, VM_INIT_FORGE_URL overrides forge base URL.{}\n",
+        "\n{}Environment: NO_COLOR / VM_INIT_NO_COLOR disable color, VM_INIT_FORCE_COLOR=1 forces it, VM_INIT_PURGE=1 enables purge, VM_INIT_NO_MOUSE=1 disables TUI mouse capture, VM_INIT_THEME sets theme, VM_INIT_FORGE_URL overrides forge base URL.{}\n",
         p.dim, p.reset
     );
 

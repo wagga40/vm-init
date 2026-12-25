@@ -707,3 +707,39 @@ fn purge_flag_and_env_allowed_on_apply_plan_setup_repair_failed_and_rejected_els
         "render_help must document --purge"
     );
 }
+
+#[test]
+fn no_mouse_flag_and_env_accepted_globally_and_documented_in_help() {
+    for cmd in [
+        &["apply", "--no-mouse"][..],
+        &["setup", "--no-mouse"][..],
+        &["plan", "--no-mouse"][..],
+        &["status", "--no-mouse"][..],
+        &["repair", "failed", "--no-mouse"][..],
+        &["update", "--check", "--no-mouse"][..],
+    ] {
+        let parsed = parse(cmd).unwrap_or_else(|e| panic!("expected ok for {cmd:?}: {e}"));
+        assert!(parsed.no_mouse, "{cmd:?} should set no_mouse=true");
+    }
+
+    let empty_env = BTreeMap::<String, String>::new();
+    let default_parsed = parse_args_with_env(["vm-init", "apply"], |k| empty_env.get(k).cloned())
+        .expect("apply without --no-mouse");
+    assert!(!default_parsed.no_mouse, "no_mouse should default to false");
+
+    let mut env = BTreeMap::new();
+    env.insert("VM_INIT_NO_MOUSE".to_string(), "1".to_string());
+    let env_parsed = parse_args_with_env(["vm-init", "setup"], |k| env.get(k).cloned())
+        .expect("setup with VM_INIT_NO_MOUSE=1");
+    assert!(
+        env_parsed.no_mouse,
+        "VM_INIT_NO_MOUSE=1 should set no_mouse=true"
+    );
+
+    let help = render_help(false, false);
+    assert!(help.contains("--no-mouse"), "help must document --no-mouse");
+    assert!(
+        help.contains("VM_INIT_NO_MOUSE"),
+        "help must document VM_INIT_NO_MOUSE"
+    );
+}

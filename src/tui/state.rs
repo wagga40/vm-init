@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,9 +16,12 @@ use crate::orchestrator::{RunMode, RunSummary};
 use crate::output::strip_ansi;
 use crate::reconcile::report::ModuleStatus;
 use crate::runtime::Redactor;
+use crate::tui::hit_map::HitMap;
 
 const MAX_ACTIVITY_ENTRIES: usize = 5000;
 const PROMPT_WARNING_WINDOW: Duration = Duration::from_secs(60);
+pub const FINISH_ANIM_DURATION: Duration = Duration::from_millis(1500);
+pub const SETUP_PLAN_ANIM_DURATION: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiMode {
@@ -111,12 +114,41 @@ pub struct ModuleEntry {
     pub description: &'static str,
     pub enabled: bool,
     pub excluded: bool,
+    pub removal_targeted: bool,
     pub status: ModuleVisualStatus,
     pub detail: String,
     pub elapsed_ms: Option<u64>,
     pub progress_percent: Option<u8>,
     pub last_outcome: String,
     pub plan_lines: Vec<String>,
+}
+
+/// Overall outcome classification for a finished run, used across Header,
+/// Finish Banner, and exit recap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishOutcome {
+    Success,
+    Attention,
+    Failed,
+}
+
+/// One-shot completion sweep animation state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinishAnimation {
+    pub elapsed: Duration,
+    pub duration: Duration,
+    pub outcome: FinishOutcome,
+    pub is_setup_plan: bool,
+}
+
+impl FinishAnimation {
+    /// Normalized animation progress in `0.0..=1.0`.
+    pub fn progress(&self) -> f32 {
+        if self.duration.is_zero() {
+            return 1.0;
+        }
+        (self.elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +233,7 @@ pub enum UserAction {
     RepairFailed,
     OpenEditor,
     CancelRun,
+    SetMouseCapture(bool),
     Quit(i32),
 }
 
@@ -227,7 +260,11 @@ pub struct AppState {
     pub activity_collapse: CollapseState,
     pub show_compact_modules_overlay: bool,
     pub drift_view_active: bool,
+    pub drift_view_dismissed: bool,
     pub inspector_scroll: u16,
+    pub last_inspector_max_scroll: Cell<u16>,
+    pub mouse_enabled: bool,
+    pub hit_map: RefCell<HitMap>,
 
     pub active_module: Option<ModuleId>,
     pub active_only_override: Option<Vec<ModuleId>>,
@@ -242,6 +279,9 @@ pub struct AppState {
     pub tally: ToolTally,
     pub failed_modules: Vec<ModuleId>,
     pub finish_summary: Option<String>,
+    pub has_finished_run: bool,
+    pub finish_anim: Option<FinishAnimation>,
+    finish_anim_triggered: bool,
     pub exit_code: i32,
 
     pub activity_logs: Vec<ActivityEntry>,
@@ -302,6 +342,7 @@ impl AppState {
                     description: descriptions.get(&id).copied().unwrap_or(""),
                     enabled,
                     excluded,
+                    removal_targeted: false,
                     status,
                     detail: String::new(),
                     elapsed_ms: None,
@@ -357,7 +398,11 @@ impl AppState {
             activity_collapse: initial_activity_collapse,
             show_compact_modules_overlay: false,
             drift_view_active: false,
+            drift_view_dismissed: false,
             inspector_scroll: 0,
+            last_inspector_max_scroll: Cell::new(u16::MAX),
+            mouse_enabled: true,
+            hit_map: RefCell::new(HitMap::default()),
             active_module: None,
             active_only_override: None,
             partial_run_base_tally: None,
@@ -371,6 +416,9 @@ impl AppState {
             tally: ToolTally::default(),
             failed_modules: Vec::new(),
             finish_summary: None,
+            has_finished_run: false,
+            finish_anim: None,
+            finish_anim_triggered: false,
             exit_code: 0,
             activity_logs: Vec::new(),
             activity_follow: true,
@@ -405,6 +453,12 @@ impl AppState {
         self
     }
 
+    /// Configure whether terminal mouse capture starts enabled.
+    pub fn with_mouse_enabled(mut self, enabled: bool) -> Self {
+        self.mouse_enabled = enabled;
+        self
+    }
+
     pub fn set_inventory(&mut self, load_state: InventoryLoadState) {
         match load_state {
             InventoryLoadState::Loaded(inv) => {
@@ -432,14 +486,17 @@ impl AppState {
         let protected = protected_apt_packages(&self.config);
         for entry in &mut self.modules {
             entry.enabled = self.config.is_enabled(entry.id);
+            let pending_removal = !entry.excluded
+                && !entry.enabled
+                && self
+                    .inventory
+                    .has_actionable_removal(entry.id, &self.config, &protected);
+            entry.removal_targeted = pending_removal;
             entry.status = if entry.excluded {
                 ModuleVisualStatus::Excluded
             } else if entry.enabled {
                 ModuleVisualStatus::Queued
-            } else if self
-                .inventory
-                .has_actionable_removal(entry.id, &self.config, &protected)
-            {
+            } else if pending_removal {
                 ModuleVisualStatus::PendingRemoval
             } else {
                 ModuleVisualStatus::Disabled
@@ -459,8 +516,53 @@ impl AppState {
         )
     }
 
+    /// True once a run has genuinely completed or failed (distinguished from
+    /// initial pre-worker `Plan`/`Status` state).
+    pub fn is_finished(&self) -> bool {
+        self.has_finished_run && matches!(self.phase, RunPhase::Complete | RunPhase::Failed)
+    }
+
+    /// Classify the overall outcome of a finished run so Header, Finish Banner,
+    /// and exit recap share one source of truth.
+    pub fn finish_outcome(&self) -> FinishOutcome {
+        if self.phase == RunPhase::Failed || self.exit_code != 0 || !self.failed_modules.is_empty()
+        {
+            return FinishOutcome::Failed;
+        }
+        let has_attention = self.unacknowledged_drift_count() > 0
+            || self.firewall_countdown.is_some()
+            || self.modules.iter().any(|m| {
+                matches!(
+                    m.status,
+                    ModuleVisualStatus::NeedsAction
+                        | ModuleVisualStatus::Warned
+                        | ModuleVisualStatus::PendingRemoval
+                        | ModuleVisualStatus::Blocked
+                )
+            })
+            || self
+                .notes
+                .iter()
+                .any(|n| matches!(n.kind, NoteKind::Action | NoteKind::Warning));
+        if has_attention {
+            FinishOutcome::Attention
+        } else {
+            FinishOutcome::Success
+        }
+    }
+
+    /// Uppercase action-mode verb shown in finish headlines.
+    pub fn finish_mode_verb(&self) -> &'static str {
+        match self.mode {
+            TuiMode::Plan => "PLAN",
+            TuiMode::Status => "VERIFY",
+            TuiMode::RepairFailed => "REPAIR",
+            TuiMode::Apply | TuiMode::Setup => "APPLY",
+        }
+    }
+
     pub fn is_animating(&self) -> bool {
-        self.is_running() || self.firewall_countdown.is_some()
+        self.is_running() || self.firewall_countdown.is_some() || self.finish_anim.is_some()
     }
 
     /// 30fps while animations are active; 250ms quiet poll when idle to keep SSH bandwidth minimal.
@@ -500,6 +602,12 @@ impl AppState {
             fw.seconds_remaining = ceil_secs;
             if fw.remaining.is_zero() {
                 self.firewall_countdown = None;
+            }
+        }
+        if let Some(ref mut anim) = self.finish_anim {
+            anim.elapsed = anim.elapsed.saturating_add(dt);
+            if anim.elapsed >= anim.duration {
+                self.finish_anim = None;
             }
         }
         if self.is_running() {
@@ -633,7 +741,8 @@ impl AppState {
     }
 
     pub fn is_showing_selected_drift(&self) -> bool {
-        if self.is_running() || !self.inspector_collapse.is_expanded() {
+        if self.is_running() || !self.inspector_collapse.is_expanded() || self.drift_view_dismissed
+        {
             return false;
         }
         if self.drifts_for_module(self.selected_module_id()).is_empty() {
@@ -643,29 +752,37 @@ impl AppState {
     }
 
     pub fn completed_modules_count(&self) -> (usize, usize) {
-        let total = self
-            .modules
-            .iter()
-            .filter(|m| m.enabled && !m.excluded)
-            .count();
+        let is_targeted = |m: &&ModuleEntry| !m.excluded && (m.enabled || m.removal_targeted);
+        let total = self.modules.iter().filter(is_targeted).count();
         let done = self
             .modules
             .iter()
             .filter(|m| {
-                m.enabled
-                    && !m.excluded
-                    && matches!(
+                is_targeted(m)
+                    && (matches!(
                         m.status,
                         ModuleVisualStatus::Ok
+                            | ModuleVisualStatus::Removed
                             | ModuleVisualStatus::Drift
                             | ModuleVisualStatus::Warned
                             | ModuleVisualStatus::NeedsAction
                             | ModuleVisualStatus::Failed
                             | ModuleVisualStatus::Blocked
-                    )
+                    ) || (m.status == ModuleVisualStatus::PendingRemoval
+                        && m.elapsed_ms.is_some()))
             })
             .count();
         (done, total)
+    }
+
+    /// Percentage of targeted modules completed (`100` for an empty finished run).
+    pub fn completion_percent(&self) -> u8 {
+        let (done, total) = self.completed_modules_count();
+        (done * 100)
+            .checked_div(total)
+            .map_or(if self.is_finished() { 100 } else { 0 }, |pct| {
+                pct.min(100) as u8
+            })
     }
 
     pub fn quick_options_for(&self, module: ModuleId) -> Vec<QuickOptionItem> {
@@ -953,7 +1070,11 @@ impl AppState {
         self.current_step = None;
         self.progress = None;
         self.finish_summary = None;
+        self.has_finished_run = false;
+        self.finish_anim = None;
+        self.finish_anim_triggered = false;
         self.drift_view_active = false;
+        self.drift_view_dismissed = false;
         self.follow_active_module = true;
         self.banner = None;
         self.activity_collapse.on_run_started();
@@ -978,15 +1099,19 @@ impl AppState {
                     if phase == RunPhase::Planning {
                         entry.plan_lines.clear();
                     }
+                    let pending_removal = !excluded
+                        && !entry.enabled
+                        && self.inventory.has_actionable_removal(
+                            entry.id,
+                            &self.config,
+                            &protected,
+                        );
+                    entry.removal_targeted = pending_removal;
                     entry.status = if excluded {
                         ModuleVisualStatus::Excluded
                     } else if entry.enabled {
                         ModuleVisualStatus::Queued
-                    } else if self.inventory.has_actionable_removal(
-                        entry.id,
-                        &self.config,
-                        &protected,
-                    ) {
+                    } else if pending_removal {
                         ModuleVisualStatus::PendingRemoval
                     } else {
                         ModuleVisualStatus::Disabled
@@ -1016,6 +1141,7 @@ impl AppState {
                             entry.plan_lines.clear();
                         }
                         if entry.enabled {
+                            entry.removal_targeted = false;
                             entry.status = ModuleVisualStatus::Queued;
                             active += 1;
                         } else if self.inventory.has_actionable_removal(
@@ -1023,8 +1149,10 @@ impl AppState {
                             &self.config,
                             &protected,
                         ) {
+                            entry.removal_targeted = true;
                             entry.status = ModuleVisualStatus::PendingRemoval;
                         } else {
+                            entry.removal_targeted = false;
                             entry.status = ModuleVisualStatus::Disabled;
                         }
                     }
@@ -1122,10 +1250,16 @@ impl AppState {
                     .enumerate()
                     .find(|(_, m)| m.id == *module)
                 {
+                    if entry.enabled {
+                        entry.removal_targeted = false;
+                    } else if !entry.excluded {
+                        entry.removal_targeted = true;
+                    }
                     entry.status = ModuleVisualStatus::Running;
                     entry.progress_percent = None;
                     if self.follow_active_module {
                         self.selected_module_idx = idx;
+                        self.drift_view_dismissed = false;
                     }
                 }
                 self.push_system_log(
@@ -1172,6 +1306,15 @@ impl AppState {
                     _ => ModuleVisualStatus::Ok,
                 };
                 if let Some(entry) = self.modules.iter_mut().find(|m| m.id == *module) {
+                    if outcome.as_str() == "skipped" {
+                        if !entry.enabled {
+                            entry.removal_targeted = false;
+                        }
+                    } else if entry.enabled {
+                        entry.removal_targeted = false;
+                    } else if !entry.excluded {
+                        entry.removal_targeted = true;
+                    }
                     entry.status = visual;
                     entry.detail = clean_detail.clone();
                     entry.elapsed_ms = Some(*elapsed_ms);
@@ -1332,21 +1475,26 @@ impl AppState {
             }
             AppEvent::Finished { exit_code, summary } => {
                 let clean = self.clean_text(summary);
+                let was_stopping = self.phase == RunPhase::Stopping;
                 let was_setup_plan =
                     self.mode == TuiMode::Setup && self.phase == RunPhase::Planning;
                 self.exit_code = *exit_code;
                 self.finish_summary = Some(clean.clone());
                 self.active_module = None;
                 self.progress = None;
-                if was_setup_plan {
-                    self.phase = RunPhase::Setup;
-                    self.idle_elapsed = Duration::ZERO;
-                } else {
-                    self.phase = if *exit_code == 0 {
-                        RunPhase::Complete
+                if !was_stopping {
+                    if was_setup_plan {
+                        self.phase = RunPhase::Setup;
+                        self.idle_elapsed = Duration::ZERO;
                     } else {
-                        RunPhase::Failed
-                    };
+                        self.phase = if *exit_code == 0 {
+                            RunPhase::Complete
+                        } else {
+                            RunPhase::Failed
+                        };
+                        self.has_finished_run = true;
+                    }
+                    self.trigger_finish_animation(was_setup_plan);
                 }
                 self.push_system_log(
                     None,
@@ -1362,6 +1510,7 @@ impl AppState {
     }
 
     pub fn apply_summary(&mut self, summary: &RunSummary) {
+        let was_stopping = self.phase == RunPhase::Stopping;
         let targets = self.active_only_override.take();
         let base_tally = self.partial_run_base_tally.take();
         self.run_elapsed = Duration::from_millis(summary.elapsed_ms);
@@ -1423,6 +1572,15 @@ impl AppState {
             let clean_detail = self.clean_text(&rec.detail);
             let has_drift = self.drifts.iter().any(|d| d.module == rec.module);
             if let Some(entry) = self.modules.iter_mut().find(|m| m.id == rec.module) {
+                if rec.status == ModuleStatus::Skipped {
+                    if !entry.enabled {
+                        entry.removal_targeted = false;
+                    }
+                } else if entry.enabled {
+                    entry.removal_targeted = false;
+                } else if !entry.excluded {
+                    entry.removal_targeted = true;
+                }
                 entry.detail = clean_detail;
                 entry.elapsed_ms = Some(rec.elapsed_ms);
                 entry.last_outcome = rec.last_outcome.clone();
@@ -1463,15 +1621,39 @@ impl AppState {
                 };
             }
         }
-        if self.mode == TuiMode::Setup && summary.mode == RunMode::Plan {
-            self.phase = RunPhase::Setup;
-            self.idle_elapsed = Duration::ZERO;
-        } else {
-            self.phase = if self.exit_code == 0 {
-                RunPhase::Complete
+        let is_setup_plan = self.mode == TuiMode::Setup && summary.mode == RunMode::Plan;
+        if !was_stopping {
+            if is_setup_plan {
+                self.phase = RunPhase::Setup;
+                self.idle_elapsed = Duration::ZERO;
             } else {
-                RunPhase::Failed
-            };
+                self.phase = if self.exit_code == 0 {
+                    RunPhase::Complete
+                } else {
+                    RunPhase::Failed
+                };
+                self.has_finished_run = true;
+            }
+            self.trigger_finish_animation(is_setup_plan);
+        }
+    }
+
+    fn trigger_finish_animation(&mut self, is_setup_plan: bool) {
+        let outcome = self.finish_outcome();
+        if let Some(ref mut anim) = self.finish_anim {
+            anim.outcome = outcome;
+        } else if !self.finish_anim_triggered {
+            self.finish_anim_triggered = true;
+            self.finish_anim = Some(FinishAnimation {
+                elapsed: Duration::ZERO,
+                duration: if is_setup_plan {
+                    SETUP_PLAN_ANIM_DURATION
+                } else {
+                    FINISH_ANIM_DURATION
+                },
+                outcome,
+                is_setup_plan,
+            });
         }
     }
 
@@ -1540,13 +1722,24 @@ impl AppState {
             KeyCode::Char('m') => {
                 self.show_compact_modules_overlay = !self.show_compact_modules_overlay;
             }
+            KeyCode::Char('M') => {
+                self.mouse_enabled = !self.mouse_enabled;
+                let msg = if self.mouse_enabled {
+                    "Mouse capture enabled (press M to pause for text selection)"
+                } else {
+                    "Mouse capture paused — drag to select text (press M to re-enable)"
+                };
+                self.set_banner(BannerTone::Info, msg);
+                return UserAction::SetMouseCapture(self.mouse_enabled);
+            }
             KeyCode::Esc => {
                 if self.show_compact_modules_overlay {
                     self.show_compact_modules_overlay = false;
                 } else if !self.filter_text.is_empty() {
                     self.filter_text.clear();
-                } else if self.drift_view_active {
+                } else if self.is_showing_selected_drift() {
                     self.drift_view_active = false;
+                    self.drift_view_dismissed = true;
                 }
             }
             KeyCode::Tab => {
@@ -1581,7 +1774,8 @@ impl AppState {
                 if self.focus == FocusPane::ActivityLog {
                     self.scroll_activity_down(10);
                 } else if self.focus == FocusPane::Inspector {
-                    self.inspector_scroll = self.inspector_scroll.saturating_add(6);
+                    let max_scroll = self.last_inspector_max_scroll.get();
+                    self.inspector_scroll = self.inspector_scroll.saturating_add(6).min(max_scroll);
                 }
             }
             KeyCode::Home => {
@@ -1764,6 +1958,7 @@ impl AppState {
                 }
                 self.selected_option_idx = 0;
                 self.inspector_scroll = 0;
+                self.drift_view_dismissed = false;
             }
             FocusPane::Inspector => {
                 self.inspector_scroll = self.inspector_scroll.saturating_sub(1);
@@ -1783,9 +1978,11 @@ impl AppState {
                 }
                 self.selected_option_idx = 0;
                 self.inspector_scroll = 0;
+                self.drift_view_dismissed = false;
             }
             FocusPane::Inspector => {
-                self.inspector_scroll = self.inspector_scroll.saturating_add(1);
+                let max_scroll = self.last_inspector_max_scroll.get();
+                self.inspector_scroll = self.inspector_scroll.saturating_add(1).min(max_scroll);
             }
             FocusPane::ActivityLog => {
                 self.scroll_activity_down(1);
@@ -1864,6 +2061,7 @@ impl AppState {
             self.inspector_collapse = CollapseState::PinnedExpanded;
         }
         self.drift_view_active = true;
+        self.drift_view_dismissed = false;
         self.inspector_scroll = 0;
         self.focus = FocusPane::Inspector;
     }

@@ -25,10 +25,11 @@ use vm_init::orchestrator::{ModuleRunRecord, RunMode, RunSummary};
 use vm_init::output::LogFileSink;
 use vm_init::reconcile::report::{ModuleStatus, StatusJson};
 use vm_init::runtime::{Cancellation, Redactor};
+use vm_init::tui::hit_map::{HitMap, HitTarget, KeyAction};
 use vm_init::tui::layout::{compute_layout, LayoutTier, UiAreas};
 use vm_init::tui::state::{
-    AppState, BannerTone, CollapseState, FocusPane, ModuleVisualStatus, RunPhase, TuiMode,
-    UserAction,
+    AppState, BannerTone, CollapseState, FinishOutcome, FocusPane, ModuleVisualStatus, RunPhase,
+    TuiMode, UserAction, FINISH_ANIM_DURATION, SETUP_PLAN_ANIM_DURATION,
 };
 use vm_init::tui::theme::{Theme, ThemeId};
 use vm_init::tui::{
@@ -701,11 +702,13 @@ fn inline_setup_interactions_filter_follow_and_adaptive_poll_interval() {
     state.handle_key(key(KeyCode::Char('f')));
     assert!(!state.activity_follow);
 
-    // Finish cleanly -> returns to 250ms idle poll.
+    // Finish cleanly -> plays 1.5s finish sweep at 33ms, then settles to 250ms idle poll.
     state.apply_event(&AppEvent::Finished {
         exit_code: 0,
         summary: "All done".to_string(),
     });
+    assert_eq!(state.poll_interval(), Duration::from_millis(33));
+    state.tick(Duration::from_millis(1600));
     assert_eq!(state.poll_interval(), Duration::from_millis(250));
 }
 
@@ -1671,4 +1674,432 @@ fn tui_setup_shows_remove_badge_and_preview_for_disabled_managed_module_and_drop
             || sum_screen.contains("− [docker] docker-ce removed"),
         "activity log missing '−' removed icon:\n{sum_screen}"
     );
+}
+
+#[test]
+fn finish_animation_lifecycle_deduplicates_finished_and_summary_and_settles_to_idle() {
+    let mut state = make_state(TuiMode::Apply);
+    state.prepare_for_run(RunPhase::Applying, None);
+    state.apply_event(&AppEvent::Finished {
+        exit_code: 0,
+        summary: "Done".to_string(),
+    });
+
+    assert!(state.is_finished());
+    assert!(state.finish_anim.is_some());
+    assert!(state.is_animating());
+    assert_eq!(state.poll_interval(), Duration::from_millis(33));
+    assert_eq!(
+        state.finish_anim.map(|a| a.duration),
+        Some(FINISH_ANIM_DURATION)
+    );
+    assert_eq!(state.finish_anim.map(|a| a.is_setup_plan), Some(false));
+
+    // Tick 400ms, then apply_summary with a warning: elapsed must not reset, outcome updates in place.
+    state.tick(Duration::from_millis(400));
+    let mut summary_with_warning = dummy_summary(
+        RunMode::Apply,
+        vec![ModuleRunRecord {
+            module: ModuleId::Apt,
+            status: ModuleStatus::Warned,
+            detail: "minor warning".to_string(),
+            elapsed_ms: 100,
+            last_outcome: "warned".to_string(),
+        }],
+        0,
+    );
+    summary_with_warning.notes.push(NoteRecord {
+        kind: NoteKind::Warning,
+        module: ModuleId::Apt,
+        summary: "apt warn".to_string(),
+        message: "APT cache warning".to_string(),
+    });
+    state.apply_summary(&summary_with_warning);
+
+    let anim = state.finish_anim.expect("finish_anim stays active");
+    assert!(
+        anim.elapsed >= Duration::from_millis(400),
+        "finish_anim elapsed must not reset on apply_summary: {:?}",
+        anim.elapsed
+    );
+    assert!(
+        (anim.progress() - (400.0 / 1500.0)).abs() < 0.01,
+        "unexpected progress {}",
+        anim.progress()
+    );
+    assert_eq!(anim.outcome, FinishOutcome::Attention);
+    assert_eq!(state.finish_outcome(), FinishOutcome::Attention);
+
+    // Tick 1200ms (past 1500ms total): animation settles and poll interval drops to 250ms.
+    state.tick(Duration::from_millis(1200));
+    assert!(state.finish_anim.is_none());
+    assert!(!state.is_animating());
+    assert_eq!(state.poll_interval(), Duration::from_millis(250));
+
+    // External firewall-result after settlement updates finish_outcome without retriggering finish_anim.
+    let tmp = TempDir::new().expect("tempdir");
+    let state_dir = tmp.path();
+    let mut fw_state = make_state(TuiMode::Apply);
+    fw_state.prepare_for_run(RunPhase::Applying, None);
+    fw_state.apply_event(&AppEvent::FirewallCountdown {
+        seconds_remaining: 60,
+        total_seconds: 120,
+    });
+    let mut pending_summary = dummy_summary(
+        RunMode::Apply,
+        vec![ModuleRunRecord {
+            module: ModuleId::Ufw,
+            status: ModuleStatus::NeedsAction,
+            detail: "confirm firewall".to_string(),
+            elapsed_ms: 200,
+            last_outcome: "needs_action".to_string(),
+        }],
+        0,
+    );
+    pending_summary.notes.push(NoteRecord {
+        kind: NoteKind::Action,
+        module: ModuleId::Ufw,
+        summary: "confirm firewall".to_string(),
+        message: "Confirm firewall changes from a new SSH session".to_string(),
+    });
+    fw_state.apply_event(&AppEvent::Finished {
+        exit_code: 0,
+        summary: "Done".to_string(),
+    });
+    fw_state.apply_summary(&pending_summary);
+    fw_state.tick(Duration::from_millis(1600));
+    assert!(fw_state.is_finished());
+    assert!(fw_state.finish_anim.is_none());
+    assert_eq!(fw_state.finish_outcome(), FinishOutcome::Attention);
+
+    fs::write(state_dir.join("firewall-result"), "run-1 confirmed\n").expect("write confirmed");
+    fw_state.sync_firewall_state_from_dir(state_dir, "run-1");
+    assert!(fw_state.is_finished());
+    assert!(fw_state.finish_anim.is_none());
+    assert_eq!(fw_state.finish_outcome(), FinishOutcome::Success);
+
+    // Rolled back result updates finish_outcome to Failed without retriggering finish_anim.
+    fw_state.apply_event(&AppEvent::FirewallCountdown {
+        seconds_remaining: 10,
+        total_seconds: 120,
+    });
+    fs::write(state_dir.join("firewall-result"), "run-1 rolled_back\n").expect("write rolled_back");
+    fw_state.sync_firewall_state_from_dir(state_dir, "run-1");
+    assert!(fw_state.is_finished());
+    assert!(fw_state.finish_anim.is_none());
+    assert_eq!(fw_state.finish_outcome(), FinishOutcome::Failed);
+
+    // Setup dry-run plan triggers FinishAnimation with is_setup_plan == true and duration == 1000ms while is_finished() == false.
+    let mut setup_state = make_state(TuiMode::Setup);
+    setup_state.prepare_for_run(RunPhase::Planning, None);
+    setup_state.apply_event(&AppEvent::Finished {
+        exit_code: 0,
+        summary: "Dry run complete".to_string(),
+    });
+    assert!(!setup_state.is_finished());
+    let setup_anim = setup_state
+        .finish_anim
+        .expect("setup dry-run plan triggers finish_anim");
+    assert!(setup_anim.is_setup_plan);
+    assert_eq!(setup_anim.duration, SETUP_PLAN_ANIM_DURATION);
+
+    // Plan and Status start with is_finished() == false and finish_anim.is_none().
+    for mode in [TuiMode::Plan, TuiMode::Status] {
+        let initial = make_state(mode);
+        assert!(!initial.is_finished(), "{mode:?} must not start finished");
+        assert!(
+            initial.finish_anim.is_none(),
+            "{mode:?} must not start with finish_anim"
+        );
+    }
+}
+
+#[test]
+fn completed_modules_count_and_percent_handle_removals_failed_removals_and_fail_fast() {
+    let mut cfg = load_and_validate("{}").expect("empty config");
+    cfg.docker.enabled = false;
+    let mut inv = Inventory::default();
+    inv.docker.managed = true;
+    inv.docker.service_managed = true;
+
+    // 1. Setup with only Docker disabled & managed (PendingRemoval, elapsed_ms: None) -> (0, 1), 0%
+    let setup = AppState::new(
+        TuiMode::Setup,
+        cfg.clone(),
+        "Ubuntu 24.04 LTS".to_string(),
+        sample_accounts(),
+        vec!["alice".to_string()],
+        Vec::new(),
+        Vec::new(),
+        None,
+        None,
+        "vm-init".to_string(),
+        None,
+        Redactor::default(),
+    )
+    .with_inventory(InventoryLoadState::Loaded(inv.clone()));
+    assert_eq!(setup.completed_modules_count(), (0, 1));
+    assert_eq!(setup.completion_percent(), 0);
+
+    // 2. Finished Plan where Docker ends PendingRemoval with elapsed_ms: Some(50) -> (1, 1), 100%
+    let mut plan = AppState::new(
+        TuiMode::Plan,
+        cfg.clone(),
+        "Ubuntu 24.04 LTS".to_string(),
+        sample_accounts(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        None,
+        "vm-init".to_string(),
+        None,
+        Redactor::default(),
+    )
+    .with_inventory(InventoryLoadState::Loaded(inv.clone()));
+    plan.prepare_for_run(RunPhase::Planning, None);
+    let plan_summary = dummy_summary(
+        RunMode::Plan,
+        vec![ModuleRunRecord {
+            module: ModuleId::Docker,
+            status: ModuleStatus::PendingRemoval,
+            detail: "would remove docker".to_string(),
+            elapsed_ms: 50,
+            last_outcome: String::new(),
+        }],
+        0,
+    );
+    plan.apply_summary(&plan_summary);
+    assert_eq!(plan.completed_modules_count(), (1, 1));
+    assert_eq!(plan.completion_percent(), 100);
+
+    // 3. Finished Apply where disabled Docker removal fails (Failed, removal_targeted: true) -> (1, 1), 100%
+    let mut apply = AppState::new(
+        TuiMode::Apply,
+        cfg.clone(),
+        "Ubuntu 24.04 LTS".to_string(),
+        sample_accounts(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        None,
+        "vm-init".to_string(),
+        None,
+        Redactor::default(),
+    )
+    .with_inventory(InventoryLoadState::Loaded(inv));
+    apply.prepare_for_run(RunPhase::Applying, None);
+    let mut failed_removal_summary = dummy_summary(
+        RunMode::Apply,
+        vec![ModuleRunRecord {
+            module: ModuleId::Docker,
+            status: ModuleStatus::Failed,
+            detail: "removal failed".to_string(),
+            elapsed_ms: 80,
+            last_outcome: "failed".to_string(),
+        }],
+        1,
+    );
+    failed_removal_summary.failed_modules = vec![ModuleId::Docker];
+    apply.apply_summary(&failed_removal_summary);
+    assert_eq!(apply.completed_modules_count(), (1, 1));
+    assert_eq!(apply.completion_percent(), 100);
+
+    // 4. --fail-fast apply with 2 finished (Ok, Failed) and 2 NotRun -> (2, 4), 50%
+    let mut ff_cfg = load_and_validate("{}").expect("empty config");
+    ff_cfg.apt.enabled = true;
+    ff_cfg.dns.enabled = true;
+    ff_cfg.ufw.enabled = true;
+    ff_cfg.shell.enabled = true;
+    let mut ff_state = AppState::new(
+        TuiMode::Apply,
+        ff_cfg,
+        "Ubuntu 24.04 LTS".to_string(),
+        sample_accounts(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        None,
+        "vm-init".to_string(),
+        None,
+        Redactor::default(),
+    );
+    ff_state.prepare_for_run(RunPhase::Applying, None);
+    let mut ff_summary = dummy_summary(
+        RunMode::Apply,
+        vec![
+            ModuleRunRecord {
+                module: ModuleId::Apt,
+                status: ModuleStatus::Ok,
+                detail: "ok".to_string(),
+                elapsed_ms: 100,
+                last_outcome: "ok".to_string(),
+            },
+            ModuleRunRecord {
+                module: ModuleId::Dns,
+                status: ModuleStatus::Failed,
+                detail: "failed".to_string(),
+                elapsed_ms: 120,
+                last_outcome: "failed".to_string(),
+            },
+            ModuleRunRecord {
+                module: ModuleId::Ufw,
+                status: ModuleStatus::NotRun,
+                detail: "fail-fast".to_string(),
+                elapsed_ms: 0,
+                last_outcome: String::new(),
+            },
+            ModuleRunRecord {
+                module: ModuleId::Shell,
+                status: ModuleStatus::NotRun,
+                detail: "fail-fast".to_string(),
+                elapsed_ms: 0,
+                last_outcome: String::new(),
+            },
+        ],
+        1,
+    );
+    ff_summary.failed_modules = vec![ModuleId::Dns];
+    ff_state.apply_summary(&ff_summary);
+    assert_eq!(ff_state.completed_modules_count(), (2, 4));
+    assert_eq!(ff_state.completion_percent(), 50);
+
+    // 5. Finished run with all modules disabled/skipped (0/0, is_finished() == true) -> 100%
+    let mut empty_state = AppState::new(
+        TuiMode::Apply,
+        cfg,
+        "Ubuntu 24.04 LTS".to_string(),
+        sample_accounts(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        None,
+        "vm-init".to_string(),
+        None,
+        Redactor::default(),
+    );
+    empty_state.prepare_for_run(RunPhase::Applying, None);
+    empty_state.apply_summary(&dummy_summary(RunMode::Apply, Vec::new(), 0));
+    assert!(empty_state.is_finished());
+    assert_eq!(empty_state.completed_modules_count(), (0, 0));
+    assert_eq!(empty_state.completion_percent(), 100);
+}
+
+#[test]
+fn finish_outcome_drift_ack_and_esc_dismiss_behavior() {
+    let mut state = make_state(TuiMode::Apply);
+    state.prepare_for_run(RunPhase::Applying, None);
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Ufw,
+        resource: "/etc/ufw/ufw.conf".to_string(),
+        expected: "IPV6=yes".to_string(),
+        observed: "IPV6=no".to_string(),
+        reason: "local change".to_string(),
+    });
+    state.apply_event(&AppEvent::Finished {
+        exit_code: 0,
+        summary: "Done".to_string(),
+    });
+
+    let ufw_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::Ufw)
+        .expect("ufw");
+    state.selected_module_idx = ufw_idx;
+    assert!(state.is_showing_selected_drift());
+    assert_eq!(state.finish_outcome(), FinishOutcome::Attention);
+
+    // Esc dismisses drift view for the selected module.
+    assert_eq!(state.handle_key(key(KeyCode::Esc)), UserAction::None);
+    assert!(state.drift_view_dismissed);
+    assert!(!state.is_showing_selected_drift());
+
+    // Pressing `d` restores drift view.
+    assert_eq!(state.handle_key(key(KeyCode::Char('d'))), UserAction::None);
+    assert!(!state.drift_view_dismissed);
+    assert!(state.is_showing_selected_drift());
+
+    // Esc again, then switching module selection clears drift_view_dismissed.
+    assert_eq!(state.handle_key(key(KeyCode::Esc)), UserAction::None);
+    assert!(state.drift_view_dismissed);
+    state.focus = FocusPane::Modules;
+    state.handle_key(key(KeyCode::Down));
+    assert!(!state.drift_view_dismissed);
+
+    // Re-select ufw and acknowledge all drifts with `k` -> transitions finish_outcome to Success.
+    state.selected_module_idx = ufw_idx;
+    assert!(state.is_showing_selected_drift());
+    assert_eq!(state.handle_key(key(KeyCode::Char('k'))), UserAction::None);
+    assert_eq!(state.unacknowledged_drift_count(), 0);
+    assert_eq!(state.finish_outcome(), FinishOutcome::Success);
+}
+
+#[test]
+fn mouse_toggle_key_m_and_hit_map_reverse_priority() {
+    let mut state = make_state(TuiMode::Setup);
+    assert!(state.mouse_enabled);
+
+    // `M` toggles mouse_enabled and returns SetMouseCapture.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('M'))),
+        UserAction::SetMouseCapture(false)
+    );
+    assert!(!state.mouse_enabled);
+    assert_eq!(
+        state.banner.as_ref().map(|b| b.tone),
+        Some(BannerTone::Info)
+    );
+
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('M'))),
+        UserAction::SetMouseCapture(true)
+    );
+    assert!(state.mouse_enabled);
+    assert_eq!(
+        state.banner.as_ref().map(|b| b.tone),
+        Some(BannerTone::Info)
+    );
+
+    // Inside active filter input, `M` appends 'M' to filter_text without toggling mouse.
+    state.handle_key(key(KeyCode::Char('/')));
+    assert!(state.filter_input_active);
+    assert_eq!(state.handle_key(key(KeyCode::Char('M'))), UserAction::None);
+    assert!(state.mouse_enabled);
+    assert_eq!(state.filter_text, "M");
+
+    // HitMap returns last-pushed overlapping HitTarget and None outside bounds.
+    let mut hit_map = HitMap::default();
+    let areas = compute_layout(Rect::new(0, 0, 120, 36), &state);
+    hit_map.reset(areas);
+    hit_map.push(
+        Rect::new(10, 5, 20, 10),
+        HitTarget::FocusPane(FocusPane::Inspector),
+    );
+    hit_map.push(
+        Rect::new(12, 6, 8, 1),
+        HitTarget::TriggerKey(KeyAction::RunPlan),
+    );
+    hit_map.push(Rect::new(0, 0, 0, 5), HitTarget::ClearFilter);
+
+    assert_eq!(
+        hit_map.hit_test(15, 6),
+        Some(&HitTarget::TriggerKey(KeyAction::RunPlan))
+    );
+    assert_eq!(
+        hit_map.hit_test(15, 8),
+        Some(&HitTarget::FocusPane(FocusPane::Inspector))
+    );
+    assert_eq!(hit_map.hit_test(9, 6), None);
+    assert_eq!(hit_map.hit_test(30, 6), None);
+    assert_eq!(hit_map.hit_test(0, 2), None);
+    assert_eq!(
+        hit_map.rects_for(|t| matches!(t, HitTarget::TriggerKey(KeyAction::RunPlan))),
+        vec![Rect::new(12, 6, 8, 1)]
+    );
+    assert!(hit_map
+        .rects_for(|t| matches!(t, HitTarget::ClearFilter))
+        .is_empty());
 }
