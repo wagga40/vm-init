@@ -45,9 +45,9 @@ jobs:
       - name: Ensure build and API tools
         run: |
           set -euo pipefail
-          if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1 || ! command -v file >/dev/null 2>&1 || ! command -v xz >/dev/null 2>&1; then
+          if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1 || ! command -v file >/dev/null 2>&1 || ! command -v xz >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
             apt-get update -qq
-            apt-get install -y -qq ca-certificates curl jq file xz-utils
+            apt-get install -y -qq ca-certificates curl jq file xz-utils cmake build-essential
           fi
           if ! command -v rustup >/dev/null 2>&1; then
             curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --component rustfmt,clippy

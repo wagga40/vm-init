@@ -17,6 +17,10 @@ jobs:
       - name: Ensure Rust toolchain and linters
         run: |
           set -euo pipefail
+          if ! command -v curl >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1 || ! command -v shellcheck >/dev/null 2>&1; then
+            apt-get update -qq
+            apt-get install -y -qq ca-certificates curl cmake build-essential shellcheck
+          fi
           if ! command -v rustup >/dev/null 2>&1; then
             curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --component rustfmt,clippy
             echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
@@ -24,10 +28,6 @@ jobs:
           else
             rustup component add rustfmt clippy
           fi
-          command -v shellcheck >/dev/null 2>&1 || {
-            apt-get update -qq
-            apt-get install -y -qq shellcheck
-          }
 
       - name: Check formatting
         run: cargo fmt --check
@@ -80,6 +80,10 @@ jobs:
       - name: Ensure Rust toolchain
         run: |
           set -euo pipefail
+          if ! command -v curl >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
+            apt-get update -qq
+            apt-get install -y -qq ca-certificates curl cmake build-essential
+          fi
           if ! command -v cargo >/dev/null 2>&1; then
             curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
             echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
@@ -99,16 +103,16 @@ jobs:
       - name: Ensure build prerequisites (Rust, musl targets, zig, cargo-zigbuild)
         run: |
           set -euo pipefail
+          if ! command -v curl >/dev/null 2>&1 || ! command -v file >/dev/null 2>&1 || ! command -v xz >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
+            apt-get update -qq
+            apt-get install -y -qq ca-certificates curl file xz-utils cmake build-essential
+          fi
           if ! command -v rustup >/dev/null 2>&1; then
             curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
             echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
             export PATH="${HOME}/.cargo/bin:${PATH}"
           fi
           rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-          if ! command -v file >/dev/null 2>&1 || ! command -v xz >/dev/null 2>&1; then
-            apt-get update -qq
-            apt-get install -y -qq file xz-utils
-          fi
           if ! command -v zig >/dev/null 2>&1; then
             zig_ver="0.14.1"
             zig_arch="$(uname -m)"
