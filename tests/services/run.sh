@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
 # Real package, firewall, resolver, fail2ban, and shell tests, restricted to a disposable container.
 set -euo pipefail
+provider_dns_pid=""
+cleanup_service_test() {
+  if [[ -n "$provider_dns_pid" ]]; then
+    kill "$provider_dns_pid" 2>/dev/null || true
+    wait "$provider_dns_pid" 2>/dev/null || true
+  fi
+}
 service_test_failure() {
   local line="$1" failed_command="$2" log
   echo "Service check failed at line $line: $failed_command" >&2
-  for log in drift.log rollback.log unchanged-dns.log fail2ban-drift.log shell-second-pass.log shell-symlink.log; do
-    if [[ -f "$log" ]]; then cat "$log" >&2; fi
+  for log in drift.log rollback.log unchanged-dns.log fail2ban-drift.log shell-second-pass.log shell-symlink.log /tmp/provider-dns.log; do
+    if [[ -s "$log" ]]; then cat "$log" >&2; fi
   done
 }
+trap cleanup_service_test EXIT
 trap 'service_test_failure "$LINENO" "$BASH_COMMAND"' ERR
 [[ -f /.dockerenv && "${VM_INIT_SERVICE_TEST:-}" == 1 ]] || {
   echo 'Run only in the dedicated service-test container.' >&2
@@ -108,15 +116,33 @@ PY
   printf 'Real dpkg Ctrl+C cancellation checks passed.\n'
 )
 
-# Docker bind-mounts resolv.conf. Give this container its own replaceable file.
-cp /etc/resolv.conf /tmp/container-resolv.conf
+# Use local loopback DNS responders so live service tests exercise real systemd,
+# systemd-resolved drop-ins, per-link pinning, drift/rollback, and clean removal
+# without making external network or GitHub API requests.
+install -m 0755 /src/tests/services/mock-dns.py /usr/local/bin/dnsproxy
+python3 /src/tests/services/mock-dns.py --listen=127.0.0.1 --port=5355 --answer=192.0.2.1 \
+  </dev/null >/tmp/provider-dns.log 2>&1 &
+provider_dns_pid=$!
+for _ in {1..50}; do
+  if grep -q . <<< "$(ss -lunH "sport = :5355" 2>/dev/null)"; then break; fi
+  sleep 0.1
+done
+grep -q '127\.0\.0\.1:5355' <<< "$(ss -lunH "sport = :5355")"
+
+# Docker bind-mounts resolv.conf. Give this container its own replaceable file
+# pointing at systemd-resolved's stub listener, backed by the local provider DNS.
 umount /etc/resolv.conf
-cp /tmp/container-resolv.conf /etc/resolv.conf
+printf 'nameserver 127.0.0.53\noptions edns0 trust-ad\n' > /etc/resolv.conf
 # Seed an earlier DNS setting to exercise resolved's list accumulation.
-bootstrap=$(awk '/^nameserver / {print $2; exit}' /etc/resolv.conf)
 mkdir -p /etc/systemd/resolved.conf.d
-printf '[Resolve]\nDNS=%s\n' "$bootstrap" > /etc/systemd/resolved.conf.d/10-provider.conf
+cat > /etc/systemd/resolved.conf.d/10-provider.conf <<'EOF'
+[Resolve]
+DNS=127.0.0.1:5355
+FallbackDNS=
+DNSStubListener=yes
+EOF
 systemctl restart systemd-resolved
+grep -q '^192\.0\.2\.1 ' <<< "$(getent ahostsv4 example.com)"
 
 cat > service-test.yml <<'YAML'
 ufw:
@@ -126,10 +152,10 @@ ufw:
   allow: [OpenSSH, 51820/udp]
 dns:
   enabled: true
-  server: https://dns.google/dns-query
+  server: https://dns.invalid/dns-query
   listen_address: 127.0.0.1
   listen_port: 5353
-  bootstrap: [8.8.8.8, 8.8.4.4]
+  bootstrap: [127.0.0.1]
 YAML
 
 # 2. Real UFW Fail2ban preservation, SSH confirmation, and 5-second systemd rollback timer.
@@ -169,6 +195,7 @@ grep -q '195.178.110.30' <<< "$(ufw status)"
 # automatic rollback on conflict, and unchanged second-pass inode/PID idempotency.
 /work/vm-init apply --config service-test.yml --only dns --no-log
 resolvectl dns
+grep -q '^192\.0\.2\.53 ' <<< "$(getent ahostsv4 example.com)"
 /work/vm-init status --config service-test.yml --only dns
 /work/vm-init apply --config service-test.yml --only dns --no-log
 /work/vm-init status --json --config service-test.yml > status.json
@@ -302,7 +329,8 @@ YAML
 /work/vm-init apply --config remove-test.yml --only ufw,fail2ban,dns --no-log
 if systemctl is-active --quiet dnsproxy; then echo 'dnsproxy still active after removal' >&2; exit 1; fi
 [[ ! -e /etc/systemd/resolved.conf.d/99-vm-init-dnsproxy.conf ]]
-getent hosts example.com >/dev/null
+[[ ! -L /etc/resolv.conf ]]
+grep -q '^192\.0\.2\.1 ' <<< "$(getent ahostsv4 example.com)"
 if systemctl is-active --quiet fail2ban; then echo 'fail2ban still active after removal' >&2; exit 1; fi
 [[ ! -e /etc/fail2ban/jail.d/vm-init.local ]]
 grep -q 'Status: inactive' <<< "$(ufw status)"
