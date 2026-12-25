@@ -1,0 +1,386 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+
+use crate::config::ModuleId;
+use crate::events::{LogLevel, NoteKind};
+use crate::layout::write_atomic_file;
+use crate::modules::{require_commands, Module, ModuleCtx, ModuleError, ModuleOutcome};
+use crate::reconcile::ReconcileAction;
+
+const KERNEL_KEY: &str = "kernel.mitigations_off";
+const MITIGATIONS_TOKEN: &str = "mitigations=off";
+const GRUB_VAR: &str = "GRUB_CMDLINE_LINUX_DEFAULT=";
+
+pub struct KernelModule;
+
+impl Module for KernelModule {
+    fn id(&self) -> ModuleId {
+        ModuleId::Kernel
+    }
+
+    fn description(&self) -> &'static str {
+        "Manage kernel boot parameters in /etc/default/grub"
+    }
+
+    fn inspect(&self, ctx: &mut ModuleCtx<'_>) -> Result<()> {
+        let _ = inspect_kernel(ctx)?;
+        Ok(())
+    }
+
+    fn plan(&self, ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
+        Ok(vec![format!(
+            "Requested boot parameter: mitigations_off={}",
+            ctx.config.kernel.mitigations_off
+        )])
+    }
+
+    fn apply(&self, ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome> {
+        let note_start = ctx.notes.len();
+        let grub_path = ctx.grub_defaults_path();
+        if !grub_path.is_file() {
+            ctx.emit_warn(
+                ModuleId::Kernel,
+                format!(
+                    "{} not found — skipping kernel parameter changes",
+                    grub_path.display()
+                ),
+            );
+            return Ok(ctx.outcome_since(ModuleId::Kernel, note_start));
+        }
+
+        let (action, desired, observed) = inspect_kernel(ctx)?;
+        if action == ReconcileAction::Drift {
+            return Ok(ModuleOutcome::Drift);
+        }
+
+        if action == ReconcileAction::Unchanged {
+            if ctx.reconciler.pending_path(KERNEL_KEY)?.is_file() {
+                require_commands(ctx, ModuleId::Kernel, &["update-grub"])?;
+                run_update_grub(ctx)?;
+            }
+            ctx.reconciler
+                .accept(ModuleId::Kernel, KERNEL_KEY, None, desired, observed, false)?;
+            if !verify_kernel(ctx)? {
+                return Ok(ModuleOutcome::Failed);
+            }
+            return Ok(ctx.outcome_since(ModuleId::Kernel, note_start));
+        }
+
+        ctx.reconciler.begin(KERNEL_KEY, desired, observed)?;
+
+        let content = fs::read_to_string(&grub_path).map_err(|source| ModuleError::Io {
+            path: grub_path.clone(),
+            source,
+        })?;
+        let want = ctx.config.kernel.mitigations_off;
+        let has = grub_cmdline_has(&content, MITIGATIONS_TOKEN);
+        let mut changed = false;
+
+        if want && !has {
+            ctx.emit_step(
+                Some(ModuleId::Kernel),
+                "Adding mitigations=off to GRUB_CMDLINE_LINUX_DEFAULT",
+            );
+            let updated = grub_cmdline_add(&content, MITIGATIONS_TOKEN)?;
+            backup_grub_once(ctx, &grub_path)?;
+            write_atomic_file(&grub_path, updated.as_bytes(), 0o644).map_err(|source| {
+                ModuleError::Io {
+                    path: grub_path.clone(),
+                    source,
+                }
+            })?;
+            changed = true;
+            ctx.emit_log(
+                Some(ModuleId::Kernel),
+                LogLevel::Ok,
+                "mitigations=off added",
+            );
+        } else if !want && has {
+            ctx.emit_step(
+                Some(ModuleId::Kernel),
+                "Removing mitigations=off from GRUB_CMDLINE_LINUX_DEFAULT",
+            );
+            let updated = grub_cmdline_remove(&content, MITIGATIONS_TOKEN)?;
+            backup_grub_once(ctx, &grub_path)?;
+            write_atomic_file(&grub_path, updated.as_bytes(), 0o644).map_err(|source| {
+                ModuleError::Io {
+                    path: grub_path.clone(),
+                    source,
+                }
+            })?;
+            changed = true;
+            ctx.emit_log(
+                Some(ModuleId::Kernel),
+                LogLevel::Ok,
+                "mitigations=off removed",
+            );
+        } else if want {
+            ctx.emit_log(
+                Some(ModuleId::Kernel),
+                LogLevel::Skip,
+                "mitigations=off already in GRUB_CMDLINE_LINUX_DEFAULT",
+            );
+        }
+
+        if changed {
+            if !ctx.runner.is_installed("update-grub") {
+                ctx.emit_warn(
+                    ModuleId::Kernel,
+                    "update-grub not found — bootloader config not regenerated",
+                );
+                return Err(ModuleError::MissingCommand("update-grub".to_string()).into());
+            }
+            ctx.emit_step(Some(ModuleId::Kernel), "Running update-grub");
+            run_update_grub(ctx)?;
+            ctx.emit_log(
+                Some(ModuleId::Kernel),
+                LogLevel::Ok,
+                "update-grub complete (reboot to apply)",
+            );
+            ctx.add_note(
+                NoteKind::Action,
+                ModuleId::Kernel,
+                "reboot required",
+                "Reboot when convenient to apply the changed kernel boot parameters.",
+            );
+        }
+
+        ctx.reconciler.accept(
+            ModuleId::Kernel,
+            KERNEL_KEY,
+            None,
+            desired,
+            desired,
+            changed,
+        )?;
+        Ok(ctx.outcome_since(ModuleId::Kernel, note_start))
+    }
+
+    fn verify(&self, ctx: &mut ModuleCtx<'_>) -> Result<bool> {
+        verify_kernel(ctx)
+    }
+}
+
+fn grub_backup_path(grub_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.vm-init.bak", grub_path.display()))
+}
+
+fn inspect_kernel(
+    ctx: &mut ModuleCtx<'_>,
+) -> Result<(ReconcileAction, &'static str, &'static str)> {
+    let grub_path = ctx.grub_defaults_path();
+    let desired = if ctx.config.kernel.mitigations_off {
+        "true"
+    } else {
+        "false"
+    };
+    let observed = match fs::read_to_string(&grub_path) {
+        Ok(content) if grub_cmdline_has(&content, MITIGATIONS_TOKEN) => "true",
+        _ => "false",
+    };
+    let legacy = ctx.is_legacy(ModuleId::Kernel) || grub_backup_path(&grub_path).is_file();
+    let action = ctx.reconciler.decide(
+        ModuleId::Kernel,
+        KERNEL_KEY,
+        None,
+        desired,
+        observed,
+        legacy,
+    )?;
+    Ok((action, desired, observed))
+}
+
+fn backup_grub_once(ctx: &ModuleCtx<'_>, grub_path: &Path) -> Result<()> {
+    let backup = grub_backup_path(grub_path);
+    if backup.exists() {
+        return Ok(());
+    }
+    let meta = fs::metadata(grub_path).map_err(|source| ModuleError::Io {
+        path: grub_path.to_path_buf(),
+        source,
+    })?;
+    fs::copy(grub_path, &backup).map_err(|source| ModuleError::Io {
+        path: backup.clone(),
+        source,
+    })?;
+    fs::set_permissions(&backup, meta.permissions()).map_err(|source| ModuleError::Io {
+        path: backup.clone(),
+        source,
+    })?;
+    ctx.emit_log(
+        Some(ModuleId::Kernel),
+        LogLevel::Info,
+        format!("Backed up {} → {}", grub_path.display(), backup.display()),
+    );
+    Ok(())
+}
+
+fn run_update_grub(ctx: &ModuleCtx<'_>) -> Result<()> {
+    let out = ctx.runner.run_quiet("update-grub", &[])?;
+    if !out.success() {
+        return Err(ModuleError::CommandFailed {
+            command: "update-grub".to_string(),
+            message: out.stderr.trim().to_string(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn verify_kernel(ctx: &mut ModuleCtx<'_>) -> Result<bool> {
+    let grub_path = ctx.grub_defaults_path();
+    if !grub_path.is_file() {
+        ctx.emit_log(
+            Some(ModuleId::Kernel),
+            LogLevel::Skip,
+            format!("{} not found", grub_path.display()),
+        );
+        return Ok(true);
+    }
+
+    let content = fs::read_to_string(&grub_path).map_err(|source| ModuleError::Io {
+        path: grub_path.clone(),
+        source,
+    })?;
+    let want = ctx.config.kernel.mitigations_off;
+    let configured = grub_cmdline_has(&content, MITIGATIONS_TOKEN);
+
+    if configured != want {
+        ctx.emit_log(
+            Some(ModuleId::Kernel),
+            LogLevel::Fail,
+            format!(
+                "GRUB_CMDLINE_LINUX_DEFAULT disagrees with config (mitigations_off: want {want}, found {configured})"
+            ),
+        );
+        return Ok(false);
+    }
+    ctx.emit_log(
+        Some(ModuleId::Kernel),
+        LogLevel::Ok,
+        format!("grub cmdline matches config (mitigations_off: {want})"),
+    );
+
+    let cmdline_path = ctx.proc_cmdline_path();
+    let Ok(cmdline) = fs::read_to_string(&cmdline_path) else {
+        ctx.emit_log(
+            Some(ModuleId::Kernel),
+            LogLevel::Skip,
+            format!(
+                "{} unreadable — running kernel not checked",
+                cmdline_path.display()
+            ),
+        );
+        return Ok(true);
+    };
+    let running = cmdline
+        .split_whitespace()
+        .any(|tok| tok == MITIGATIONS_TOKEN);
+    if running != configured {
+        ctx.emit_log(
+            Some(ModuleId::Kernel),
+            LogLevel::Info,
+            "Running kernel does not match grub yet — reboot pending",
+        );
+        ctx.add_note(
+            NoteKind::Action,
+            ModuleId::Kernel,
+            "reboot required",
+            "Reboot when convenient to apply the configured kernel boot parameters, then run status.",
+        );
+        return Ok(true);
+    }
+
+    ctx.emit_log(
+        Some(ModuleId::Kernel),
+        LogLevel::Ok,
+        format!("running kernel matches (mitigations=off: {running})"),
+    );
+    Ok(true)
+}
+
+fn grub_cmdline_value(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix(GRUB_VAR) {
+            let unquoted = strip_outer_quotes(rest);
+            return Some(unquoted.to_string());
+        }
+    }
+    None
+}
+
+fn strip_outer_quotes(value: &str) -> &str {
+    let trimmed = value.trim_end_matches('\r');
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return inner;
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+    {
+        return inner;
+    }
+    trimmed
+}
+
+fn grub_cmdline_has(content: &str, needle: &str) -> bool {
+    grub_cmdline_value(content).is_some_and(|val| val.split_whitespace().any(|tok| tok == needle))
+}
+
+fn grub_cmdline_add(content: &str, param: &str) -> Result<String> {
+    let current = grub_cmdline_value(content).unwrap_or_default();
+    let new_value = if current.is_empty() {
+        param.to_string()
+    } else {
+        format!("{current} {param}")
+    };
+    grub_cmdline_set(content, &new_value)
+}
+
+fn grub_cmdline_remove(content: &str, param: &str) -> Result<String> {
+    let Some(current) = grub_cmdline_value(content) else {
+        return Ok(content.to_string());
+    };
+    let tokens: Vec<&str> = current
+        .split_whitespace()
+        .filter(|tok| *tok != param)
+        .collect();
+    let new_value = tokens.join(" ");
+    grub_cmdline_set(content, &new_value)
+}
+
+fn grub_cmdline_set(content: &str, new_value: &str) -> Result<String> {
+    if new_value.contains('"') {
+        return Err(ModuleError::InvalidGrubValue(format!(
+            "kernel cmdline value must not contain double quotes: {new_value}"
+        ))
+        .into());
+    }
+
+    let mut replaced = false;
+    let mut output = String::with_capacity(content.len() + new_value.len() + 32);
+    for line in content.lines() {
+        if !replaced && line.trim_start().starts_with(GRUB_VAR) {
+            output.push_str(GRUB_VAR);
+            output.push('"');
+            output.push_str(new_value);
+            output.push('"');
+            output.push('\n');
+            replaced = true;
+        } else {
+            output.push_str(line);
+            output.push('\n');
+        }
+    }
+    if !replaced {
+        output.push_str(GRUB_VAR);
+        output.push('"');
+        output.push_str(new_value);
+        output.push('"');
+        output.push('\n');
+    }
+    Ok(output)
+}

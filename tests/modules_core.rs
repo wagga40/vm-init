@@ -1,0 +1,1220 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crossbeam_channel::unbounded;
+use sha2::{Digest, Sha256};
+use tempfile::tempdir;
+
+use vm_init::config::accounts::TargetAccount;
+use vm_init::config::{load_and_validate, Config, ModuleId};
+use vm_init::events::{AppEvent, LogLevel, NoteKind};
+use vm_init::layout::Layout;
+use vm_init::modules::{blocked_reason, registry, ModuleCtx, ModuleFlags, ModuleOutcome};
+use vm_init::reconcile::{CmdExec, CmdOutput, ReconcileOptions, Reconciler};
+use vm_init::runtime::{CommandRunner, RuntimeError};
+use vm_init::state::StateStore;
+
+#[derive(Debug, Clone)]
+struct Call {
+    kind: String,
+    program: String,
+    args: Vec<String>,
+}
+
+type ProbeFn = Box<dyn Fn(&str, &[&str]) -> Result<CmdOutput, RuntimeError>>;
+type RunFn = Box<dyn Fn(&str, &[&str]) -> Result<CmdOutput, RuntimeError>>;
+type StatusFn = Box<dyn Fn(&str, &[&str]) -> i32>;
+type AptFn = Box<dyn Fn(&[&str]) -> Result<CmdOutput, RuntimeError>>;
+type DownloadFn = Box<dyn Fn(&str, &Path) -> Result<(), vm_init::reconcile::ReconcileError>>;
+
+struct FakeSystem {
+    installed: Vec<String>,
+    arch: String,
+    calls: RefCell<Vec<Call>>,
+    probe_fn: ProbeFn,
+    run_fn: RunFn,
+    status_fn: StatusFn,
+    apt_fn: AptFn,
+    download_fn: DownloadFn,
+}
+
+impl FakeSystem {
+    fn new(installed: &[&str]) -> Self {
+        Self {
+            installed: installed.iter().map(|s| (*s).to_string()).collect(),
+            arch: "amd64".to_string(),
+            calls: RefCell::new(Vec::new()),
+            probe_fn: Box::new(|_, _| {
+                Ok(CmdOutput {
+                    status: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }),
+            run_fn: Box::new(|_, _| {
+                Ok(CmdOutput {
+                    status: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }),
+            status_fn: Box::new(|_, _| 0),
+            apt_fn: Box::new(|_| {
+                Ok(CmdOutput {
+                    status: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }),
+            download_fn: Box::new(|url, _| {
+                Err(vm_init::reconcile::ReconcileError::CommandFailed {
+                    command: format!("download {url}"),
+                    message: "no handler configured".to_string(),
+                })
+            }),
+        }
+    }
+
+    fn with_probe(
+        mut self,
+        f: impl Fn(&str, &[&str]) -> Result<CmdOutput, RuntimeError> + 'static,
+    ) -> Self {
+        self.probe_fn = Box::new(f);
+        self
+    }
+
+    fn with_run(
+        mut self,
+        f: impl Fn(&str, &[&str]) -> Result<CmdOutput, RuntimeError> + 'static,
+    ) -> Self {
+        self.run_fn = Box::new(f);
+        self
+    }
+
+    fn with_status(mut self, f: impl Fn(&str, &[&str]) -> i32 + 'static) -> Self {
+        self.status_fn = Box::new(f);
+        self
+    }
+
+    fn with_apt(
+        mut self,
+        f: impl Fn(&[&str]) -> Result<CmdOutput, RuntimeError> + 'static,
+    ) -> Self {
+        self.apt_fn = Box::new(f);
+        self
+    }
+
+    fn with_download(
+        mut self,
+        f: impl Fn(&str, &Path) -> Result<(), vm_init::reconcile::ReconcileError> + 'static,
+    ) -> Self {
+        self.download_fn = Box::new(f);
+        self
+    }
+
+    fn record(&self, kind: &str, program: &str, args: &[&str]) {
+        self.calls.borrow_mut().push(Call {
+            kind: kind.to_string(),
+            program: program.to_string(),
+            args: args.iter().map(|s| (*s).to_string()).collect(),
+        });
+    }
+
+    fn recorded(&self) -> Vec<Call> {
+        self.calls.borrow().clone()
+    }
+}
+
+impl CmdExec for FakeSystem {
+    fn run_capture(
+        &self,
+        program: &str,
+        args: &[&str],
+    ) -> Result<CmdOutput, vm_init::reconcile::ReconcileError> {
+        self.probe(program, args).map_err(Into::into)
+    }
+
+    fn run_status(
+        &self,
+        program: &str,
+        args: &[&str],
+    ) -> Result<i32, vm_init::reconcile::ReconcileError> {
+        self.record("status", program, args);
+        Ok((self.status_fn)(program, args))
+    }
+
+    fn is_installed(&self, program: &str) -> bool {
+        self.installed.iter().any(|p| p == program)
+    }
+
+    fn download_file(
+        &self,
+        url: &str,
+        dest: &Path,
+    ) -> Result<(), vm_init::reconcile::ReconcileError> {
+        self.record("download", url, &[&dest.to_string_lossy()]);
+        (self.download_fn)(url, dest)
+    }
+}
+
+impl CommandRunner for FakeSystem {
+    fn run(&self, program: &str, args: &[&str]) -> Result<CmdOutput, RuntimeError> {
+        self.record("run", program, args);
+        (self.run_fn)(program, args)
+    }
+
+    fn run_quiet(&self, program: &str, args: &[&str]) -> Result<CmdOutput, RuntimeError> {
+        self.record("run_quiet", program, args);
+        (self.run_fn)(program, args)
+    }
+
+    fn probe(&self, program: &str, args: &[&str]) -> Result<CmdOutput, RuntimeError> {
+        self.record("probe", program, args);
+        (self.probe_fn)(program, args)
+    }
+
+    fn run_apt(&self, args: &[&str]) -> Result<CmdOutput, RuntimeError> {
+        self.record("run_apt", "apt-get", args);
+        (self.apt_fn)(args)
+    }
+
+    fn write_user_file(
+        &self,
+        account: &TargetAccount,
+        dest: &Path,
+        _content: &[u8],
+    ) -> Result<(), RuntimeError> {
+        self.record("write_user_file", &account.name, &[&dest.to_string_lossy()]);
+        Ok(())
+    }
+
+    fn run_as_user(
+        &self,
+        account: &TargetAccount,
+        program: &str,
+        args: &[&str],
+    ) -> Result<CmdOutput, RuntimeError> {
+        self.record(&format!("run_as_user:{}", account.name), program, args);
+        (self.run_fn)(program, args)
+    }
+
+    fn dpkg_arch(&self) -> Result<String, RuntimeError> {
+        Ok(self.arch.clone())
+    }
+
+    fn as_cmd_exec(&self) -> &dyn CmdExec {
+        self
+    }
+}
+
+fn ok_out(stdout: &str) -> Result<CmdOutput, RuntimeError> {
+    Ok(CmdOutput {
+        status: 0,
+        stdout: stdout.to_string(),
+        stderr: String::new(),
+    })
+}
+
+fn fail_out(status: i32, stderr: &str) -> Result<CmdOutput, RuntimeError> {
+    Ok(CmdOutput {
+        status,
+        stdout: String::new(),
+        stderr: stderr.to_string(),
+    })
+}
+
+fn test_layout(root: &Path) -> Layout {
+    Layout::new(
+        root.join("opt/vm-init"),
+        root.join("usr/local/bin"),
+        false,
+        None,
+    )
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    hex::encode(h.finalize())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_ctx<'a>(
+    config: &'a Config,
+    layout: &'a Layout,
+    state: &'a StateStore,
+    reconciler: &'a mut Reconciler,
+    runner: &'a dyn CommandRunner,
+    target_users: &'a [TargetAccount],
+    flags: ModuleFlags,
+    events: Option<&'a crossbeam_channel::Sender<AppEvent>>,
+    system_root: Option<PathBuf>,
+) -> ModuleCtx<'a> {
+    ModuleCtx::new(
+        config,
+        layout,
+        state,
+        reconciler,
+        runner,
+        None,
+        target_users,
+        flags,
+        events,
+        system_root,
+    )
+}
+
+fn module_by_id(id: ModuleId) -> Box<dyn vm_init::modules::Module> {
+    registry()
+        .into_iter()
+        .find(|m| m.id() == id)
+        .expect("module should be registered")
+}
+
+#[test]
+fn registry_contains_core_six_modules_in_canonical_order() {
+    let ids: Vec<ModuleId> = registry().into_iter().map(|m| m.id()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            ModuleId::Apt,
+            ModuleId::Kernel,
+            ModuleId::Docker,
+            ModuleId::Python,
+            ModuleId::GithubTools,
+            ModuleId::Yazi,
+        ]
+    );
+}
+
+#[test]
+fn apt_partitions_unavailable_packages_and_tracks_installed_upgraded_current() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let config = load_and_validate(
+        r#"
+apt:
+  enabled: true
+  packages:
+    core: [curl, git]
+    extra: [jq, curl, ghostpkg, virtpkg]
+"#,
+    )
+    .expect("config");
+
+    // Use Rc<RefCell<...>> so apt install actually mutates dpkg-query results.
+    let v_state = std::rc::Rc::new(RefCell::new(BTreeMap::from([
+        ("git".to_string(), "2.34.0".to_string()),
+        ("jq".to_string(), "1.6".to_string()),
+    ])));
+    let v_probe = v_state.clone();
+    let v_apt = v_state.clone();
+    let sys = FakeSystem::new(&["apt-get", "dpkg-query", "apt-cache"])
+        .with_probe(move |prog, args| match prog {
+            "apt-cache" if args.first() == Some(&"policy") => ok_out(
+                "\
+curl:
+  Candidate: 8.5.0
+ghostpkg:
+  Candidate: (none)
+git:
+  Candidate: 2.43.0
+jq:
+  Candidate: 1.6
+virtpkg:
+  Candidate: (none)
+",
+            ),
+            "apt-cache" if args.first() == Some(&"showpkg") => {
+                if args.last() == Some(&"virtpkg") {
+                    ok_out("Package: virtpkg\nReverse Provides:\nreal-provider 1.0\n")
+                } else {
+                    ok_out("Package: ghostpkg\nReverse Provides:\n")
+                }
+            }
+            "dpkg-query" => {
+                let pkg = args.last().copied().unwrap_or("");
+                let fmt = args.get(1).copied().unwrap_or("");
+                if let Some(v) = v_probe.borrow().get(pkg) {
+                    if fmt.contains("Version") {
+                        ok_out(&format!("install ok installed\t{v}\n"))
+                    } else {
+                        ok_out("install ok installed")
+                    }
+                } else {
+                    fail_out(1, "not installed")
+                }
+            }
+            _ => ok_out(""),
+        })
+        .with_apt(move |args| {
+            if args.first() == Some(&"install") {
+                assert!(!args.contains(&"ghostpkg"));
+                assert!(args.contains(&"virtpkg"));
+                let mut m = v_apt.borrow_mut();
+                m.insert("curl".to_string(), "8.5.0".to_string());
+                m.insert("virtpkg".to_string(), "1.0".to_string());
+                m.insert("git".to_string(), "2.43.0".to_string());
+            }
+            ok_out("")
+        });
+
+    let mut reconciler = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let (tx, _rx) = unbounded();
+    let mut ctx = make_ctx(
+        &config,
+        &layout,
+        &state,
+        &mut reconciler,
+        &sys,
+        &[],
+        ModuleFlags::default(),
+        Some(&tx),
+        Some(tmp.path().to_path_buf()),
+    );
+
+    let apt_mod = module_by_id(ModuleId::Apt);
+    let outcome = apt_mod.apply(&mut ctx).expect("apt apply");
+    assert_eq!(outcome, ModuleOutcome::Warned);
+    assert_eq!(ctx.tally.installed, 2); // curl, virtpkg
+    assert_eq!(ctx.tally.upgraded, 1); // git
+    assert_eq!(ctx.tally.current, 1); // jq
+    assert!(ctx
+        .notes
+        .iter()
+        .any(|n| n.kind == NoteKind::Warning && n.message.contains("ghostpkg")));
+
+    // Verify ignores ghostpkg (unavailable) and passes because curl/git/jq/virtpkg are installed.
+    assert!(apt_mod.verify(&mut ctx).expect("apt verify"));
+
+    // --no-upgrade skips apt-get update and installs only missing packages.
+    v_state.borrow_mut().remove("curl");
+    let no_upg_sys = FakeSystem::new(&["apt-get", "dpkg-query", "apt-cache"])
+        .with_probe(move |prog, args| match prog {
+            "apt-cache" if args.first() == Some(&"policy") => {
+                ok_out("curl:\n  Candidate: 8.5.0\ngit:\n  Candidate: 2.43.0\njq:\n  Candidate: 1.6\nghostpkg:\n  Candidate: (none)\nvirtpkg:\n  Candidate: (none)\n")
+            }
+            "apt-cache" if args.first() == Some(&"showpkg") => {
+                if args.last() == Some(&"virtpkg") {
+                    ok_out("Reverse Provides:\nreal-provider 1.0\n")
+                } else {
+                    ok_out("Reverse Provides:\n")
+                }
+            }
+            "dpkg-query" => {
+                let pkg = args.last().copied().unwrap_or("");
+                if let Some(v) = v_state.borrow().get(pkg) {
+                    ok_out(&format!("install ok installed\t{v}\n"))
+                } else {
+                    fail_out(1, "not installed")
+                }
+            }
+            _ => ok_out(""),
+        });
+    let mut reconciler2 = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut ctx2 = make_ctx(
+        &config,
+        &layout,
+        &state,
+        &mut reconciler2,
+        &no_upg_sys,
+        &[],
+        ModuleFlags {
+            no_upgrade: true,
+            ..ModuleFlags::default()
+        },
+        None,
+        Some(tmp.path().to_path_buf()),
+    );
+    let _ = apt_mod.apply(&mut ctx2).expect("apt no-upgrade");
+    let apt_calls: Vec<_> = no_upg_sys
+        .recorded()
+        .into_iter()
+        .filter(|c| c.kind == "run_apt")
+        .collect();
+    assert_eq!(apt_calls.len(), 1);
+    assert_eq!(apt_calls[0].args, vec!["install", "-y", "-q", "curl"]);
+
+    // --force passes --reinstall.
+    let mut reconciler3 = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let force_sys = FakeSystem::new(&["apt-get", "dpkg-query", "apt-cache"]).with_probe(
+        |prog, args| match prog {
+            "apt-cache" if args.first() == Some(&"policy") => {
+                ok_out("curl:\n  Candidate: 8.5.0\ngit:\n  Candidate: 2.43.0\njq:\n  Candidate: 1.6\nghostpkg:\n  Candidate: (none)\nvirtpkg:\n  Candidate: (none)\n")
+            }
+            "apt-cache" if args.first() == Some(&"showpkg") => ok_out("Reverse Provides:\n"),
+            "dpkg-query" => ok_out("install ok installed\t1.0\n"),
+            _ => ok_out(""),
+        },
+    );
+    let mut ctx3 = make_ctx(
+        &config,
+        &layout,
+        &state,
+        &mut reconciler3,
+        &force_sys,
+        &[],
+        ModuleFlags {
+            force: true,
+            ..ModuleFlags::default()
+        },
+        None,
+        Some(tmp.path().to_path_buf()),
+    );
+    let _ = apt_mod.apply(&mut ctx3).expect("apt force");
+    let force_apt: Vec<_> = force_sys
+        .recorded()
+        .into_iter()
+        .filter(|c| c.kind == "run_apt")
+        .collect();
+    assert!(force_apt
+        .iter()
+        .any(|c| c.args.first().map(String::as_str) == Some("update")));
+    assert!(force_apt
+        .iter()
+        .any(|c| c.args.contains(&"--reinstall".to_string())));
+}
+
+#[test]
+fn kernel_adds_removes_mitigations_off_backs_up_grub_once_and_detects_pending_reboot() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let grub_path = tmp.path().join("etc/default/grub");
+    let cmdline_path = tmp.path().join("proc/cmdline");
+    fs::create_dir_all(grub_path.parent().expect("grub parent")).expect("mkdir");
+    fs::create_dir_all(cmdline_path.parent().expect("cmdline parent")).expect("mkdir");
+
+    let original_grub = "GRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX_DEFAULT=\"quiet splash\"\n";
+    fs::write(&grub_path, original_grub).expect("write grub");
+    fs::write(&cmdline_path, "BOOT_IMAGE=/vmlinuz quiet splash\n").expect("write cmdline");
+
+    let sys = FakeSystem::new(&["update-grub"]);
+    let cfg_on =
+        load_and_validate("kernel:\n  enabled: true\n  mitigations_off: true\n").expect("cfg");
+    let mut reconciler = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let kernel_mod = module_by_id(ModuleId::Kernel);
+
+    {
+        let mut ctx = make_ctx(
+            &cfg_on,
+            &layout,
+            &state,
+            &mut reconciler,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = kernel_mod.apply(&mut ctx).expect("kernel apply on");
+        assert_eq!(outcome, ModuleOutcome::NeedsAction);
+        assert!(ctx
+            .notes
+            .iter()
+            .any(|n| { n.kind == NoteKind::Action && n.summary.contains("reboot required") }));
+    }
+
+    let updated = fs::read_to_string(&grub_path).expect("read grub");
+    assert!(updated.contains("GRUB_CMDLINE_LINUX_DEFAULT=\"quiet splash mitigations=off\""));
+    let backup_path = PathBuf::from(format!("{}.vm-init.bak", grub_path.display()));
+    assert_eq!(
+        fs::read_to_string(&backup_path).expect("read bak"),
+        original_grub
+    );
+    assert!(sys.recorded().iter().any(|c| c.program == "update-grub"));
+
+    // Verify detects running kernel disagrees with grub and emits reboot required action note.
+    {
+        let mut ctx = make_ctx(
+            &cfg_on,
+            &layout,
+            &state,
+            &mut reconciler,
+            &sys,
+            &[],
+            ModuleFlags {
+                verify: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert!(kernel_mod.verify(&mut ctx).expect("kernel verify"));
+        assert!(ctx
+            .notes
+            .iter()
+            .any(|n| { n.kind == NoteKind::Action && n.summary.contains("reboot required") }));
+    }
+
+    // Now disable mitigations_off: removes parameter and does NOT overwrite original backup.
+    let cfg_off =
+        load_and_validate("kernel:\n  enabled: true\n  mitigations_off: false\n").expect("cfg");
+    {
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut reconciler,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = kernel_mod.apply(&mut ctx).expect("kernel apply off");
+        assert_eq!(outcome, ModuleOutcome::NeedsAction);
+    }
+    let reverted = fs::read_to_string(&grub_path).expect("read reverted grub");
+    assert!(reverted.contains("GRUB_CMDLINE_LINUX_DEFAULT=\"quiet splash\""));
+    assert!(!reverted.contains("mitigations=off"));
+    assert_eq!(
+        fs::read_to_string(&backup_path).expect("read bak"),
+        original_grub
+    );
+
+    // Embedded double quotes in GRUB_CMDLINE_LINUX_DEFAULT must be rejected cleanly.
+    let bad_tmp = tempdir().expect("bad tmp");
+    let bad_layout = test_layout(bad_tmp.path());
+    let bad_state = StateStore::open(bad_layout.state_file.clone());
+    let bad_grub = bad_tmp.path().join("etc/default/grub");
+    fs::create_dir_all(bad_grub.parent().expect("parent")).expect("mkdir");
+    fs::write(
+        &bad_grub,
+        "GRUB_CMDLINE_LINUX_DEFAULT=\"quiet \"bad\" splash\"\n",
+    )
+    .expect("write");
+    let mut bad_rec = Reconciler::new(bad_layout.state_dir.clone(), ReconcileOptions::default());
+    let mut bad_ctx = make_ctx(
+        &cfg_on,
+        &bad_layout,
+        &bad_state,
+        &mut bad_rec,
+        &sys,
+        &[],
+        ModuleFlags::default(),
+        None,
+        Some(bad_tmp.path().to_path_buf()),
+    );
+    let err = kernel_mod
+        .apply(&mut bad_ctx)
+        .expect_err("double quotes must be rejected");
+    assert!(
+        err.to_string().contains("double quotes"),
+        "unexpected error: {err}"
+    );
+    assert!(!PathBuf::from(format!("{}.vm-init.bak", bad_grub.display())).exists());
+
+    // Pending journal crash recovery runs update-grub even when grub already matches config.
+    let pending_sys = FakeSystem::new(&["update-grub"]);
+    reconciler
+        .begin("kernel.mitigations_off", "false", "true")
+        .expect("write pending journal");
+    {
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut reconciler,
+            &pending_sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = kernel_mod.apply(&mut ctx).expect("kernel pending recovery");
+        assert_eq!(outcome, ModuleOutcome::Ok);
+    }
+    assert!(pending_sys
+        .recorded()
+        .iter()
+        .any(|c| c.program == "update-grub"));
+    assert!(!reconciler
+        .pending_path("kernel.mitigations_off")
+        .expect("pending path")
+        .exists());
+}
+
+#[test]
+fn docker_reconciles_repo_service_and_per_user_group_excluding_root() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let config = load_and_validate("docker:\n  enabled: true\n").expect("cfg");
+
+    let root_user = TargetAccount {
+        name: "root".to_string(),
+        uid: 0,
+        gid: 0,
+        home: PathBuf::from("/root"),
+        shell: "/bin/bash".to_string(),
+    };
+    let alice = TargetAccount {
+        name: "alice".to_string(),
+        uid: 1000,
+        gid: 1000,
+        home: PathBuf::from("/home/alice"),
+        shell: "/bin/bash".to_string(),
+    };
+    let bob = TargetAccount {
+        name: "bob".to_string(),
+        uid: 1001,
+        gid: 1001,
+        home: PathBuf::from("/home/bob"),
+        shell: "/bin/bash".to_string(),
+    };
+    let users = vec![root_user, alice.clone(), bob.clone()];
+
+    let alice_in_docker = std::rc::Rc::new(RefCell::new(false));
+    let bob_in_docker = std::rc::Rc::new(RefCell::new(false));
+    let docker_active = std::rc::Rc::new(RefCell::new(false));
+    let docker_enabled = std::rc::Rc::new(RefCell::new(false));
+
+    let a_probe = alice_in_docker.clone();
+    let b_probe = bob_in_docker.clone();
+    let en_probe = docker_enabled.clone();
+    let a_run = alice_in_docker.clone();
+    let b_run = bob_in_docker.clone();
+    let act_status = docker_active.clone();
+    let en_status = docker_enabled.clone();
+
+    let sys = FakeSystem::new(&["apt-get", "dpkg", "systemctl", "gpg", "docker"])
+        .with_probe(move |prog, args| match (prog, args.first().copied()) {
+            ("lsb_release", Some("-cs")) => ok_out("noble\n"),
+            ("dpkg-query", _) => ok_out("install ok installed\t27.0.0\n"),
+            ("id", Some("-nG")) => {
+                let user = args.get(1).copied().unwrap_or("");
+                if user == "alice" && *a_probe.borrow() {
+                    ok_out("alice docker\n")
+                } else if user == "bob" && *b_probe.borrow() {
+                    ok_out("bob docker\n")
+                } else {
+                    ok_out(&format!("{user}\n"))
+                }
+            }
+            ("systemctl", Some("is-enabled")) => {
+                if *en_probe.borrow() {
+                    ok_out("enabled\n")
+                } else {
+                    ok_out("disabled\n")
+                }
+            }
+            _ => ok_out(""),
+        })
+        .with_run(move |prog, args| match (prog, args) {
+            ("usermod", ["-aG", "docker", user]) => {
+                if *user == "alice" {
+                    *a_run.borrow_mut() = true;
+                } else if *user == "bob" {
+                    *b_run.borrow_mut() = true;
+                }
+                ok_out("")
+            }
+            _ => ok_out(""),
+        })
+        .with_status(move |prog, args| match (prog, args) {
+            ("systemctl", ["enable", "docker"]) => {
+                *en_status.borrow_mut() = true;
+                0
+            }
+            ("systemctl", ["start", "docker"]) => {
+                *act_status.borrow_mut() = true;
+                0
+            }
+            ("systemctl", ["is-active", "--quiet", "docker"]) => {
+                if *act_status.borrow() {
+                    0
+                } else {
+                    3
+                }
+            }
+            ("systemctl", ["is-enabled", "--quiet", "docker"]) => {
+                if *en_status.borrow() {
+                    0
+                } else {
+                    1
+                }
+            }
+            _ => 0,
+        })
+        .with_download(|url, dest| {
+            assert_eq!(url, "https://download.docker.com/linux/ubuntu/gpg");
+            fs::write(dest, b"FAKE-DOCKER-BINARY-GPG-KEY").expect("write key");
+            Ok(())
+        });
+
+    let docker_mod = module_by_id(ModuleId::Docker);
+    let mut reconciler = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    {
+        let mut ctx = make_ctx(
+            &config,
+            &layout,
+            &state,
+            &mut reconciler,
+            &sys,
+            &users,
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = docker_mod.apply(&mut ctx).expect("docker apply");
+        assert_eq!(outcome, ModuleOutcome::Ok);
+        assert!(ctx
+            .notes
+            .iter()
+            .any(|n| n.kind == NoteKind::Session && n.message.contains("alice")));
+        assert!(ctx
+            .notes
+            .iter()
+            .any(|n| n.kind == NoteKind::Session && n.message.contains("bob")));
+    }
+
+    // Verify repo files written under system_root with canonical signed-by path.
+    let list_content = fs::read_to_string(tmp.path().join("etc/apt/sources.list.d/docker.list"))
+        .expect("docker.list");
+    assert_eq!(
+        list_content.trim(),
+        "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu noble stable"
+    );
+    assert!(tmp.path().join("etc/apt/keyrings/docker.gpg").is_file());
+
+    // Verify exact baseline keys for alice and bob, and NO key for root.
+    let alice_key = format!("docker.group.{}", sha256_hex(b"alice:1000:/home/alice"));
+    let bob_key = format!("docker.group.{}", sha256_hex(b"bob:1001:/home/bob"));
+    let root_key = format!("docker.group.{}", sha256_hex(b"root:0:/root"));
+    assert!(reconciler
+        .baseline_path(&alice_key)
+        .expect("path")
+        .is_file());
+    assert!(reconciler.baseline_path(&bob_key).expect("path").is_file());
+    assert!(!reconciler.baseline_path(&root_key).expect("path").exists());
+
+    // Verify checks systemctl is-active, docker info, docker compose version, and group membership.
+    {
+        let mut ctx = make_ctx(
+            &config,
+            &layout,
+            &state,
+            &mut reconciler,
+            &sys,
+            &users,
+            ModuleFlags {
+                verify: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert!(docker_mod.verify(&mut ctx).expect("docker verify"));
+    }
+    let calls = sys.recorded();
+    assert!(calls
+        .iter()
+        .any(|c| c.program == "docker" && c.args == vec!["info"]));
+    assert!(calls
+        .iter()
+        .any(|c| c.program == "docker" && c.args == vec!["compose", "version"]));
+    assert!(!calls
+        .iter()
+        .any(|c| c.program == "usermod" && c.args.contains(&"root".to_string())));
+
+    // Simulate administrator removing alice from docker group -> drift preserved!
+    *alice_in_docker.borrow_mut() = false;
+    let mut rec_drift = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    {
+        let mut ctx = make_ctx(
+            &config,
+            &layout,
+            &state,
+            &mut rec_drift,
+            &sys,
+            &users,
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = docker_mod.apply(&mut ctx).expect("docker drift");
+        assert_eq!(outcome, ModuleOutcome::Drift);
+    }
+    assert!(
+        !*alice_in_docker.borrow(),
+        "drift must preserve admin removal"
+    );
+}
+
+#[test]
+fn python_manages_shared_opt_pipx_respecting_no_upgrade_and_force() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let config = load_and_validate(
+        r#"
+python:
+  enabled: true
+  tools: [ruff, httpie]
+"#,
+    )
+    .expect("cfg");
+    let python_mod = module_by_id(ModuleId::Python);
+
+    // 1. Default upgrade mode: ruff already installed (upgraded), httpie missing (installed).
+    let pipx_list = std::rc::Rc::new(RefCell::new("ruff 0.5.0\n".to_string()));
+    let list_probe = pipx_list.clone();
+    let list_run = pipx_list.clone();
+    let sys = FakeSystem::new(&["pipx", "ruff", "httpie"])
+        .with_probe(move |prog, args| {
+            if prog == "env" && args.contains(&"list") {
+                assert!(args.contains(&"PIPX_HOME=/opt/pipx"));
+                assert!(args.contains(&"PIPX_BIN_DIR=/usr/local/bin"));
+                return ok_out(&list_probe.borrow());
+            }
+            ok_out("")
+        })
+        .with_run(move |prog, args| {
+            assert_eq!(prog, "env");
+            assert!(args.contains(&"PIPX_HOME=/opt/pipx"));
+            assert!(args.contains(&"PIPX_BIN_DIR=/usr/local/bin"));
+            if args.contains(&"upgrade") && args.contains(&"ruff") {
+                *list_run.borrow_mut() = "ruff 0.6.0\n".to_string();
+            } else if args.contains(&"install") && args.contains(&"httpie") {
+                let mut cur = list_run.borrow().clone();
+                cur.push_str("httpie 3.2.0\n");
+                *list_run.borrow_mut() = cur;
+            }
+            ok_out("")
+        });
+
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut ctx = make_ctx(
+        &config,
+        &layout,
+        &state,
+        &mut rec,
+        &sys,
+        &[],
+        ModuleFlags::default(),
+        None,
+        Some(tmp.path().to_path_buf()),
+    );
+    assert_eq!(
+        python_mod.apply(&mut ctx).expect("apply"),
+        ModuleOutcome::Ok
+    );
+    assert!(tmp.path().join("opt/pipx").is_dir());
+    assert_eq!(ctx.tally.installed, 1);
+    assert_eq!(ctx.tally.upgraded, 1);
+    assert_eq!(ctx.tally.current, 0);
+    assert!(python_mod.verify(&mut ctx).expect("verify"));
+
+    // 2. --no-upgrade skips already installed tools.
+    let no_upg_sys = FakeSystem::new(&["pipx", "ruff", "httpie"]).with_probe(|_, args| {
+        if args.contains(&"list") {
+            ok_out("ruff 0.6.0\nhttpie 3.2.0\n")
+        } else {
+            ok_out("")
+        }
+    });
+    let mut rec2 = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut ctx2 = make_ctx(
+        &config,
+        &layout,
+        &state,
+        &mut rec2,
+        &no_upg_sys,
+        &[],
+        ModuleFlags {
+            no_upgrade: true,
+            ..ModuleFlags::default()
+        },
+        None,
+        Some(tmp.path().to_path_buf()),
+    );
+    assert_eq!(
+        python_mod.apply(&mut ctx2).expect("no-upgrade"),
+        ModuleOutcome::Ok
+    );
+    assert!(!no_upg_sys.recorded().iter().any(|c| c.kind == "run_quiet"));
+    assert_eq!(ctx2.tally.current, 2);
+
+    // 3. --force runs reinstall for installed tools (even when --no-upgrade is set).
+    let force_sys = FakeSystem::new(&["pipx", "ruff", "httpie"]).with_probe(|_, args| {
+        if args.contains(&"list") {
+            ok_out("ruff 0.6.0\nhttpie 3.2.0\n")
+        } else {
+            ok_out("")
+        }
+    });
+    let mut rec3 = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut ctx3 = make_ctx(
+        &config,
+        &layout,
+        &state,
+        &mut rec3,
+        &force_sys,
+        &[],
+        ModuleFlags {
+            force: true,
+            no_upgrade: true,
+            ..ModuleFlags::default()
+        },
+        None,
+        Some(tmp.path().to_path_buf()),
+    );
+    assert_eq!(
+        python_mod.apply(&mut ctx3).expect("force"),
+        ModuleOutcome::Ok
+    );
+    let runs: Vec<_> = force_sys
+        .recorded()
+        .into_iter()
+        .filter(|c| c.kind == "run_quiet")
+        .collect();
+    assert_eq!(runs.len(), 2);
+    assert!(runs
+        .iter()
+        .all(|c| c.args.contains(&"reinstall".to_string())));
+}
+
+#[test]
+fn yazi_and_github_tools_reconcile_apt_repos_and_verify_gh_and_act() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let config = load_and_validate(
+        r#"
+yazi:
+  enabled: true
+github_tools:
+  enabled: true
+  gh: true
+  act: true
+"#,
+    )
+    .expect("cfg");
+
+    let act_script = b"#!/usr/bin/env bash\necho installing act\n";
+    let expected_act_sha = sha256_hex(act_script);
+    let act_script_copy = act_script.to_vec();
+
+    let sys = FakeSystem::new(&["apt-get", "dpkg", "dpkg-query", "gpg", "bash", "gh", "act"])
+        .with_probe(|prog, args| match (prog, args.first().copied()) {
+            ("dpkg-query", _) => ok_out("install ok installed\t1.0.0\n"),
+            ("gh", Some("--version")) => ok_out("gh version 2.60.0 (2025-01-01)\n"),
+            ("act", Some("--version")) => ok_out("act version 0.2.68\n"),
+            _ => ok_out(""),
+        })
+        .with_download(move |url, dest| match url {
+            "https://yazi-rs.github.io/builds/yazi-keyring.gpg" => {
+                fs::write(dest, b"FAKE-YAZI-KEY").expect("write yazi key");
+                Ok(())
+            }
+            "https://cli.github.com/packages/githubcli-archive-keyring.gpg" => {
+                fs::write(dest, b"FAKE-GH-KEY").expect("write gh key");
+                Ok(())
+            }
+            "https://raw.githubusercontent.com/nektos/act/master/install.sh" => {
+                fs::write(dest, &act_script_copy).expect("write act script");
+                Ok(())
+            }
+            other => panic!("unexpected download url: {other}"),
+        });
+
+    let (tx, rx) = unbounded();
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let yazi_mod = module_by_id(ModuleId::Yazi);
+    let gh_mod = module_by_id(ModuleId::GithubTools);
+
+    {
+        let mut ctx = make_ctx(
+            &config,
+            &layout,
+            &state,
+            &mut rec,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            Some(&tx),
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            yazi_mod.apply(&mut ctx).expect("yazi apply"),
+            ModuleOutcome::Ok
+        );
+        assert!(yazi_mod.verify(&mut ctx).expect("yazi verify"));
+        assert_eq!(gh_mod.apply(&mut ctx).expect("gh apply"), ModuleOutcome::Ok);
+        assert!(gh_mod.verify(&mut ctx).expect("gh verify"));
+    }
+
+    let yazi_list =
+        fs::read_to_string(tmp.path().join("etc/apt/sources.list.d/yazi.list")).expect("yazi.list");
+    assert_eq!(
+        yazi_list.trim(),
+        "deb [arch=amd64 signed-by=/usr/share/keyrings/yazi-keyring.gpg] https://yazi-rs.github.io/builds/ stable main"
+    );
+    assert!(tmp
+        .path()
+        .join("usr/share/keyrings/yazi-keyring.gpg")
+        .is_file());
+
+    let gh_list = fs::read_to_string(tmp.path().join("etc/apt/sources.list.d/github-cli.list"))
+        .expect("github-cli.list");
+    assert_eq!(
+        gh_list.trim(),
+        "deb [arch=amd64 signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main"
+    );
+    assert!(tmp
+        .path()
+        .join("usr/share/keyrings/githubcli-archive-keyring.gpg")
+        .is_file());
+
+    let events: Vec<_> = rx.try_iter().collect();
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            AppEvent::LogLine {
+                module: Some(ModuleId::GithubTools),
+                level: LogLevel::Info,
+                message,
+            } if message.contains(&expected_act_sha)
+        )),
+        "expected act installer sha256 ({expected_act_sha}) to be logged"
+    );
+
+    let bash_call = sys
+        .recorded()
+        .into_iter()
+        .find(|c| c.program == "bash")
+        .expect("bash should execute act installer");
+    assert_eq!(&bash_call.args[1..], &["-d", "-b", "/usr/local/bin"]);
+
+    // --no-upgrade skips downloading act when already installed.
+    let no_upg_cfg =
+        load_and_validate("github_tools:\n  enabled: true\n  gh: false\n  act: true\n")
+            .expect("cfg");
+    let no_upg_sys =
+        FakeSystem::new(&["bash", "act"]).with_probe(|prog, args| match (prog, args) {
+            ("act", ["--version"]) => ok_out("act version 0.2.68\n"),
+            _ => ok_out(""),
+        });
+    let mut rec_no_upg = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    {
+        let mut ctx = make_ctx(
+            &no_upg_cfg,
+            &layout,
+            &state,
+            &mut rec_no_upg,
+            &no_upg_sys,
+            &[],
+            ModuleFlags {
+                no_upgrade: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            gh_mod.apply(&mut ctx).expect("act no-upgrade"),
+            ModuleOutcome::Ok
+        );
+        assert_eq!(ctx.tally.current, 1);
+    }
+    assert!(!no_upg_sys.recorded().iter().any(|c| c.kind == "download"));
+    assert!(!no_upg_sys.recorded().iter().any(|c| c.program == "bash"));
+}
+
+#[test]
+fn dependency_blocker_blocks_only_apt_dependent_modules_when_apt_blocked() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let cfg = load_and_validate("github_tools:\n  enabled: true\n  gh: true\n  act: true\n")
+        .expect("cfg");
+    let sys_none = FakeSystem::new(&[]);
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut ctx = make_ctx(
+        &cfg,
+        &layout,
+        &state,
+        &mut rec,
+        &sys_none,
+        &[],
+        ModuleFlags::default(),
+        None,
+        None,
+    );
+
+    ctx.apt_blocked = true;
+    assert_eq!(
+        blocked_reason(ModuleId::Docker, &ctx).as_deref(),
+        Some("package manager unavailable")
+    );
+    assert_eq!(
+        blocked_reason(ModuleId::Yazi, &ctx).as_deref(),
+        Some("package manager unavailable")
+    );
+    assert_eq!(
+        blocked_reason(ModuleId::Shell, &ctx).as_deref(),
+        Some("package manager unavailable")
+    );
+    assert_eq!(
+        blocked_reason(ModuleId::Ufw, &ctx).as_deref(),
+        Some("ufw needs APT")
+    );
+    assert_eq!(
+        blocked_reason(ModuleId::Fail2ban, &ctx).as_deref(),
+        Some("fail2ban needs APT")
+    );
+    assert_eq!(
+        blocked_reason(ModuleId::Dns, &ctx).as_deref(),
+        Some("DNS tools need APT")
+    );
+    assert_eq!(
+        blocked_reason(ModuleId::GithubTools, &ctx).as_deref(),
+        Some("GitHub CLI needs APT")
+    );
+    assert_eq!(blocked_reason(ModuleId::Kernel, &ctx), None);
+    assert_eq!(blocked_reason(ModuleId::GithubReleases, &ctx), None);
+    assert_eq!(blocked_reason(ModuleId::Python, &ctx), None);
+
+    // apt_failed blocks python only when pipx is absent.
+    ctx.apt_blocked = false;
+    ctx.apt_failed = true;
+    assert_eq!(
+        blocked_reason(ModuleId::Python, &ctx).as_deref(),
+        Some("pipx missing after APT failure")
+    );
+
+    // With ufw, fail2ban-client, dig, pipx installed and gh disabled, none are blocked.
+    let sys_present = FakeSystem::new(&["ufw", "fail2ban-client", "dig", "pipx"]);
+    let cfg_no_gh = load_and_validate("github_tools:\n  enabled: true\n  gh: false\n  act: true\n")
+        .expect("cfg");
+    let mut rec2 = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut ctx2 = make_ctx(
+        &cfg_no_gh,
+        &layout,
+        &state,
+        &mut rec2,
+        &sys_present,
+        &[],
+        ModuleFlags::default(),
+        None,
+        None,
+    );
+    ctx2.apt_blocked = true;
+    ctx2.apt_failed = true;
+    assert_eq!(blocked_reason(ModuleId::Ufw, &ctx2), None);
+    assert_eq!(blocked_reason(ModuleId::Fail2ban, &ctx2), None);
+    assert_eq!(blocked_reason(ModuleId::Dns, &ctx2), None);
+    assert_eq!(blocked_reason(ModuleId::GithubTools, &ctx2), None);
+    assert_eq!(blocked_reason(ModuleId::Python, &ctx2), None);
+
+    // --force forces fail2ban to need APT even when fail2ban-client is installed.
+    ctx2.flags.force = true;
+    assert_eq!(
+        blocked_reason(ModuleId::Fail2ban, &ctx2).as_deref(),
+        Some("fail2ban needs APT")
+    );
+}

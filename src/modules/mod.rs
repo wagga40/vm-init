@@ -1,0 +1,776 @@
+pub mod apt;
+pub mod docker;
+pub mod github_tools;
+pub mod kernel;
+pub mod python;
+pub mod yazi;
+
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use crossbeam_channel::Sender;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::config::accounts::TargetAccount;
+use crate::config::{Config, ModuleId};
+use crate::events::{AppEvent, LogLevel, NoteKind};
+use crate::forge::ForgeClient;
+use crate::layout::Layout;
+use crate::reconcile::repository::{self, RepositorySpec};
+use crate::reconcile::{CmdExec, CmdOutput, ReconcileAction, ReconcileError, Reconciler};
+use crate::runtime::apt::{apt_available, apt_candidates};
+use crate::runtime::CommandRunner;
+use crate::state::StateStore;
+
+#[derive(Debug, Error)]
+pub enum ModuleError {
+    #[error("Missing required command(s): {0}")]
+    MissingCommand(String),
+    #[error("Command failed ({command}): {message}")]
+    CommandFailed { command: String, message: String },
+    #[error("{0}")]
+    InvalidGrubValue(String),
+    #[error("Failed to download {url}: {message}")]
+    DownloadFailed { url: String, message: String },
+    #[error("Verification failed: {0}")]
+    VerificationFailed(String),
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModuleOutcome {
+    Ok,
+    Warned,
+    NeedsAction,
+    Drift,
+    Failed,
+}
+
+impl ModuleOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModuleOutcome::Ok => "ok",
+            ModuleOutcome::Warned => "warned",
+            ModuleOutcome::NeedsAction => "needs_action",
+            ModuleOutcome::Drift => "drift",
+            ModuleOutcome::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for ModuleOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModuleFlags {
+    pub force: bool,
+    pub no_upgrade: bool,
+    pub restore_config: bool,
+    pub dry_run: bool,
+    pub verify: bool,
+    pub verbose: bool,
+}
+
+impl ModuleFlags {
+    pub fn should_force(&self) -> bool {
+        self.force
+    }
+
+    /// Upgrade-aware mode is on by default; `--no-upgrade` disables it.
+    /// Callers check `should_force()` first because `--force` always wins.
+    pub fn should_upgrade(&self) -> bool {
+        !self.no_upgrade
+    }
+
+    pub fn is_readonly(&self) -> bool {
+        self.dry_run || self.verify
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolTally {
+    pub installed: usize,
+    pub upgraded: usize,
+    pub current: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteRecord {
+    pub kind: NoteKind,
+    pub module: ModuleId,
+    pub summary: String,
+    pub message: String,
+}
+
+pub trait Module {
+    fn id(&self) -> ModuleId;
+    fn description(&self) -> &'static str;
+    fn inspect(&self, ctx: &mut ModuleCtx<'_>) -> Result<()>;
+    fn plan(&self, ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>>;
+    fn apply(&self, ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome>;
+    fn verify(&self, ctx: &mut ModuleCtx<'_>) -> Result<bool>;
+}
+
+pub struct ModuleCtx<'a> {
+    pub config: &'a Config,
+    pub layout: &'a Layout,
+    pub state: &'a StateStore,
+    pub reconciler: &'a mut Reconciler,
+    pub runner: &'a dyn CommandRunner,
+    pub forge: Option<&'a ForgeClient>,
+    pub target_users: &'a [TargetAccount],
+    pub flags: ModuleFlags,
+    pub events: Option<&'a Sender<AppEvent>>,
+    pub notes: Vec<NoteRecord>,
+    pub tally: ToolTally,
+    pub apt_blocked: bool,
+    pub apt_failed: bool,
+    pub system_root: Option<PathBuf>,
+    pub grub_defaults_path: Option<PathBuf>,
+    pub proc_cmdline_path: Option<PathBuf>,
+    pub previous_config_users: Option<Vec<String>>,
+}
+
+impl<'a> ModuleCtx<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        config: &'a Config,
+        layout: &'a Layout,
+        state: &'a StateStore,
+        reconciler: &'a mut Reconciler,
+        runner: &'a dyn CommandRunner,
+        forge: Option<&'a ForgeClient>,
+        target_users: &'a [TargetAccount],
+        flags: ModuleFlags,
+        events: Option<&'a Sender<AppEvent>>,
+        system_root: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            config,
+            layout,
+            state,
+            reconciler,
+            runner,
+            forge,
+            target_users,
+            flags,
+            events,
+            notes: Vec::new(),
+            tally: ToolTally::default(),
+            apt_blocked: false,
+            apt_failed: false,
+            system_root,
+            grub_defaults_path: None,
+            proc_cmdline_path: None,
+            previous_config_users: None,
+        }
+    }
+
+    pub fn system_path(&self, abs_path: &str) -> PathBuf {
+        match &self.system_root {
+            Some(root) => root.join(abs_path.trim_start_matches('/')),
+            None => PathBuf::from(abs_path),
+        }
+    }
+
+    pub fn grub_defaults_path(&self) -> PathBuf {
+        self.grub_defaults_path
+            .clone()
+            .unwrap_or_else(|| self.system_path("/etc/default/grub"))
+    }
+
+    pub fn proc_cmdline_path(&self) -> PathBuf {
+        self.proc_cmdline_path
+            .clone()
+            .unwrap_or_else(|| self.system_path("/proc/cmdline"))
+    }
+
+    pub fn add_note(
+        &mut self,
+        kind: NoteKind,
+        module: ModuleId,
+        summary: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        let summary = sanitize_note_field(&summary.into());
+        let message = sanitize_note_field(&message.into());
+        let record = NoteRecord {
+            kind,
+            module,
+            summary: summary.clone(),
+            message: message.clone(),
+        };
+        if !self.notes.contains(&record) {
+            self.notes.push(record);
+        }
+        if let Some(tx) = self.events {
+            let _ = tx.send(AppEvent::Note {
+                module: Some(module),
+                kind,
+                summary,
+                message,
+            });
+        }
+    }
+
+    pub fn emit_log(&self, module: Option<ModuleId>, level: LogLevel, message: impl Into<String>) {
+        if let Some(tx) = self.events {
+            let _ = tx.send(AppEvent::LogLine {
+                module,
+                level,
+                message: message.into(),
+            });
+        }
+    }
+
+    pub fn emit_step(&self, module: Option<ModuleId>, message: impl Into<String>) {
+        if let Some(tx) = self.events {
+            let _ = tx.send(AppEvent::Step {
+                module,
+                message: message.into(),
+            });
+        }
+    }
+
+    pub fn emit_warn(&mut self, module: ModuleId, message: impl Into<String>) {
+        let msg = message.into();
+        self.add_note(NoteKind::Warning, module, "-", msg.clone());
+        self.emit_log(Some(module), LogLevel::Warn, msg);
+    }
+
+    pub fn record_installed(&mut self, module: ModuleId, name: &str, version: Option<&str>) {
+        self.tally.installed += 1;
+        let msg = match version.filter(|v| !v.is_empty()) {
+            Some(ver) => format!("{name} installed {ver}"),
+            None => format!("{name} installed"),
+        };
+        self.emit_log(Some(module), LogLevel::Installed, msg);
+    }
+
+    pub fn record_upgraded(
+        &mut self,
+        module: ModuleId,
+        name: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) {
+        self.tally.upgraded += 1;
+        let msg = match (old.filter(|v| !v.is_empty()), new.filter(|v| !v.is_empty())) {
+            (Some(prev), Some(next)) => format!("{name} upgraded {prev} → {next}"),
+            _ => format!("{name} upgraded"),
+        };
+        self.emit_log(Some(module), LogLevel::Upgraded, msg);
+    }
+
+    pub fn record_current(&mut self, module: ModuleId, name: &str, version: Option<&str>) {
+        self.tally.current += 1;
+        let msg = match version.filter(|v| !v.is_empty()) {
+            Some(ver) => format!("{name} up to date ({ver})"),
+            None => format!("{name} up to date"),
+        };
+        self.emit_log(Some(module), LogLevel::Current, msg);
+    }
+
+    pub fn outcome_since(&self, module: ModuleId, note_start: usize) -> ModuleOutcome {
+        let slice = self.notes.get(note_start..).unwrap_or(&[]);
+        let has_action = slice
+            .iter()
+            .any(|n| n.module == module && n.kind == NoteKind::Action);
+        if has_action {
+            return ModuleOutcome::NeedsAction;
+        }
+        let has_warning = slice
+            .iter()
+            .any(|n| n.module == module && n.kind == NoteKind::Warning);
+        if has_warning {
+            ModuleOutcome::Warned
+        } else {
+            ModuleOutcome::Ok
+        }
+    }
+
+    pub fn is_legacy(&self, module: ModuleId) -> bool {
+        self.state
+            .get(&format!("module.{}.status", module.as_str()))
+            .is_some()
+    }
+
+    pub fn is_account_legacy(&self, module: ModuleId, user: &str) -> bool {
+        if !self.is_legacy(module) {
+            return false;
+        }
+        if let Some(ref users) = self.previous_config_users {
+            return users.iter().any(|u| u == user);
+        }
+        let Some(previous_path) = self.state.get("last.config") else {
+            return false;
+        };
+        let Ok(content) = std::fs::read_to_string(&previous_path) else {
+            return false;
+        };
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
+            return json
+                .get("users")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(user)));
+        }
+        crate::config::load_and_validate(&content)
+            .map(|cfg| cfg.users.iter().any(|u| u == user))
+            .unwrap_or(false)
+    }
+
+    pub fn download_file(&self, url: &str, dest: &Path, label: &str) -> Result<()> {
+        if let Some(client) = self.forge {
+            client.download_to_file(url, dest, label).map_err(|err| {
+                ModuleError::DownloadFailed {
+                    url: url.to_string(),
+                    message: err.to_string(),
+                }
+            })?;
+            Ok(())
+        } else {
+            self.runner
+                .as_cmd_exec()
+                .download_file(url, dest)
+                .map_err(|err| ModuleError::DownloadFailed {
+                    url: url.to_string(),
+                    message: err.to_string(),
+                })?;
+            Ok(())
+        }
+    }
+
+    pub fn reconcile_repository(
+        &mut self,
+        spec: &RepositorySpec<'_>,
+    ) -> std::result::Result<ReconcileAction, ReconcileError> {
+        let cmd = CtxCmdExec {
+            runner: self.runner,
+            forge: self.forge,
+            label: format!("{} signing key", spec.module.as_str()),
+        };
+        repository::reconcile_repository(self.reconciler, &cmd, spec)
+    }
+}
+
+struct CtxCmdExec<'a> {
+    runner: &'a dyn CommandRunner,
+    forge: Option<&'a ForgeClient>,
+    label: String,
+}
+
+impl CmdExec for CtxCmdExec<'_> {
+    fn run_capture(
+        &self,
+        program: &str,
+        args: &[&str],
+    ) -> std::result::Result<CmdOutput, ReconcileError> {
+        self.runner.as_cmd_exec().run_capture(program, args)
+    }
+
+    fn run_status(&self, program: &str, args: &[&str]) -> std::result::Result<i32, ReconcileError> {
+        self.runner.as_cmd_exec().run_status(program, args)
+    }
+
+    fn is_installed(&self, program: &str) -> bool {
+        self.runner.as_cmd_exec().is_installed(program)
+    }
+
+    fn download_file(&self, url: &str, dest: &Path) -> std::result::Result<(), ReconcileError> {
+        if let Some(client) = self.forge {
+            client
+                .download_to_file(url, dest, &self.label)
+                .map(|_| ())
+                .map_err(|err| ReconcileError::CommandFailed {
+                    command: format!("download {url}"),
+                    message: err.to_string(),
+                })
+        } else {
+            self.runner.as_cmd_exec().download_file(url, dest)
+        }
+    }
+}
+
+/// Core implemented modules in canonical execution order.
+/// Tasks 6 and 7 will insert `ufw`, `fail2ban`, `dns`, `github_releases`, and `shell`.
+pub fn registry() -> Vec<Box<dyn Module>> {
+    vec![
+        Box::new(apt::AptModule),
+        Box::new(kernel::KernelModule),
+        Box::new(docker::DockerModule),
+        Box::new(python::PythonModule),
+        Box::new(github_tools::GithubToolsModule),
+        Box::new(yazi::YaziModule),
+    ]
+}
+
+/// Evaluates whether a pending module is blocked by an earlier APT failure.
+/// Matches `vm-init.sh` dependency checks verbatim.
+pub fn blocked_reason(id: ModuleId, ctx: &ModuleCtx<'_>) -> Option<String> {
+    if ctx.apt_blocked {
+        match id {
+            ModuleId::Docker | ModuleId::Yazi | ModuleId::Shell => {
+                return Some("package manager unavailable".to_string());
+            }
+            ModuleId::Ufw => {
+                if !ctx.runner.is_installed("ufw") {
+                    return Some("ufw needs APT".to_string());
+                }
+            }
+            ModuleId::Fail2ban => {
+                if !ctx.runner.is_installed("fail2ban-client") || ctx.flags.should_force() {
+                    return Some("fail2ban needs APT".to_string());
+                }
+            }
+            ModuleId::Dns => {
+                if !ctx.runner.is_installed("dig") {
+                    return Some("DNS tools need APT".to_string());
+                }
+            }
+            ModuleId::GithubTools if ctx.config.github_tools.gh => {
+                return Some("GitHub CLI needs APT".to_string());
+            }
+            _ => {}
+        }
+    }
+    if id == ModuleId::Python && ctx.apt_failed && !ctx.runner.is_installed("pipx") {
+        return Some("pipx missing after APT failure".to_string());
+    }
+    None
+}
+
+fn sanitize_note_field(value: &str) -> String {
+    value.replace(['\t', '\n', '\r'], " ")
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+pub(crate) fn require_commands(ctx: &ModuleCtx<'_>, module: ModuleId, cmds: &[&str]) -> Result<()> {
+    let missing: Vec<&str> = cmds
+        .iter()
+        .copied()
+        .filter(|cmd| !ctx.runner.is_installed(cmd))
+        .collect();
+    if !missing.is_empty() {
+        let joined = missing.join(" ");
+        ctx.emit_log(
+            Some(module),
+            LogLevel::Fail,
+            format!("Missing required command(s): {joined}"),
+        );
+        ctx.emit_log(
+            Some(module),
+            LogLevel::Info,
+            "Install them first, or run the apt module before this module.",
+        );
+        return Err(ModuleError::MissingCommand(joined).into());
+    }
+    Ok(())
+}
+
+pub(crate) fn apt_installed_version(
+    runner: &dyn CommandRunner,
+    pkg: &str,
+) -> Result<Option<String>> {
+    let out = runner.probe("dpkg-query", &["-W", "-f=${Status}\t${Version}\n", pkg])?;
+    if !out.success() {
+        return Ok(None);
+    }
+    for line in out.stdout.lines() {
+        if let Some((status, version)) = line.split_once('\t') {
+            let trimmed = version.trim();
+            if status.trim() == "install ok installed" && !trimmed.is_empty() {
+                return Ok(Some(trimmed.to_string()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn apt_is_installed(runner: &dyn CommandRunner, pkg: &str) -> Result<bool> {
+    let out = runner.probe("dpkg-query", &["-W", "-f=${Status}", pkg])?;
+    Ok(out.success() && out.stdout.trim() == "install ok installed")
+}
+
+pub(crate) fn ensure_apt_packages(ctx: &ModuleCtx<'_>, pkgs: &[&str]) -> Result<()> {
+    let mut needed = Vec::new();
+    for &pkg in pkgs {
+        if ctx.flags.should_force()
+            || ctx.flags.should_upgrade()
+            || !apt_is_installed(ctx.runner, pkg)?
+        {
+            needed.push(pkg);
+        }
+    }
+    if needed.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["install", "-y", "-q"];
+    if ctx.flags.should_force() {
+        args.push("--reinstall");
+    }
+    args.extend_from_slice(&needed);
+    let out = ctx.runner.run_apt(&args)?;
+    if !out.success() {
+        return Err(ModuleError::CommandFailed {
+            command: format!("apt-get {}", args.join(" ")),
+            message: out.stderr.trim().to_string(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+pub(crate) fn apt_install_with_report(
+    ctx: &mut ModuleCtx<'_>,
+    module: ModuleId,
+    pkg: &str,
+    name: &str,
+) -> Result<()> {
+    let pre = apt_installed_version(ctx.runner, pkg)?;
+
+    if pre.is_none() {
+        let out = ctx.runner.run_apt(&["install", "-y", "-q", pkg])?;
+        if !out.success() {
+            ctx.emit_log(
+                Some(module),
+                LogLevel::Fail,
+                format!("Failed to install {pkg}"),
+            );
+            return Err(ModuleError::CommandFailed {
+                command: format!("apt-get install -y -q {pkg}"),
+                message: out.stderr.trim().to_string(),
+            }
+            .into());
+        }
+        let post = apt_installed_version(ctx.runner, pkg)?;
+        ctx.record_installed(module, name, Some(post.as_deref().unwrap_or("?")));
+        return Ok(());
+    }
+
+    if ctx.flags.should_force() {
+        let out = ctx
+            .runner
+            .run_apt(&["install", "-y", "-q", "--reinstall", pkg])?;
+        if !out.success() {
+            ctx.emit_log(
+                Some(module),
+                LogLevel::Fail,
+                format!("Failed to reinstall {pkg}"),
+            );
+            return Err(ModuleError::CommandFailed {
+                command: format!("apt-get install -y -q --reinstall {pkg}"),
+                message: out.stderr.trim().to_string(),
+            }
+            .into());
+        }
+        let post = apt_installed_version(ctx.runner, pkg)?;
+        ctx.record_installed(module, name, Some(post.as_deref().unwrap_or("?")));
+        return Ok(());
+    }
+
+    let pre_ver = pre.as_deref().unwrap_or("");
+    if ctx.flags.should_upgrade() {
+        let out = ctx.runner.run_apt(&["install", "-y", "-q", pkg])?;
+        if !out.success() {
+            ctx.emit_log(
+                Some(module),
+                LogLevel::Fail,
+                format!("Failed to upgrade {pkg}"),
+            );
+            return Err(ModuleError::CommandFailed {
+                command: format!("apt-get install -y -q {pkg}"),
+                message: out.stderr.trim().to_string(),
+            }
+            .into());
+        }
+        let post = apt_installed_version(ctx.runner, pkg)?;
+        match post.as_deref() {
+            Some(post_ver) if post_ver != pre_ver => {
+                ctx.record_upgraded(module, name, Some(pre_ver), Some(post_ver));
+            }
+            _ => ctx.record_current(module, name, Some(pre_ver)),
+        }
+        return Ok(());
+    }
+
+    ctx.record_current(module, name, Some(pre_ver));
+    Ok(())
+}
+
+pub(crate) fn apt_install_group_with_report(
+    ctx: &mut ModuleCtx<'_>,
+    module: ModuleId,
+    name: &str,
+    primary: &str,
+    pkgs: &[&str],
+) -> Result<()> {
+    let pre = apt_installed_version(ctx.runner, primary)?;
+
+    if pre.is_none() {
+        let mut args = vec!["install", "-y", "-q"];
+        args.extend_from_slice(pkgs);
+        let out = ctx.runner.run_apt(&args)?;
+        if !out.success() {
+            ctx.emit_log(
+                Some(module),
+                LogLevel::Fail,
+                format!("Failed to install {name}"),
+            );
+            return Err(ModuleError::CommandFailed {
+                command: format!("apt-get {}", args.join(" ")),
+                message: out.stderr.trim().to_string(),
+            }
+            .into());
+        }
+        let post = apt_installed_version(ctx.runner, primary)?;
+        ctx.record_installed(module, name, Some(post.as_deref().unwrap_or("?")));
+        return Ok(());
+    }
+
+    if ctx.flags.should_force() {
+        let mut args = vec!["install", "-y", "-q", "--reinstall"];
+        args.extend_from_slice(pkgs);
+        let out = ctx.runner.run_apt(&args)?;
+        if !out.success() {
+            ctx.emit_log(
+                Some(module),
+                LogLevel::Fail,
+                format!("Failed to reinstall {name}"),
+            );
+            return Err(ModuleError::CommandFailed {
+                command: format!("apt-get {}", args.join(" ")),
+                message: out.stderr.trim().to_string(),
+            }
+            .into());
+        }
+        let post = apt_installed_version(ctx.runner, primary)?;
+        ctx.record_installed(module, name, Some(post.as_deref().unwrap_or("?")));
+        return Ok(());
+    }
+
+    let pre_ver = pre.as_deref().unwrap_or("");
+    if ctx.flags.should_upgrade() {
+        let mut args = vec!["install", "-y", "-q"];
+        args.extend_from_slice(pkgs);
+        let out = ctx.runner.run_apt(&args)?;
+        if !out.success() {
+            ctx.emit_log(
+                Some(module),
+                LogLevel::Fail,
+                format!("Failed to upgrade {name}"),
+            );
+            return Err(ModuleError::CommandFailed {
+                command: format!("apt-get {}", args.join(" ")),
+                message: out.stderr.trim().to_string(),
+            }
+            .into());
+        }
+        let post = apt_installed_version(ctx.runner, primary)?;
+        match post.as_deref() {
+            Some(post_ver) if post_ver != pre_ver => {
+                ctx.record_upgraded(module, name, Some(pre_ver), Some(post_ver));
+            }
+            _ => ctx.record_current(module, name, Some(pre_ver)),
+        }
+        return Ok(());
+    }
+
+    ensure_apt_packages(ctx, pkgs)?;
+    ctx.record_current(module, name, Some(pre_ver));
+    Ok(())
+}
+
+pub(crate) fn user_in_group(runner: &dyn CommandRunner, user: &str, group: &str) -> Result<bool> {
+    let out = runner.probe("id", &["-nG", user])?;
+    if !out.success() {
+        return Ok(false);
+    }
+    Ok(out.stdout.split_whitespace().any(|g| g == group))
+}
+
+pub(crate) fn lsb_release_codename(runner: &dyn CommandRunner) -> Result<String> {
+    let out = runner.probe("lsb_release", &["-cs"])?;
+    if !out.success() {
+        return Err(ModuleError::CommandFailed {
+            command: "lsb_release -cs".to_string(),
+            message: out.stderr.trim().to_string(),
+        }
+        .into());
+    }
+    let trimmed = out.stdout.trim();
+    if trimmed.is_empty() {
+        return Err(ModuleError::CommandFailed {
+            command: "lsb_release -cs".to_string(),
+            message: "empty Ubuntu codename".to_string(),
+        }
+        .into());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn plan_apt_packages(ctx: &ModuleCtx<'_>, pkgs: &[&str]) -> Result<Vec<String>> {
+    if pkgs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut lines = Vec::new();
+    let candidates = if ctx.runner.is_installed("apt-cache") {
+        apt_candidates(ctx.runner, pkgs).unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    let mut missing = Vec::new();
+    let mut unavailable = Vec::new();
+    for &pkg in pkgs {
+        let installed = if ctx.runner.is_installed("dpkg-query") {
+            apt_is_installed(ctx.runner, pkg).unwrap_or(false)
+        } else {
+            false
+        };
+        if installed {
+            continue;
+        }
+        if ctx.runner.is_installed("apt-cache") {
+            let candidate = candidates.get(pkg).map(String::as_str).unwrap_or("");
+            if apt_available(ctx.runner, pkg, Some(candidate)).unwrap_or(false) {
+                missing.push(pkg);
+            } else {
+                unavailable.push(pkg);
+            }
+        } else {
+            missing.push(pkg);
+        }
+    }
+    if !missing.is_empty() {
+        lines.push(format!(
+            "Would install missing packages: {}",
+            missing.join(", ")
+        ));
+    }
+    if !unavailable.is_empty() {
+        lines.push(format!(
+            "Unavailable on this release (would skip): {}",
+            unavailable.join(", ")
+        ));
+    }
+    if missing.is_empty() && unavailable.is_empty() {
+        lines.push("All listed APT packages are currently installed".to_string());
+    }
+    Ok(lines)
+}
