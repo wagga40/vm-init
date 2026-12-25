@@ -41,7 +41,8 @@ pub fn recover_dns(
     system_root: Option<&Path>,
     events: Option<&Sender<AppEvent>>,
 ) -> Result<()> {
-    let validated_fallback = if args.with_fallback || args.fallback.is_some() {
+    let use_fallback = args.with_fallback || args.fallback.is_some();
+    let validated_fallback = if use_fallback {
         let raw = args.fallback.as_deref().unwrap_or(DEFAULT_FALLBACK_DNS);
         Some(parse_fallback_ips(raw)?)
     } else {
@@ -70,7 +71,7 @@ pub fn recover_dns(
             );
             return Ok(());
         }
-        if !args.with_fallback {
+        if !use_fallback {
             return Err(ModuleError::VerificationFailed(
                 "Restored DNS could not be verified. Retry with --with-fallback.".to_string(),
             )
@@ -127,7 +128,7 @@ pub fn recover_dns(
         }
     }
 
-    if args.with_fallback {
+    if use_fallback {
         let servers = validated_fallback
             .unwrap_or_else(|| vec![IpAddr::from([1, 1, 1, 1]), IpAddr::from([9, 9, 9, 9])]);
         let joined = servers

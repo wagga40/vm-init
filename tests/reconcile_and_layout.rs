@@ -1079,3 +1079,94 @@ fn reconcile_service_and_repository_use_cmd_exec() {
         )));
     }
 }
+
+#[test]
+fn layout_honors_custom_state_dir_and_state_file_and_skips_legacy_state_migration() {
+    let tmp = TempDir::new().unwrap();
+    let prefix = tmp.path().join("vm-init");
+    let legacy_root = tmp.path().join("legacy-root");
+    let custom_state_dir = tmp.path().join("custom-state");
+    let custom_state_file = tmp.path().join("custom-state-file");
+
+    let legacy_state = legacy_root.join("var/lib/vm-init");
+    let legacy_cfg = legacy_root.join("etc/vm-init");
+    fs::create_dir_all(&legacy_state).unwrap();
+    fs::create_dir_all(&legacy_cfg).unwrap();
+    // Put firewall-pending in legacy state: custom VM_INIT_STATE_DIR must skip legacy state
+    // migration entirely instead of blocking on or moving /var/lib/vm-init.
+    fs::write(legacy_state.join("firewall-pending"), "1").unwrap();
+    fs::write(legacy_state.join("state"), "legacy=1\n").unwrap();
+    fs::write(legacy_cfg.join("vm-init.yml"), "users: [ubuntu]\n").unwrap();
+
+    let mut env: BTreeMap<String, String> = BTreeMap::new();
+    env.insert(
+        "VM_INIT_PREFIX".to_string(),
+        prefix.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "VM_INIT_LEGACY_ROOT".to_string(),
+        legacy_root.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "VM_INIT_STATE_DIR".to_string(),
+        custom_state_dir.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "VM_INIT_STATE_FILE".to_string(),
+        custom_state_file.to_string_lossy().into_owned(),
+    );
+
+    let mut layout = Layout::from_env_lookup(|k| env.get(k).map(std::ffi::OsString::from)).unwrap();
+    assert_eq!(layout.state_dir, custom_state_dir);
+    assert_eq!(layout.state_file, custom_state_file);
+
+    let outcome = migrate_legacy_layout(&mut layout).unwrap();
+    assert!(outcome.new_run_lock.is_none());
+    // Legacy state left untouched and NOT migrated to <prefix>/state.
+    assert!(legacy_state.is_dir());
+    assert!(!legacy_state
+        .symlink_metadata()
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(!prefix.join("state").exists());
+    assert_eq!(layout.state_dir, custom_state_dir);
+    assert_eq!(layout.state_file, custom_state_file);
+    // Legacy config WAS still migrated cleanly.
+    assert_eq!(
+        fs::read_to_string(prefix.join("config/vm-init.yml")).unwrap(),
+        "users: [ubuntu]\n"
+    );
+
+    // When VM_INIT_STATE_DIR is unset (default) and VM_INIT_STATE_FILE is custom, state_dir
+    // migrates cleanly while preserving custom state_file.
+    let tmp2 = TempDir::new().unwrap();
+    let prefix2 = tmp2.path().join("vm-init");
+    let legacy_root2 = tmp2.path().join("legacy-root");
+    let legacy_state2 = legacy_root2.join("var/lib/vm-init");
+    let custom_file2 = tmp2.path().join("my-custom-state");
+    fs::create_dir_all(&legacy_state2).unwrap();
+    fs::write(legacy_state2.join("state"), "k=v\n").unwrap();
+
+    let mut env2: BTreeMap<String, String> = BTreeMap::new();
+    env2.insert(
+        "VM_INIT_PREFIX".to_string(),
+        prefix2.to_string_lossy().into_owned(),
+    );
+    env2.insert(
+        "VM_INIT_LEGACY_ROOT".to_string(),
+        legacy_root2.to_string_lossy().into_owned(),
+    );
+    env2.insert(
+        "VM_INIT_STATE_FILE".to_string(),
+        custom_file2.to_string_lossy().into_owned(),
+    );
+    let mut layout2 =
+        Layout::from_env_lookup(|k| env2.get(k).map(std::ffi::OsString::from)).unwrap();
+    assert_eq!(layout2.state_dir, legacy_state2);
+    assert_eq!(layout2.state_file, custom_file2);
+    let outcome2 = migrate_legacy_layout(&mut layout2).unwrap();
+    assert!(outcome2.new_run_lock.is_some());
+    assert_eq!(layout2.state_dir, prefix2.join("state"));
+    assert_eq!(layout2.state_file, custom_file2);
+}

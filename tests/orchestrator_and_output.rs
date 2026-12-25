@@ -941,7 +941,7 @@ fn editor_helper_validates_yaml_and_rejects_broken_edits() {
     let unchanged_res = open_in_editor_with(&cfg_path, original, noop_editor).expect("noop editor");
     assert!(matches!(unchanged_res, EditorResult::Unchanged));
 
-    // 3. Valid edit returns Saved and commits atomically
+    // 3. Valid edit returns Saved, creates timestamped .bak preserving original, and commits atomically
     let valid_editor =
         "/bin/sh -c 'printf \"users: [bob]\\napt:\\n  enabled: false\\n\" > \"$1\"' _";
     let saved_res = open_in_editor_with(&cfg_path, original, valid_editor).expect("valid editor");
@@ -954,9 +954,39 @@ fn editor_helper_validates_yaml_and_rejects_broken_edits() {
                 fs::metadata(&cfg_path).expect("meta").permissions().mode() & 0o777,
                 0o600
             );
+            let backups: Vec<_> = fs::read_dir(temp.path())
+                .expect("read dir")
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|s| s.starts_with("vm-init.yml.") && s.ends_with(".bak"))
+                })
+                .collect();
+            assert_eq!(
+                backups.len(),
+                1,
+                "editor save must create one timestamped .bak backup"
+            );
+            assert_eq!(fs::read_to_string(&backups[0]).expect("read bak"), original);
         }
         other => panic!("expected Saved, got {other:?}"),
     }
+
+    // 4. Saving to a brand-new parent directory creates it with 0700 permissions
+    let fresh_dir = temp.path().join("new-private-cfg-dir");
+    let fresh_cfg = fresh_dir.join("vm-init.yml");
+    let fresh_res = open_in_editor_with(&fresh_cfg, original, valid_editor).expect("fresh editor");
+    assert!(matches!(fresh_res, EditorResult::Saved { .. }));
+    assert_eq!(
+        fs::metadata(&fresh_dir)
+            .expect("dir meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
 }
 
 #[test]
@@ -1385,6 +1415,66 @@ fn log_file_sink_refuses_fifo_symlink_and_hardlink_without_truncating() {
     let sl_err = LogFileSink::create(&symlink, Redactor::default(), &[]);
     assert!(matches!(sl_err, Err(OutputError::UnsafeLogPath(_))));
     assert_eq!(fs::read_to_string(&protected).expect("intact"), sentinel);
+
+    // 4. Nonexistent literal protected path fails BEFORE creating parent dir or file
+    let missing_dir = temp.path().join("never-created-dir");
+    let missing_protected = missing_dir.join("vm-init.yml");
+    let missing_err = LogFileSink::create(
+        &missing_protected,
+        Redactor::default(),
+        std::slice::from_ref(&missing_protected),
+    );
+    assert!(matches!(missing_err, Err(OutputError::UnsafeLogPath(_))));
+    assert!(!missing_protected.exists());
+    assert!(!missing_dir.exists());
+}
+
+#[test]
+fn plan_setup_without_features_preserves_saved_features() {
+    let temp = TempDir::new().expect("tempdir");
+    let prefix = temp.path().join("prefix");
+    let cfg_path = temp.path().join("saved.yml");
+    fs::write(
+        &cfg_path,
+        "users: []\napt:\n  enabled: false\npython:\n  enabled: true\ngithub_releases:\n  enabled: true\nshell:\n  enabled: false\ndocker:\n  enabled: false\n",
+    )
+    .expect("write saved cfg");
+
+    let cfg = load_and_validate(&fs::read_to_string(&cfg_path).expect("read")).expect("valid");
+    assert_eq!(
+        vm_init::orchestrator::infer_enabled_features(&cfg),
+        vec!["python".to_string(), "tools".to_string()]
+    );
+
+    let out = Command::cargo_bin("vm-init")
+        .expect("bin")
+        .env("VM_INIT_PREFIX", &prefix)
+        .env("VM_INIT_UPDATE_CHECK", "0")
+        .args([
+            "plan",
+            "--setup",
+            "--progress",
+            "plain",
+            "--config",
+            cfg_path.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run plan --setup");
+    assert!(
+        out.status.success(),
+        "plan --setup failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("python"),
+        "plan --setup without --features must preserve python:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("github_releases"),
+        "plan --setup without --features must preserve github_releases:\n{stdout}"
+    );
 }
 
 trait TapMut: Sized {

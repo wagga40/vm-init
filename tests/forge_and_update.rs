@@ -1314,3 +1314,215 @@ fn update_recover_pending_binary_handles_bare_relative_target() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn managed_update_honors_saved_meta_bin_dir_and_no_symlink_and_checks_symlink_before_swap() {
+    let tmp = TempDir::new().expect("tempdir");
+    let asset_name = release_asset_name().expect("supported arch");
+    let v21_bytes = stub_vm_init_script("2.1.0");
+    let v21_hash = sha256_hex(&v21_bytes);
+    let dl_path = format!("/wagga40/vm-init/releases/download/v2.1.0/{asset_name}");
+    let sha_path = format!("{dl_path}.sha256");
+
+    let v21_srv = v21_bytes.clone();
+    let sha_srv = format!("{v21_hash}  {asset_name}\n");
+    let server = MockServer::spawn(move |req| {
+        let url = req.url().to_string();
+        if url == "/wagga40/vm-init/releases/latest" {
+            let _ = req.respond(Response::empty(StatusCode(302)).with_header(make_header(
+                "Location",
+                "/wagga40/vm-init/releases/tag/v2.1.0",
+            )));
+        } else if url == dl_path {
+            let _ = req.respond(
+                Response::from_data(v21_srv.clone())
+                    .with_header(make_header("Content-Length", &v21_srv.len().to_string())),
+            );
+        } else if url == sha_path {
+            let _ = req.respond(Response::from_string(sha_srv.clone()));
+        } else {
+            let _ = req.respond(Response::empty(StatusCode(404)));
+        }
+    });
+
+    let client = ForgeClient::new(fast_env(), Cancellation::new(), Redactor::default());
+
+    // 1. Saved ManagedMeta has no_symlink=true and custom_bin, while current Layout has
+    // no_symlink=false and env_bin -> update MUST NOT create symlink in env_bin or custom_bin.
+    let prefix1 = tmp.path().join("p1");
+    let env_bin1 = tmp.path().join("env-bin-1");
+    let meta_bin1 = tmp.path().join("meta-bin-1");
+    let layout1 = Layout::new(prefix1.clone(), env_bin1.clone(), false, None);
+    let bin1 = prefix1.join("bin/vm-init");
+    write_executable(&bin1, &stub_vm_init_script("2.0.0"));
+    ManagedMeta {
+        bin_dir: meta_bin1.clone(),
+        no_symlink: true,
+        forge_url: server.base_url.clone(),
+        repo: "wagga40/vm-init".to_string(),
+    }
+    .write_to(&prefix1)
+    .expect("write meta1");
+
+    run_update(&layout1, &client, UpdateAction::Apply, &bin1, "2.0.0", None)
+        .expect("managed update with saved no_symlink=true");
+    assert_eq!(run_stub_version(&bin1), "vm-init 2.1.0");
+    assert!(!env_bin1.join("vm-init").exists());
+    assert!(!meta_bin1.join("vm-init").exists());
+
+    // 2. Saved ManagedMeta has no_symlink=false and custom meta_bin2, while current Layout has
+    // env_bin2 -> symlink MUST be created in meta_bin2, NOT env_bin2.
+    let prefix2 = tmp.path().join("p2");
+    let env_bin2 = tmp.path().join("env-bin-2");
+    let meta_bin2 = tmp.path().join("meta-bin-2");
+    let layout2 = Layout::new(prefix2.clone(), env_bin2.clone(), true, None);
+    let bin2 = prefix2.join("bin/vm-init");
+    write_executable(&bin2, &stub_vm_init_script("2.0.0"));
+    ManagedMeta {
+        bin_dir: meta_bin2.clone(),
+        no_symlink: false,
+        forge_url: server.base_url.clone(),
+        repo: "wagga40/vm-init".to_string(),
+    }
+    .write_to(&prefix2)
+    .expect("write meta2");
+
+    run_update(&layout2, &client, UpdateAction::Apply, &bin2, "2.0.0", None)
+        .expect("managed update with saved custom bin_dir");
+    assert_eq!(run_stub_version(&bin2), "vm-init 2.1.0");
+    assert!(!env_bin2.join("vm-init").exists());
+    assert_eq!(
+        fs::read_link(meta_bin2.join("vm-init")).expect("symlink in meta_bin2"),
+        bin2
+    );
+
+    // 3. Unmanaged regular file at meta.bin_dir/vm-init refuses BEFORE swapping the binary.
+    let prefix3 = tmp.path().join("p3");
+    let meta_bin3 = tmp.path().join("meta-bin-3");
+    fs::create_dir_all(&meta_bin3).expect("mkdir meta_bin3");
+    fs::write(meta_bin3.join("vm-init"), b"unmanaged-user-script").expect("unmanaged");
+    let layout3 = Layout::new(prefix3.clone(), tmp.path().join("env-bin-3"), false, None);
+    let bin3 = prefix3.join("bin/vm-init");
+    write_executable(&bin3, &stub_vm_init_script("2.0.0"));
+    ManagedMeta {
+        bin_dir: meta_bin3.clone(),
+        no_symlink: false,
+        forge_url: server.base_url.clone(),
+        repo: "wagga40/vm-init".to_string(),
+    }
+    .write_to(&prefix3)
+    .expect("write meta3");
+
+    let err = run_update(&layout3, &client, UpdateAction::Apply, &bin3, "2.0.0", None);
+    assert!(matches!(err, Err(UpdateError::UnmanagedPath(_))));
+    assert_eq!(
+        run_stub_version(&bin3),
+        "vm-init 2.0.0",
+        "original binary must remain untouched when symlink preflight fails"
+    );
+    assert!(!prefix3.join(".bin-previous").exists());
+    assert!(!prefix3.join(".bin-pending").exists());
+
+    // 4. Standalone update rejects a symlinked `managed` marker inside .<exe>.rollback.
+    let standalone_dir = tmp.path().join("standalone-symlink-marker");
+    let standalone_bin = standalone_dir.join("vm-init");
+    write_executable(&standalone_bin, &stub_vm_init_script("2.0.0"));
+    let rollback_dir = standalone_dir.join(".vm-init.rollback");
+    fs::create_dir_all(&rollback_dir).expect("mkdir rollback");
+    let external = tmp.path().join("external-marker");
+    fs::write(&external, b"").expect("external");
+    symlink(&external, rollback_dir.join("managed")).expect("symlink managed marker");
+    let sl_err = run_update(
+        &layout3,
+        &client,
+        UpdateAction::Rollback,
+        &standalone_bin,
+        "2.0.0",
+        None,
+    );
+    assert!(matches!(sl_err, Err(UpdateError::UnmanagedPath(_))));
+}
+
+#[test]
+fn verify_sha256_public_404_with_stale_or_rate_limited_token_returns_missing() {
+    let tmp = TempDir::new().expect("tempdir");
+    let file = tmp.path().join("tool.tar.gz");
+    fs::write(&file, b"public-release-payload").expect("write file");
+
+    // 1. Public 404 on direct .sha256 + stale token (401 from API) -> Ok(Missing)
+    let server_401 = MockServer::spawn(move |req| match req.url() {
+        "/org/public/releases/download/v1.0.0/tool.tar.gz.sha256" => {
+            let _ = req.respond(Response::empty(StatusCode(404)));
+        }
+        "/api/v1/repos/org/public/releases/tags/v1.0.0" => {
+            let _ = req.respond(Response::empty(StatusCode(401)));
+        }
+        _ => {
+            let _ = req.respond(Response::empty(StatusCode(404)));
+        }
+    });
+    let client_401 = ForgeClient::new(fast_env(), Cancellation::new(), Redactor::default())
+        .with_tokens(None, Some("stale-token".to_string()));
+    let res_401 = client_401
+        .verify_sha256_for_release_asset(
+            &file,
+            &server_401.base_url,
+            "org/public",
+            "v1.0.0",
+            "tool.tar.gz.sha256",
+        )
+        .expect("public 404 with stale token should fall back to Missing");
+    assert!(matches!(res_401, ChecksumOutcome::Missing { .. }));
+
+    // 2. Public 404 on direct .sha256 + rate-limited API (403 X-RateLimit-Remaining: 0) -> Ok(Missing)
+    let server_rl = MockServer::spawn(move |req| match req.url() {
+        "/org/public/releases/download/v1.0.0/tool.tar.gz.sha256" => {
+            let _ = req.respond(Response::empty(StatusCode(404)));
+        }
+        "/api/v1/repos/org/public/releases/tags/v1.0.0" => {
+            let _ = req.respond(
+                Response::empty(StatusCode(403))
+                    .with_header(make_header("X-RateLimit-Remaining", "0")),
+            );
+        }
+        _ => {
+            let _ = req.respond(Response::empty(StatusCode(404)));
+        }
+    });
+    let client_rl = ForgeClient::new(fast_env(), Cancellation::new(), Redactor::default())
+        .with_tokens(None, Some("rate-limited-token".to_string()));
+    let res_rl = client_rl
+        .verify_sha256_for_release_asset(
+            &file,
+            &server_rl.base_url,
+            "org/public",
+            "v1.0.0",
+            "tool.tar.gz.sha256",
+        )
+        .expect("public 404 with rate-limited token should fall back to Missing");
+    assert!(matches!(res_rl, ChecksumOutcome::Missing { .. }));
+
+    // 3. Private repo (direct 401) + stale token (API 401) MUST still propagate the error!
+    let server_priv = MockServer::spawn(move |req| match req.url() {
+        "/org/private/releases/download/v1.0.0/tool.tar.gz.sha256"
+        | "/api/v1/repos/org/private/releases/tags/v1.0.0" => {
+            let _ = req.respond(Response::empty(StatusCode(401)));
+        }
+        _ => {
+            let _ = req.respond(Response::empty(StatusCode(404)));
+        }
+    });
+    let client_priv = ForgeClient::new(fast_env(), Cancellation::new(), Redactor::default())
+        .with_tokens(None, Some("bad-private-token".to_string()));
+    let err_priv = client_priv.verify_sha256_for_release_asset(
+        &file,
+        &server_priv.base_url,
+        "org/private",
+        "v1.0.0",
+        "tool.tar.gz.sha256",
+    );
+    assert!(matches!(
+        err_priv,
+        Err(ForgeError::HttpStatus { status: 401, .. })
+    ));
+}

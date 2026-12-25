@@ -284,10 +284,41 @@ fn parse_module_list(raw: Vec<String>) -> Result<Vec<ModuleId>, CliError> {
     Ok(modules)
 }
 
+fn supports_restore_config(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Apply | Action::Setup | Action::Plan | Action::Repair(RepairTarget::Failed)
+    )
+}
+
+fn env_flag_enabled<F>(lookup: &F, name: &str) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup(name).is_some_and(|v| v == "1")
+}
+
 pub fn parse_args<I, T>(itr: I) -> Result<CliArgs, CliError>
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
+{
+    parse_args_with_env(itr, |_| None)
+}
+
+pub fn parse_args_from_env<I, T>(itr: I) -> Result<CliArgs, CliError>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    parse_args_with_env(itr, |name| std::env::var(name).ok())
+}
+
+pub fn parse_args_with_env<I, T, F>(itr: I, lookup: F) -> Result<CliArgs, CliError>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+    F: Fn(&str) -> Option<String>,
 {
     let raw = RawCli::try_parse_from(itr).map_err(|err| CliError::Parse(err.to_string()))?;
 
@@ -458,16 +489,17 @@ where
         SelectedCommand::Prepare => Action::Prepare,
     };
 
-    if raw.restore_config
-        && !matches!(
-            action,
-            Action::Apply | Action::Setup | Action::Plan | Action::Repair(RepairTarget::Failed)
-        )
-    {
+    if raw.restore_config && !supports_restore_config(&action) {
         return Err(CliError::Conflict(
             "--restore-config requires apply, setup, plan, or repair failed".to_string(),
         ));
     }
+
+    let force = raw.force || env_flag_enabled(&lookup, "VM_INIT_FORCE");
+    let no_upgrade = raw.no_upgrade || env_flag_enabled(&lookup, "VM_INIT_NO_UPGRADE");
+    let restore_config = raw.restore_config
+        || (supports_restore_config(&action)
+            && env_flag_enabled(&lookup, "VM_INIT_RESTORE_CONFIG"));
 
     if raw.json && action != Action::Status {
         return Err(CliError::Conflict(
@@ -494,14 +526,14 @@ where
         only,
         skip,
         fail_fast: raw.fail_fast,
-        force: raw.force,
-        restore_config: raw.restore_config,
-        no_upgrade: raw.no_upgrade,
+        force,
+        restore_config,
+        no_upgrade,
         progress: raw.progress,
         verbose: raw.verbose,
         no_log: raw.no_log,
         log_file: raw.log_file,
-        with_fallback: raw.with_fallback,
+        with_fallback: raw.with_fallback || raw.fallback.is_some(),
         iface: raw.iface,
         fallback: raw.fallback,
         forge_url: raw.forge_url,

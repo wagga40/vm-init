@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
@@ -193,6 +194,7 @@ pub struct Layout {
     pub state_file: PathBuf,
     pub no_symlink: bool,
     pub legacy_root: Option<PathBuf>,
+    canonical_state_dir: PathBuf,
 }
 
 impl Layout {
@@ -202,23 +204,39 @@ impl Layout {
         no_symlink: bool,
         legacy_root: Option<PathBuf>,
     ) -> Self {
+        Self::new_with_state_overrides(prefix, bin_dir, no_symlink, legacy_root, None, None)
+    }
+
+    pub fn new_with_state_overrides(
+        prefix: PathBuf,
+        bin_dir: PathBuf,
+        no_symlink: bool,
+        legacy_root: Option<PathBuf>,
+        state_dir_override: Option<PathBuf>,
+        state_file_override: Option<PathBuf>,
+    ) -> Self {
         let prefix = normalize_trailing_slashes(&prefix);
         let config_dir = prefix.join("config");
         let log_dir = prefix.join("logs");
-        let canonical_state_dir = prefix.join("state");
+        let default_canonical_state = prefix.join("state");
+        let canonical_state_dir = state_dir_override
+            .map(|p| normalize_trailing_slashes(&p))
+            .unwrap_or_else(|| default_canonical_state.clone());
+        let is_custom_state_dir = canonical_state_dir != default_canonical_state;
         let uses_legacy = is_legacy_layout(&prefix, legacy_root.as_deref());
         let legacy_root_ref = legacy_root.as_deref().unwrap_or_else(|| Path::new("/"));
         let legacy_state_dir = legacy_root_ref.join("var/lib/vm-init");
 
-        let state_dir = if uses_legacy
+        let state_dir = if !is_custom_state_dir
+            && uses_legacy
             && !exists_or_symlink(&canonical_state_dir)
             && is_real_dir(&legacy_state_dir)
         {
             legacy_state_dir
         } else {
-            canonical_state_dir
+            canonical_state_dir.clone()
         };
-        let state_file = state_dir.join("state");
+        let state_file = state_file_override.unwrap_or_else(|| state_dir.join("state"));
 
         Self {
             prefix,
@@ -229,7 +247,45 @@ impl Layout {
             state_file,
             no_symlink,
             legacy_root,
+            canonical_state_dir,
         }
+    }
+
+    pub fn from_env() -> Result<Self, LayoutError> {
+        Self::from_env_lookup(|name| std::env::var_os(name))
+    }
+
+    pub fn from_env_lookup<F>(lookup: F) -> Result<Self, LayoutError>
+    where
+        F: Fn(&str) -> Option<OsString>,
+    {
+        let prefix = lookup("VM_INIT_PREFIX")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_PREFIX));
+        validate_prefix(&prefix)?;
+        let bin_dir = lookup("VM_INIT_BIN_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_BIN_DIR));
+        let no_symlink = lookup("VM_INIT_NO_SYMLINK").is_some_and(|v| v == "1");
+        let legacy_root = lookup("VM_INIT_LEGACY_ROOT")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let state_dir_override = lookup("VM_INIT_STATE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let state_file_override = lookup("VM_INIT_STATE_FILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Ok(Self::new_with_state_overrides(
+            prefix,
+            bin_dir,
+            no_symlink,
+            legacy_root,
+            state_dir_override,
+            state_file_override,
+        ))
     }
 
     pub fn uses_legacy_layout(&self) -> bool {
@@ -237,7 +293,7 @@ impl Layout {
     }
 
     pub fn canonical_state_dir(&self) -> PathBuf {
-        self.prefix.join("state")
+        self.canonical_state_dir.clone()
     }
 
     pub fn legacy_state_dir(&self) -> PathBuf {
@@ -432,6 +488,7 @@ pub fn migrate_legacy_layout(layout: &mut Layout) -> Result<MigrationOutcome, La
     }
 
     let legacy_state = layout.legacy_state_dir();
+    let default_canonical_state = layout.prefix.join("state");
     let canonical_state = layout.canonical_state_dir();
     let legacy_config = layout.legacy_config_dir();
     let legacy_logs = layout.legacy_logs_dir();
@@ -439,11 +496,13 @@ pub fn migrate_legacy_layout(layout: &mut Layout) -> Result<MigrationOutcome, La
     let mut _legacy_run_lock: Option<FileLock> = None;
     let mut _firewall_lock: Option<FileLock> = None;
 
-    let migrating_state = layout.state_dir == canonical_state
-        || (is_real_dir(&legacy_state) && !same_entry(&legacy_state, &canonical_state));
+    // Match v1 _layout.sh: skip legacy /var/lib/vm-init migration when a custom
+    // VM_INIT_STATE_DIR differs from <prefix>/state.
+    let migrating_state = canonical_state == default_canonical_state
+        && is_real_dir(&legacy_state)
+        && !same_entry(&legacy_state, &canonical_state);
 
-    if migrating_state && is_real_dir(&legacy_state) && !same_entry(&legacy_state, &canonical_state)
-    {
+    if migrating_state {
         if legacy_state != layout.state_dir {
             _legacy_run_lock = Some(FileLock::try_lock_exclusive(
                 &legacy_state.join("run.lock"),
@@ -506,8 +565,7 @@ pub fn migrate_legacy_layout(layout: &mut Layout) -> Result<MigrationOutcome, La
     }
 
     let old_state = layout.state_dir.clone();
-    let new_run_lock = if is_real_dir(&legacy_state) && !same_entry(&legacy_state, &canonical_state)
-    {
+    let new_run_lock = if migrating_state {
         let lock = migrate_state(&layout.prefix, &legacy_state, &canonical_state)?;
         layout.state_dir = canonical_state.clone();
         if layout.state_file == old_state.join("state") {
@@ -526,7 +584,11 @@ pub fn migrate_legacy_layout(layout: &mut Layout) -> Result<MigrationOutcome, La
     }
 
     drop(_firewall_lock);
-    for dir in [&layout.config_dir, &layout.log_dir, &canonical_state] {
+    let mut private_dirs = vec![&layout.config_dir, &layout.log_dir];
+    if canonical_state == default_canonical_state {
+        private_dirs.push(&canonical_state);
+    }
+    for dir in private_dirs {
         if dir.is_dir() {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|source| {
                 LayoutError::Io {

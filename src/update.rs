@@ -291,6 +291,7 @@ pub fn install_self_if_standalone(
     }
 
     validate_prefix(&layout.prefix)?;
+    check_command_symlink_safe(&layout.prefix, &layout.bin_dir, layout.no_symlink)?;
     let normalized_forge = normalize_forge_url(forge_url)?;
     let valid_repo = validate_repo(repo)?.to_string();
     let expected_ver = normalize_semver(current_version)?;
@@ -349,31 +350,49 @@ pub fn install_self_if_standalone(
     }
     .write_to(&layout.prefix)?;
 
-    let created_link = ensure_command_symlink(layout, &target)?;
+    let created_link =
+        ensure_command_symlink(&layout.prefix, &layout.bin_dir, layout.no_symlink, &target)?;
     Ok(InstallOutcome::Installed {
         binary: target,
         symlink: created_link,
     })
 }
 
-fn ensure_command_symlink(layout: &Layout, target: &Path) -> Result<Option<PathBuf>, UpdateError> {
-    let bin_root = layout.prefix.join("bin");
-    if layout.no_symlink || paths_refer_to_same_target(&layout.bin_dir, &bin_root) {
-        return Ok(None);
+fn check_command_symlink_safe(
+    prefix: &Path,
+    bin_dir: &Path,
+    no_symlink: bool,
+) -> Result<(), UpdateError> {
+    let bin_root = prefix.join("bin");
+    if no_symlink || paths_refer_to_same_target(bin_dir, &bin_root) {
+        return Ok(());
     }
-    fs::create_dir_all(&layout.bin_dir).map_err(|source| UpdateError::Io {
-        path: layout.bin_dir.clone(),
-        source,
-    })?;
-    let link_path = layout.bin_dir.join("vm-init");
+    let link_path = bin_dir.join("vm-init");
     if let Ok(meta) = fs::symlink_metadata(&link_path) {
         if !meta.file_type().is_symlink() {
             return Err(UpdateError::UnmanagedPath(link_path));
         }
     }
-    let tmp_link = layout
-        .bin_dir
-        .join(format!(".vm-init.link.{}", std::process::id()));
+    Ok(())
+}
+
+fn ensure_command_symlink(
+    prefix: &Path,
+    bin_dir: &Path,
+    no_symlink: bool,
+    target: &Path,
+) -> Result<Option<PathBuf>, UpdateError> {
+    let bin_root = prefix.join("bin");
+    if no_symlink || paths_refer_to_same_target(bin_dir, &bin_root) {
+        return Ok(None);
+    }
+    check_command_symlink_safe(prefix, bin_dir, no_symlink)?;
+    fs::create_dir_all(bin_dir).map_err(|source| UpdateError::Io {
+        path: bin_dir.to_path_buf(),
+        source,
+    })?;
+    let link_path = bin_dir.join("vm-init");
+    let tmp_link = bin_dir.join(format!(".vm-init.link.{}", std::process::id()));
     let _ = fs::remove_file(&tmp_link);
     symlink(target, &tmp_link).map_err(|source| UpdateError::Io {
         path: tmp_link.clone(),
@@ -531,6 +550,15 @@ fn run_managed_update(
         UpdateAction::Check => unreachable!("Check handled before mode dispatch"),
     };
 
+    let saved_meta = ManagedMeta::read_from(&layout.prefix)?;
+    let (symlink_bin_dir, symlink_no_symlink) = match &saved_meta {
+        Some(meta) => (meta.bin_dir.clone(), meta.no_symlink),
+        None => (layout.bin_dir.clone(), layout.no_symlink),
+    };
+    if !is_rollback {
+        check_command_symlink_safe(&layout.prefix, &symlink_bin_dir, symlink_no_symlink)?;
+    }
+
     let bin_root = layout.prefix.join("bin");
     fs::create_dir_all(&bin_root).map_err(|source| UpdateError::Io {
         path: bin_root.clone(),
@@ -565,6 +593,21 @@ fn run_managed_update(
         let _ = fs::remove_file(&previous);
         forge.emit_log(LogLevel::Ok, format!("Restored vm-init {expected}"));
     } else {
+        if let Err(err) = ensure_command_symlink(
+            &layout.prefix,
+            &symlink_bin_dir,
+            symlink_no_symlink,
+            &target,
+        ) {
+            restore_after_failed_swap(
+                &target,
+                &pending,
+                has_pending_backup,
+                old_symlink_target.as_deref(),
+                forge,
+            );
+            return Err(err);
+        }
         if has_pending_backup {
             fs::rename(&pending, &previous).map_err(|source| UpdateError::Io {
                 path: previous.clone(),
@@ -572,7 +615,7 @@ fn run_managed_update(
             })?;
         }
         if let Some((forge_url, repo)) = resolved_forge {
-            let mut meta = ManagedMeta::read_from(&layout.prefix)?.unwrap_or(ManagedMeta {
+            let mut meta = saved_meta.unwrap_or(ManagedMeta {
                 bin_dir: layout.bin_dir.clone(),
                 no_symlink: layout.no_symlink,
                 forge_url: forge_url.clone(),
@@ -584,7 +627,6 @@ fn run_managed_update(
             }
             meta.write_to(&layout.prefix)?;
         }
-        let _ = ensure_command_symlink(layout, &target)?;
         retire_v1_artifacts(&layout.prefix)?;
         forge.emit_log(
             LogLevel::Ok,
@@ -613,7 +655,10 @@ fn run_standalone_update(
     let history = dir.join(format!(".{filename}.rollback"));
     let managed_marker = history.join("managed");
     if let Ok(meta) = fs::symlink_metadata(&history) {
-        if meta.file_type().is_symlink() || !managed_marker.is_file() {
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_dir()
+            || !is_regular_file(&managed_marker)
+        {
             return Err(UpdateError::UnmanagedPath(history));
         }
     } else {

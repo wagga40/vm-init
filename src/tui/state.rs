@@ -1,7 +1,8 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::Local;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -138,6 +139,20 @@ pub struct ActivityEntry {
 pub struct FirewallCountdownState {
     pub seconds_remaining: u64,
     pub total_seconds: u64,
+    pub remaining: Duration,
+    pub deadline_epoch: Option<u64>,
+}
+
+impl FirewallCountdownState {
+    pub fn new(seconds_remaining: u64, total_seconds: u64) -> Self {
+        let total = total_seconds.max(seconds_remaining).max(1);
+        Self {
+            seconds_remaining,
+            total_seconds: total,
+            remaining: Duration::from_secs(seconds_remaining),
+            deadline_epoch: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,6 +224,8 @@ pub struct AppState {
     pub inspector_scroll: u16,
 
     pub active_module: Option<ModuleId>,
+    pub active_only_override: Option<Vec<ModuleId>>,
+    partial_run_base_tally: Option<ToolTally>,
     pub active_index: usize,
     pub total_active: usize,
     pub current_step: Option<(Option<ModuleId>, String)>,
@@ -333,6 +350,8 @@ impl AppState {
             drift_view_active: false,
             inspector_scroll: 0,
             active_module: None,
+            active_only_override: None,
+            partial_run_base_tally: None,
             active_index: 0,
             total_active,
             current_step: None,
@@ -409,6 +428,14 @@ impl AppState {
         if self.is_animating() {
             self.anim_frame = self.anim_frame.wrapping_add(1);
         }
+        if let Some(ref mut fw) = self.firewall_countdown {
+            fw.remaining = fw.remaining.saturating_sub(dt);
+            let ceil_secs = fw.remaining.as_secs() + u64::from(fw.remaining.subsec_nanos() > 0);
+            fw.seconds_remaining = ceil_secs;
+            if fw.remaining.is_zero() {
+                self.firewall_countdown = None;
+            }
+        }
         if self.is_running() {
             self.run_elapsed = self.run_elapsed.saturating_add(dt);
         } else if self.phase == RunPhase::Setup {
@@ -418,6 +445,102 @@ impl AppState {
                     self.prompt_timed_out = true;
                 }
             }
+        }
+    }
+
+    /// Synchronize an active firewall SSH confirmation countdown against `<state_dir>/firewall-pending`,
+    /// `<state_dir>/firewall-deadline`, and `<state_dir>/firewall-result` so external confirmations
+    /// or rollbacks update the TUI live.
+    pub fn sync_firewall_state_from_dir(&mut self, state_dir: &Path, run_id: &str) {
+        if self.firewall_countdown.is_none() {
+            return;
+        }
+        let pending_path = state_dir.join("firewall-pending");
+        if pending_path.is_file() {
+            if let Ok(raw_deadline) = fs::read_to_string(state_dir.join("firewall-deadline")) {
+                if let Ok(deadline_epoch) = raw_deadline.trim().parse::<u64>() {
+                    let now_epoch = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let rem_secs = deadline_epoch.saturating_sub(now_epoch);
+                    if let Some(ref mut fw) = self.firewall_countdown {
+                        fw.deadline_epoch = Some(deadline_epoch);
+                        let clamped = rem_secs.min(fw.total_seconds);
+                        if fw.seconds_remaining.abs_diff(clamped) >= 1 {
+                            fw.seconds_remaining = clamped;
+                            fw.remaining = Duration::from_secs(clamped);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // `firewall-pending` was cleared externally (confirmed or rolled back).
+        self.firewall_countdown = None;
+
+        let Ok(result_content) = fs::read_to_string(state_dir.join("firewall-result")) else {
+            return;
+        };
+        let mut parts = result_content.split_whitespace();
+        let (Some(fw_run), Some(fw_outcome)) = (parts.next(), parts.next()) else {
+            return;
+        };
+        if !run_id.is_empty() && fw_run != run_id {
+            return;
+        }
+
+        let clear_confirm_notes = |notes: &mut Vec<NoteRecord>| {
+            notes.retain(|n| {
+                !(n.module == ModuleId::Ufw
+                    && n.kind == NoteKind::Action
+                    && (n.summary.to_ascii_lowercase().contains("confirm")
+                        || n.message.to_ascii_lowercase().contains("confirm firewall")))
+            });
+        };
+
+        match fw_outcome {
+            "confirmed" => {
+                clear_confirm_notes(&mut self.notes);
+                let has_ufw_warning = self
+                    .notes
+                    .iter()
+                    .any(|n| n.module == ModuleId::Ufw && n.kind == NoteKind::Warning);
+                if let Some(entry) = self.modules.iter_mut().find(|m| m.id == ModuleId::Ufw) {
+                    if entry.status != ModuleVisualStatus::Failed {
+                        if has_ufw_warning {
+                            entry.status = ModuleVisualStatus::Warned;
+                            entry.detail =
+                                "confirmed from a new session; see warnings below".to_string();
+                        } else {
+                            entry.status = ModuleVisualStatus::Ok;
+                            entry.detail = "confirmed from a new session".to_string();
+                        }
+                    }
+                }
+                let msg = "Firewall changes confirmed from another SSH session.";
+                self.set_banner(BannerTone::Ok, msg);
+                self.push_system_log(Some(ModuleId::Ufw), LogLevel::Ok, msg);
+            }
+            "rolled_back" => {
+                clear_confirm_notes(&mut self.notes);
+                if let Some(entry) = self.modules.iter_mut().find(|m| m.id == ModuleId::Ufw) {
+                    entry.status = ModuleVisualStatus::Failed;
+                    entry.detail = "confirmation expired; previous firewall restored".to_string();
+                }
+                if !self.failed_modules.contains(&ModuleId::Ufw) {
+                    self.failed_modules.push(ModuleId::Ufw);
+                }
+                self.exit_code = 1;
+                if !self.is_running() {
+                    self.phase = RunPhase::Failed;
+                }
+                let msg = "Firewall confirmation expired; previous rules restored.";
+                self.set_banner(BannerTone::Err, msg);
+                self.push_system_log(Some(ModuleId::Ufw), LogLevel::Fail, msg);
+            }
+            _ => {}
         }
     }
 
@@ -441,6 +564,16 @@ impl AppState {
 
     pub fn drifts_for_module(&self, module: ModuleId) -> Vec<&DriftEntry> {
         self.drifts.iter().filter(|d| d.module == module).collect()
+    }
+
+    pub fn is_showing_selected_drift(&self) -> bool {
+        if self.is_running() || !self.inspector_collapse.is_expanded() {
+            return false;
+        }
+        if self.drifts_for_module(self.selected_module_id()).is_empty() {
+            return false;
+        }
+        self.drift_view_active || matches!(self.phase, RunPhase::Complete | RunPhase::Failed)
     }
 
     pub fn completed_modules_count(&self) -> (usize, usize) {
@@ -550,19 +683,37 @@ impl AppState {
     pub fn toggle_quick_option(&mut self, module: ModuleId, idx: usize) -> bool {
         let changed = match (module, idx) {
             (ModuleId::Shell, 0) => {
-                self.config.shell.default_shell = match self.config.shell.default_shell.as_str() {
-                    "fish" => "bash".to_string(),
-                    "bash" => "zsh".to_string(),
-                    _ => "fish".to_string(),
-                };
+                if self.config.shell.default_shell == "fish" {
+                    self.config.shell.default_shell = "bash".to_string();
+                    self.config.shell.fisher = false;
+                    self.config.shell.tide = false;
+                } else {
+                    self.config.shell.default_shell = "fish".to_string();
+                }
                 true
             }
             (ModuleId::Shell, 1) => {
-                self.config.shell.fisher = !self.config.shell.fisher;
+                if self.config.shell.fisher {
+                    self.config.shell.fisher = false;
+                    self.config.shell.tide = false;
+                } else {
+                    self.config.shell.fisher = true;
+                    if self.config.shell.default_shell != "fish" {
+                        self.config.shell.default_shell = "fish".to_string();
+                    }
+                }
                 true
             }
             (ModuleId::Shell, 2) => {
-                self.config.shell.tide = !self.config.shell.tide;
+                if self.config.shell.tide {
+                    self.config.shell.tide = false;
+                } else {
+                    self.config.shell.tide = true;
+                    self.config.shell.fisher = true;
+                    if self.config.shell.default_shell != "fish" {
+                        self.config.shell.default_shell = "fish".to_string();
+                    }
+                }
                 true
             }
             (ModuleId::Shell, 3) => {
@@ -730,6 +881,7 @@ impl AppState {
         self.phase = phase;
         self.run_elapsed = Duration::ZERO;
         self.active_module = None;
+        self.active_only_override = only_override.map(|targets| targets.to_vec());
         self.active_index = 0;
         self.current_step = None;
         self.progress = None;
@@ -741,6 +893,7 @@ impl AppState {
 
         match only_override {
             None => {
+                self.partial_run_base_tally = None;
                 self.drifts.clear();
                 self.notes.clear();
                 self.failed_modules.clear();
@@ -772,6 +925,7 @@ impl AppState {
                     .count();
             }
             Some(targets) => {
+                self.partial_run_base_tally = Some(self.tally);
                 self.drifts.retain(|d| !targets.contains(&d.module));
                 self.notes.retain(|n| !targets.contains(&n.module));
                 self.failed_modules.retain(|m| !targets.contains(m));
@@ -1084,10 +1238,10 @@ impl AppState {
                 if *seconds_remaining == 0 {
                     self.firewall_countdown = None;
                 } else {
-                    self.firewall_countdown = Some(FirewallCountdownState {
-                        seconds_remaining: *seconds_remaining,
-                        total_seconds: (*total_seconds).max(*seconds_remaining).max(1),
-                    });
+                    self.firewall_countdown = Some(FirewallCountdownState::new(
+                        *seconds_remaining,
+                        *total_seconds,
+                    ));
                 }
             }
             AppEvent::Finished { exit_code, summary } => {
@@ -1122,14 +1276,63 @@ impl AppState {
     }
 
     pub fn apply_summary(&mut self, summary: &RunSummary) {
-        self.exit_code = summary.exit_code;
-        self.tally = summary.tally;
-        self.notes = summary.notes.clone();
-        self.failed_modules = summary.failed_modules.clone();
+        let targets = self.active_only_override.take();
+        let base_tally = self.partial_run_base_tally.take();
         self.run_elapsed = Duration::from_millis(summary.elapsed_ms);
-        self.firewall_countdown = None;
+
+        let firewall_still_pending = summary
+            .modules
+            .iter()
+            .any(|r| r.module == ModuleId::Ufw && r.status == ModuleStatus::NeedsAction)
+            || summary.notes.iter().any(|n| {
+                n.module == ModuleId::Ufw
+                    && n.kind == NoteKind::Action
+                    && (n.summary.to_ascii_lowercase().contains("confirm")
+                        || n.message.to_ascii_lowercase().contains("confirm firewall"))
+            });
+        if !firewall_still_pending && targets.as_ref().is_none_or(|t| t.contains(&ModuleId::Ufw)) {
+            self.firewall_countdown = None;
+        }
+
+        if let Some(ref targeted) = targets {
+            let base = base_tally.unwrap_or(self.tally);
+            self.tally = ToolTally {
+                installed: base.installed + summary.tally.installed,
+                upgraded: base.upgraded + summary.tally.upgraded,
+                current: base.current + summary.tally.current,
+            };
+            self.notes.retain(|n| !targeted.contains(&n.module));
+            for note in &summary.notes {
+                if targeted.contains(&note.module) && !self.notes.contains(note) {
+                    self.notes.push(note.clone());
+                }
+            }
+            self.failed_modules.retain(|m| !targeted.contains(m));
+            for &failed in &summary.failed_modules {
+                if targeted.contains(&failed) && !self.failed_modules.contains(&failed) {
+                    self.failed_modules.push(failed);
+                }
+            }
+            self.exit_code = if summary.exit_code != 0 {
+                summary.exit_code
+            } else if !self.failed_modules.is_empty() {
+                1
+            } else {
+                0
+            };
+        } else {
+            self.exit_code = summary.exit_code;
+            self.tally = summary.tally;
+            self.notes = summary.notes.clone();
+            self.failed_modules = summary.failed_modules.clone();
+        }
 
         for rec in &summary.modules {
+            if let Some(ref targeted) = targets {
+                if !targeted.contains(&rec.module) {
+                    continue;
+                }
+            }
             let clean_detail = self.clean_text(&rec.detail);
             let has_drift = self.drifts.iter().any(|d| d.module == rec.module);
             if let Some(entry) = self.modules.iter_mut().find(|m| m.id == rec.module) {
@@ -1175,7 +1378,7 @@ impl AppState {
             self.phase = RunPhase::Setup;
             self.idle_elapsed = Duration::ZERO;
         } else {
-            self.phase = if summary.exit_code == 0 {
+            self.phase = if self.exit_code == 0 {
                 RunPhase::Complete
             } else {
                 RunPhase::Failed
@@ -1320,7 +1523,9 @@ impl AppState {
             }
             KeyCode::Char('j') => self.handle_down(),
             KeyCode::Char('k') => {
-                if (self.focus == FocusPane::Inspector || self.drift_view_active)
+                if (self.focus == FocusPane::Inspector
+                    || self.drift_view_active
+                    || self.is_showing_selected_drift())
                     && self.acknowledge_selected_drift_session_only()
                 {
                     return UserAction::None;

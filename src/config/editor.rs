@@ -4,6 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use chrono::Utc;
 use tempfile::Builder;
 use thiserror::Error;
 
@@ -125,6 +126,44 @@ pub fn open_in_editor_with(
 
     match load_and_validate(&edited) {
         Ok(config) => {
+            if path.is_file() {
+                let ts = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+                let mut backup = PathBuf::from(format!("{}.{}.bak", path.display(), ts));
+                let mut seq = 1u32;
+                while backup.exists() {
+                    backup = PathBuf::from(format!("{}.{}-{}.bak", path.display(), ts, seq));
+                    seq += 1;
+                }
+                fs::copy(path, &backup).map_err(|source| EditorError::Io {
+                    path: backup.clone(),
+                    source,
+                })?;
+                let meta = fs::metadata(path).map_err(|source| EditorError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+                fs::set_permissions(&backup, meta.permissions()).map_err(|source| {
+                    EditorError::Io {
+                        path: backup,
+                        source,
+                    }
+                })?;
+            }
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let parent_existed = parent.exists();
+                fs::create_dir_all(parent).map_err(|source| EditorError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+                if !parent_existed {
+                    fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(
+                        |source| EditorError::Io {
+                            path: parent.to_path_buf(),
+                            source,
+                        },
+                    )?;
+                }
+            }
             write_atomic_file(path, edited.as_bytes(), 0o600).map_err(|source| {
                 EditorError::Io {
                     path: path.to_path_buf(),

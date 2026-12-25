@@ -17,20 +17,22 @@ use tempfile::TempDir;
 use vm_init::cli::ThemeChoice;
 use vm_init::config::accounts::TargetAccount;
 use vm_init::config::{default_yaml, load_and_validate, Config, ModuleId};
-use vm_init::events::{AppEvent, LogLevel, ProgressUpdate};
-use vm_init::modules::ToolTally;
+use vm_init::events::{AppEvent, LogLevel, NoteKind, ProgressUpdate};
+use vm_init::layout::Layout;
+use vm_init::modules::{NoteRecord, ToolTally};
 use vm_init::orchestrator::{ModuleRunRecord, RunMode, RunSummary};
 use vm_init::output::LogFileSink;
 use vm_init::reconcile::report::{ModuleStatus, StatusJson};
 use vm_init::runtime::{Cancellation, Redactor};
 use vm_init::tui::layout::{compute_layout, LayoutTier, UiAreas};
 use vm_init::tui::state::{
-    AppState, CollapseState, FocusPane, ModuleVisualStatus, RunPhase, TuiMode, UserAction,
+    AppState, BannerTone, CollapseState, FocusPane, ModuleVisualStatus, RunPhase, TuiMode,
+    UserAction,
 };
 use vm_init::tui::theme::{Theme, ThemeId};
 use vm_init::tui::{
-    install_scoped_panic_restore_hook, render_ui, run_with_worker_cleanup, ActiveWorker,
-    TerminalGuard, TerminalOps,
+    commit_setup_config, install_scoped_panic_restore_hook, render_ui, run_deferred_self_install,
+    run_with_worker_cleanup, ActiveWorker, DeferredSelfInstall, TerminalGuard, TerminalOps,
 };
 
 fn sample_config() -> Config {
@@ -494,7 +496,7 @@ fn tui_renders_running_progress_ssh_countdown_and_drift_diff_cleanly() {
     assert!(running_screen.contains("Unpacking ufw"));
     assert!(running_screen.contains("68%"));
     assert!(running_screen.contains("confirm-firewall"));
-    assert!(running_screen.contains("94s"));
+    assert!(running_screen.contains("93s"));
     assert!(running_screen.contains("[redacted]"));
     assert!(
         !running_screen.contains("super_secret_token_12345"),
@@ -1080,5 +1082,457 @@ fn run_loop_error_still_cancels_joins_worker_and_flushes_log_sink() {
     assert!(
         written.contains("worker wound down cleanly after error"),
         "trailing worker events must be drained and flushed to log_sink on error exit"
+    );
+}
+
+#[test]
+fn shell_quick_toggles_always_produce_valid_config_and_save_validates_before_write() {
+    let mut state = make_state(TuiMode::Setup);
+    let shell_idx = ModuleId::ALL
+        .iter()
+        .position(|m| *m == ModuleId::Shell)
+        .expect("shell module");
+    state.selected_module_idx = shell_idx;
+
+    let assert_config_valid = |cfg: &Config, step: &str| {
+        let yaml = serde_yaml_ng::to_string(cfg).expect("serialize config");
+        load_and_validate(&yaml)
+            .unwrap_or_else(|err| panic!("config invalid after {step}: {err}\n{yaml}"));
+    };
+
+    // Start from fish (fisher=false, tide=false) and exercise every toggle transition.
+    assert_eq!(state.config.shell.default_shell, "fish");
+    assert_config_valid(&state.config, "initial");
+
+    // Enabling tide auto-enables fisher under fish.
+    state.handle_key(key(KeyCode::Char('3')));
+    assert_eq!(state.config.shell.default_shell, "fish");
+    assert!(state.config.shell.fisher);
+    assert!(state.config.shell.tide);
+    assert_config_valid(&state.config, "enable tide");
+
+    // Disabling fisher auto-disables tide.
+    state.handle_key(key(KeyCode::Char('2')));
+    assert!(!state.config.shell.fisher);
+    assert!(!state.config.shell.tide);
+    assert_config_valid(&state.config, "disable fisher");
+
+    // Re-enable tide (enables fisher too), then switch default_shell -> bash (never zsh!).
+    state.handle_key(key(KeyCode::Char('3')));
+    assert!(state.config.shell.fisher && state.config.shell.tide);
+    state.handle_key(key(KeyCode::Char('1')));
+    assert_eq!(state.config.shell.default_shell, "bash");
+    assert!(!state.config.shell.fisher);
+    assert!(!state.config.shell.tide);
+    assert_config_valid(&state.config, "switch fish->bash");
+
+    // Cycling default_shell again returns directly to fish (never zsh).
+    state.handle_key(key(KeyCode::Char('1')));
+    assert_eq!(state.config.shell.default_shell, "fish");
+    assert_config_valid(&state.config, "switch bash->fish");
+
+    // Switch back to bash, then enable fisher -> auto-switches to fish.
+    state.handle_key(key(KeyCode::Char('1')));
+    assert_eq!(state.config.shell.default_shell, "bash");
+    state.handle_key(key(KeyCode::Char('2')));
+    assert_eq!(state.config.shell.default_shell, "fish");
+    assert!(state.config.shell.fisher);
+    assert_config_valid(&state.config, "enable fisher from bash");
+
+    // Switch to bash, then enable tide -> auto-enables fisher and switches to fish.
+    state.handle_key(key(KeyCode::Char('1')));
+    assert_eq!(state.config.shell.default_shell, "bash");
+    state.handle_key(key(KeyCode::Char('3')));
+    assert_eq!(state.config.shell.default_shell, "fish");
+    assert!(state.config.shell.fisher);
+    assert!(state.config.shell.tide);
+    assert_config_valid(&state.config, "enable tide from bash");
+
+    // SaveAndApply validation gate refuses invalid YAML without touching disk.
+    let tmp = TempDir::new().expect("tempdir");
+    let dest = tmp.path().join("config/vm-init.yml");
+
+    state.config.shell.default_shell = "zsh".to_string();
+    assert!(commit_setup_config(&mut state, &dest, "run-bad").is_none());
+    assert!(
+        !dest.exists(),
+        "invalid shell config must not be written to disk"
+    );
+    assert_eq!(
+        state.banner.as_ref().map(|b| b.tone),
+        Some(BannerTone::Err),
+        "validation error must surface in TUI banner"
+    );
+
+    // Valid config commits cleanly.
+    state.config.shell.default_shell = "fish".to_string();
+    let saved = commit_setup_config(&mut state, &dest, "run-good");
+    assert!(saved.is_some());
+    assert!(dest.is_file());
+    let disk_yaml = fs::read_to_string(&dest).expect("read saved");
+    load_and_validate(&disk_yaml).expect("saved YAML must validate");
+}
+
+#[test]
+fn partial_rerun_apply_summary_preserves_untouched_modules_notes_drifts_and_failures() {
+    let mut state = make_state(TuiMode::Apply);
+    state.prepare_for_run(RunPhase::Applying, None);
+
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Ufw,
+        resource: "/etc/ufw/ufw.conf".to_string(),
+        expected: "IPV6=yes".to_string(),
+        observed: "IPV6=no".to_string(),
+        reason: "local change".to_string(),
+    });
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Fail2ban,
+        resource: "/etc/fail2ban/jail.d/vm-init.local".to_string(),
+        expected: "maxretry = 5".to_string(),
+        observed: "maxretry = 3".to_string(),
+        reason: "local change".to_string(),
+    });
+
+    let apt_note = NoteRecord {
+        kind: NoteKind::Info,
+        module: ModuleId::Apt,
+        summary: "apt ok".to_string(),
+        message: "APT updated 2 packages".to_string(),
+    };
+    let f2b_note = NoteRecord {
+        kind: NoteKind::Warning,
+        module: ModuleId::Fail2ban,
+        summary: "f2b drift".to_string(),
+        message: "Fail2ban drift preserved".to_string(),
+    };
+    let mut initial_summary = dummy_summary(
+        RunMode::Apply,
+        vec![
+            ModuleRunRecord {
+                module: ModuleId::Apt,
+                status: ModuleStatus::Ok,
+                detail: "unchanged; verified".to_string(),
+                elapsed_ms: 1200,
+                last_outcome: "ok".to_string(),
+            },
+            ModuleRunRecord {
+                module: ModuleId::Ufw,
+                status: ModuleStatus::Warned,
+                detail: "configuration drift preserved".to_string(),
+                elapsed_ms: 300,
+                last_outcome: "warned".to_string(),
+            },
+            ModuleRunRecord {
+                module: ModuleId::Fail2ban,
+                status: ModuleStatus::Warned,
+                detail: "configuration drift preserved".to_string(),
+                elapsed_ms: 250,
+                last_outcome: "warned".to_string(),
+            },
+            ModuleRunRecord {
+                module: ModuleId::Dns,
+                status: ModuleStatus::Failed,
+                detail: "dns verification failed".to_string(),
+                elapsed_ms: 400,
+                last_outcome: "failed".to_string(),
+            },
+        ],
+        1,
+    );
+    initial_summary.notes = vec![apt_note.clone(), f2b_note.clone()];
+    initial_summary.failed_modules = vec![ModuleId::Dns];
+    initial_summary.tally = ToolTally {
+        installed: 2,
+        upgraded: 1,
+        current: 3,
+    };
+    state.apply_summary(&initial_summary);
+    assert_eq!(state.failed_modules, vec![ModuleId::Dns]);
+
+    // Partial re-run: `r` Restore Module targeting Ufw only.
+    state.prepare_for_run(RunPhase::Applying, Some(&[ModuleId::Ufw]));
+    state.apply_event(&AppEvent::LogLine {
+        module: Some(ModuleId::Ufw),
+        level: LogLevel::Installed,
+        message: "ufw installed".to_string(),
+    });
+    let mut partial_records: Vec<ModuleRunRecord> = ModuleId::ALL
+        .iter()
+        .map(|&id| {
+            if id == ModuleId::Ufw {
+                ModuleRunRecord {
+                    module: id,
+                    status: ModuleStatus::Ok,
+                    detail: "changed; verified".to_string(),
+                    elapsed_ms: 500,
+                    last_outcome: "ok".to_string(),
+                }
+            } else {
+                ModuleRunRecord {
+                    module: id,
+                    status: ModuleStatus::Skipped,
+                    detail: "excluded by filter".to_string(),
+                    elapsed_ms: 0,
+                    last_outcome: String::new(),
+                }
+            }
+        })
+        .collect();
+    let mut ufw_summary = dummy_summary(RunMode::Apply, std::mem::take(&mut partial_records), 0);
+    ufw_summary.tally = ToolTally {
+        installed: 1,
+        upgraded: 0,
+        current: 0,
+    };
+    state.apply_summary(&ufw_summary);
+
+    let find = |id: ModuleId| {
+        state
+            .modules
+            .iter()
+            .find(|m| m.id == id)
+            .expect("module entry")
+    };
+    assert_eq!(find(ModuleId::Ufw).status, ModuleVisualStatus::Ok);
+    assert_eq!(find(ModuleId::Ufw).detail, "changed; verified");
+    assert_eq!(find(ModuleId::Apt).status, ModuleVisualStatus::Ok);
+    assert_eq!(find(ModuleId::Apt).detail, "unchanged; verified");
+    assert_eq!(find(ModuleId::Apt).elapsed_ms, Some(1200));
+    assert_eq!(find(ModuleId::Fail2ban).status, ModuleVisualStatus::Drift);
+    assert_eq!(find(ModuleId::Dns).status, ModuleVisualStatus::Failed);
+    assert_eq!(find(ModuleId::Dns).detail, "dns verification failed");
+    assert_eq!(state.failed_modules, vec![ModuleId::Dns]);
+    assert_eq!(state.exit_code, 1);
+    assert_eq!(state.phase, RunPhase::Failed);
+    assert!(state.notes.contains(&apt_note));
+    assert!(state.notes.contains(&f2b_note));
+    assert_eq!(state.drifts.len(), 1);
+    assert_eq!(state.drifts[0].module, ModuleId::Fail2ban);
+    assert_eq!(
+        state.tally,
+        ToolTally {
+            installed: 3,
+            upgraded: 1,
+            current: 3
+        }
+    );
+
+    // Partial re-run: `R` Repair Failed targeting Dns -> clears failure and reaches Complete.
+    state.prepare_for_run(RunPhase::Applying, Some(&[ModuleId::Dns]));
+    let dns_records = ModuleId::ALL
+        .iter()
+        .map(|&id| {
+            if id == ModuleId::Dns {
+                ModuleRunRecord {
+                    module: id,
+                    status: ModuleStatus::Ok,
+                    detail: "changed; verified".to_string(),
+                    elapsed_ms: 600,
+                    last_outcome: "ok".to_string(),
+                }
+            } else {
+                ModuleRunRecord {
+                    module: id,
+                    status: ModuleStatus::Skipped,
+                    detail: "excluded by filter".to_string(),
+                    elapsed_ms: 0,
+                    last_outcome: String::new(),
+                }
+            }
+        })
+        .collect();
+    let dns_summary = dummy_summary(RunMode::Apply, dns_records, 0);
+    state.apply_summary(&dns_summary);
+
+    let find2 = |id: ModuleId| {
+        state
+            .modules
+            .iter()
+            .find(|m| m.id == id)
+            .expect("module entry")
+    };
+    assert_eq!(find2(ModuleId::Dns).status, ModuleVisualStatus::Ok);
+    assert_eq!(find2(ModuleId::Apt).status, ModuleVisualStatus::Ok);
+    assert_eq!(find2(ModuleId::Ufw).status, ModuleVisualStatus::Ok);
+    assert!(state.failed_modules.is_empty());
+    assert_eq!(state.exit_code, 0);
+    assert_eq!(state.phase, RunPhase::Complete);
+}
+
+#[test]
+fn firewall_countdown_ticks_down_survives_apply_summary_and_clears_on_external_confirm() {
+    let mut state = make_state(TuiMode::Apply);
+    state.apply_event(&AppEvent::FirewallCountdown {
+        seconds_remaining: 90,
+        total_seconds: 120,
+    });
+    assert_eq!(
+        state.firewall_countdown.map(|f| f.seconds_remaining),
+        Some(90)
+    );
+
+    // tick(dt) decrements seconds_remaining smoothly.
+    state.tick(Duration::from_secs(15));
+    assert_eq!(
+        state.firewall_countdown.map(|f| f.seconds_remaining),
+        Some(75)
+    );
+
+    // apply_summary preserves firewall_countdown while UFW confirmation is still pending.
+    let mut pending_summary = dummy_summary(
+        RunMode::Apply,
+        vec![ModuleRunRecord {
+            module: ModuleId::Ufw,
+            status: ModuleStatus::NeedsAction,
+            detail: "confirm firewall".to_string(),
+            elapsed_ms: 350,
+            last_outcome: "needs_action".to_string(),
+        }],
+        0,
+    );
+    pending_summary.notes.push(NoteRecord {
+        kind: NoteKind::Action,
+        module: ModuleId::Ufw,
+        summary: "confirm firewall".to_string(),
+        message: "Confirm firewall changes from a new SSH session".to_string(),
+    });
+    state.apply_summary(&pending_summary);
+    assert_eq!(state.phase, RunPhase::Complete);
+    assert_eq!(
+        state.firewall_countdown.map(|f| f.seconds_remaining),
+        Some(75),
+        "firewall countdown must survive apply_summary while pending"
+    );
+    assert!(state.is_animating());
+
+    // Continues counting down after run ends.
+    state.tick(Duration::from_secs(5));
+    assert_eq!(
+        state.firewall_countdown.map(|f| f.seconds_remaining),
+        Some(70)
+    );
+
+    // Live sync against <state_dir>/firewall-pending + firewall-deadline + firewall-result.
+    let tmp = TempDir::new().expect("tempdir");
+    let state_dir = tmp.path();
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    fs::write(state_dir.join("firewall-pending"), "snap\nssh\nrun-fw\n").expect("pending");
+    fs::write(
+        state_dir.join("firewall-deadline"),
+        format!("{}\n", now_epoch + 40),
+    )
+    .expect("deadline");
+    state.sync_firewall_state_from_dir(state_dir, "run-fw");
+    let synced_rem = state
+        .firewall_countdown
+        .expect("still pending")
+        .seconds_remaining;
+    assert!(
+        (38..=40).contains(&synced_rem),
+        "expected synced remaining near 40s, got {synced_rem}s"
+    );
+
+    // Confirming in another SSH session removes firewall-pending and writes firewall-result.
+    fs::remove_file(state_dir.join("firewall-pending")).expect("rm pending");
+    fs::write(state_dir.join("firewall-result"), "run-fw confirmed\n").expect("result");
+    state.sync_firewall_state_from_dir(state_dir, "run-fw");
+    assert!(state.firewall_countdown.is_none());
+    let ufw = state
+        .modules
+        .iter()
+        .find(|m| m.id == ModuleId::Ufw)
+        .expect("ufw");
+    assert_eq!(ufw.status, ModuleVisualStatus::Ok);
+    assert!(state.notes.is_empty());
+    assert_eq!(state.banner.as_ref().map(|b| b.tone), Some(BannerTone::Ok));
+
+    // Counting all the way to zero also clears firewall_countdown cleanly.
+    state.apply_event(&AppEvent::FirewallCountdown {
+        seconds_remaining: 3,
+        total_seconds: 3,
+    });
+    state.tick(Duration::from_secs(3));
+    assert!(state.firewall_countdown.is_none());
+}
+
+#[test]
+fn keep_key_acknowledges_visible_drift_even_when_modules_pane_focused() {
+    let mut state = make_state(TuiMode::Apply);
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Ufw,
+        resource: "/etc/ufw/ufw.conf".to_string(),
+        expected: "IPV6=yes".to_string(),
+        observed: "IPV6=no".to_string(),
+        reason: "local change".to_string(),
+    });
+    state.apply_event(&AppEvent::Finished {
+        exit_code: 0,
+        summary: "Done".to_string(),
+    });
+
+    let ufw_idx = ModuleId::ALL
+        .iter()
+        .position(|m| *m == ModuleId::Ufw)
+        .expect("ufw");
+    state.selected_module_idx = ufw_idx;
+    state.focus = FocusPane::Modules;
+    state.drift_view_active = false;
+    assert!(state.is_showing_selected_drift());
+
+    // First `k` keeps the visibly displayed drift instead of jumping up in the modules list.
+    assert_eq!(state.handle_key(key(KeyCode::Char('k'))), UserAction::None);
+    assert_eq!(state.selected_module_idx, ufw_idx);
+    assert_eq!(state.unacknowledged_drift_count(), 0);
+
+    // Second `k` navigates up normally since drift is already acknowledged.
+    assert_eq!(state.handle_key(key(KeyCode::Char('k'))), UserAction::None);
+    assert_eq!(state.selected_module_idx, ufw_idx - 1);
+}
+
+#[test]
+fn deferred_self_install_waits_for_setup_confirmation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let prefix = tmp.path().join("prefix");
+    let bin_dir = tmp.path().join("bin");
+    let layout = Layout::new(prefix.clone(), bin_dir.clone(), false, None);
+
+    let standalone_exe = tmp.path().join("standalone-vm-init");
+    fs::write(
+        &standalone_exe,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'vm-init 2.0.0'; exit 0; fi\nexit 0\n",
+    )
+    .expect("write stub exe");
+    fs::set_permissions(&standalone_exe, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let mut state = make_state(TuiMode::Setup);
+    let mut deferred = Some(DeferredSelfInstall {
+        exe: standalone_exe,
+        forge_url: "https://github.com".to_string(),
+        repo: "wagga40/vm-init".to_string(),
+        version: "2.0.0".to_string(),
+    });
+
+    // Cancelling setup (`q`) returns Quit without invoking deferred self-install.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('q'))),
+        UserAction::Quit(0)
+    );
+    assert!(!prefix.join("bin/vm-init").exists());
+    assert!(!bin_dir.join("vm-init").exists());
+    assert!(deferred.is_some());
+
+    // Confirming setup runs deferred self-install cleanly and consumes the slot.
+    let cancel = Cancellation::new();
+    run_deferred_self_install(&mut deferred, &layout, &cancel, &mut state);
+    assert!(deferred.is_none());
+    assert!(prefix.join("bin/vm-init").is_file());
+    assert_eq!(
+        fs::read_link(bin_dir.join("vm-init")).expect("symlink"),
+        prefix.join("bin/vm-init")
     );
 }

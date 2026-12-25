@@ -1,8 +1,11 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use assert_cmd::Command;
 use predicates::prelude::PredicateBooleanExt;
-use vm_init::cli::{parse_args, render_help, Action, RepairTarget, ThemeChoice, UpdateAction};
+use vm_init::cli::{
+    parse_args, parse_args_with_env, render_help, Action, RepairTarget, ThemeChoice, UpdateAction,
+};
 use vm_init::config::accounts::{resolve_accounts, AccountSelection, TargetAccount};
 use vm_init::config::{default_yaml, load_and_validate, ModuleId};
 
@@ -154,6 +157,12 @@ fn cli_accepts_all_v1_actions_and_aliases() {
     assert!(repair_opts.with_fallback);
     assert_eq!(repair_opts.iface.as_deref(), Some("eth0"));
     assert_eq!(repair_opts.fallback.as_deref(), Some("1.1.1.1"));
+
+    // Passing --fallback alone implies with_fallback = true.
+    let fallback_only = parse(&["repair", "dns", "--fallback", "9.9.9.9"]).unwrap();
+    assert_eq!(fallback_only.action, Action::Repair(RepairTarget::Dns));
+    assert!(fallback_only.with_fallback);
+    assert_eq!(fallback_only.fallback.as_deref(), Some("9.9.9.9"));
 
     let status_json = parse(&["status", "--json"]).unwrap();
     assert_eq!(status_json.action, Action::Status);
@@ -538,4 +547,52 @@ fn accounts_resolution_precedence() {
 
     // Empty current_user with no selection fails
     assert!(resolve_accounts(&AccountSelection::default(), &passwd, None, "").is_err());
+}
+
+#[test]
+fn cli_honors_v1_env_flag_defaults_without_breaking_non_apply_actions() {
+    let mut env = BTreeMap::new();
+    env.insert("VM_INIT_FORCE".to_string(), "1".to_string());
+    env.insert("VM_INIT_NO_UPGRADE".to_string(), "1".to_string());
+    env.insert("VM_INIT_RESTORE_CONFIG".to_string(), "1".to_string());
+    let lookup = |k: &str| env.get(k).cloned();
+
+    for cmd in [
+        &["vm-init", "apply"][..],
+        &["vm-init", "setup"][..],
+        &["vm-init", "plan"][..],
+        &["vm-init", "repair", "failed"][..],
+    ] {
+        let parsed = parse_args_with_env(cmd.iter().copied(), lookup).expect("mutating/plan cmd");
+        assert!(parsed.force, "{cmd:?} should honor VM_INIT_FORCE=1");
+        assert!(
+            parsed.no_upgrade,
+            "{cmd:?} should honor VM_INIT_NO_UPGRADE=1"
+        );
+        assert!(
+            parsed.restore_config,
+            "{cmd:?} should honor VM_INIT_RESTORE_CONFIG=1"
+        );
+    }
+
+    // Non-apply commands inherit VM_INIT_RESTORE_CONFIG=1 without failing spuriously.
+    for cmd in [
+        &["vm-init", "status"][..],
+        &["vm-init", "update", "--check"][..],
+        &["vm-init", "list-modules"][..],
+        &["vm-init", "help"][..],
+        &["vm-init", "version"][..],
+        &["vm-init", "repair", "dns"][..],
+    ] {
+        let parsed = parse_args_with_env(cmd.iter().copied(), lookup)
+            .unwrap_or_else(|e| panic!("{cmd:?} must not fail with VM_INIT_RESTORE_CONFIG=1: {e}"));
+        assert!(
+            !parsed.restore_config,
+            "{cmd:?} must not enable restore_config from env"
+        );
+    }
+
+    // Explicit --restore-config on status/update STILL returns Conflict even with env set.
+    assert!(parse_args_with_env(["vm-init", "status", "--restore-config"], lookup).is_err());
+    assert!(parse_args_with_env(["vm-init", "update", "--restore-config"], lookup).is_err());
 }

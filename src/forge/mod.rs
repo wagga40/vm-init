@@ -1256,6 +1256,7 @@ impl ForgeClient {
             .or_else(|| file.file_name().and_then(|n| n.to_str()));
         let direct =
             self.verify_sha256_with_auth(file, &sha_url, None, None, None, expected_asset_name);
+        let direct_was_missing = matches!(&direct, Ok(ChecksumOutcome::Missing { .. }));
         let should_fallback = match &direct {
             Ok(ChecksumOutcome::Missing { .. }) => {
                 !self.is_rate_limited() && self.has_token_for(forge_url)?
@@ -1268,41 +1269,53 @@ impl ForgeClient {
         if !should_fallback {
             return direct;
         }
-        let kind = self.effective_forge_kind(forge_url)?;
-        let release = self.release_by_tag_api(forge_url, repo, tag)?;
-        let Some(asset) = release.assets.iter().find(|a| a.name == sha_asset_name) else {
-            return Ok(ChecksumOutcome::Missing {
-                url: self.redactor.redact_line(&sha_url),
-            });
-        };
-        let api_asset_url = match kind {
-            ForgeKind::GitHub => asset
-                .api_url
-                .as_deref()
-                .filter(|u| !u.is_empty())
-                .unwrap_or(&asset.browser_download_url),
-            ForgeKind::Forgejo => {
-                if !asset.browser_download_url.is_empty() {
-                    asset.browser_download_url.as_str()
-                } else {
-                    asset.api_url.as_deref().unwrap_or("")
+        let fallback_res: Result<ChecksumOutcome, ForgeError> = (|| {
+            let kind = self.effective_forge_kind(forge_url)?;
+            let release = self.release_by_tag_api(forge_url, repo, tag)?;
+            let Some(asset) = release.assets.iter().find(|a| a.name == sha_asset_name) else {
+                return Ok(ChecksumOutcome::Missing {
+                    url: self.redactor.redact_line(&sha_url),
+                });
+            };
+            let api_asset_url = match kind {
+                ForgeKind::GitHub => asset
+                    .api_url
+                    .as_deref()
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or(&asset.browser_download_url),
+                ForgeKind::Forgejo => {
+                    if !asset.browser_download_url.is_empty() {
+                        asset.browser_download_url.as_str()
+                    } else {
+                        asset.api_url.as_deref().unwrap_or("")
+                    }
                 }
+            };
+            if api_asset_url.is_empty() {
+                return Ok(ChecksumOutcome::Missing {
+                    url: self.redactor.redact_line(&sha_url),
+                });
             }
-        };
-        if api_asset_url.is_empty() {
-            return Ok(ChecksumOutcome::Missing {
-                url: self.redactor.redact_line(&sha_url),
-            });
+            let auth = self.auth_header_for(kind);
+            self.verify_sha256_with_auth(
+                file,
+                api_asset_url,
+                auth.as_deref(),
+                Some("application/octet-stream"),
+                Some(kind),
+                expected_asset_name,
+            )
+        })();
+
+        match fallback_res {
+            Err(ForgeError::HttpStatus { status, .. })
+                if direct_was_missing && is_auth_or_missing_status(status) =>
+            {
+                direct
+            }
+            Err(ForgeError::RateLimited { .. }) if direct_was_missing => direct,
+            other => other,
         }
-        let auth = self.auth_header_for(kind);
-        self.verify_sha256_with_auth(
-            file,
-            api_asset_url,
-            auth.as_deref(),
-            Some("application/octet-stream"),
-            Some(kind),
-            expected_asset_name,
-        )
     }
 
     fn verify_sha256_with_auth(

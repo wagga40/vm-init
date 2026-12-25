@@ -1579,3 +1579,59 @@ fail2ban:
         .iter()
         .any(|c| c.program == "fail2ban-client" && c.args == ["reload", "--restart"]));
 }
+
+#[test]
+fn recover_dns_fallback_option_implies_with_fallback() {
+    let tmp = tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let root = tmp.path().join("root");
+
+    // Pre-create a broken dns-original snapshot whose restored getent fails once,
+    // verifying --fallback alone proceeds into fallback mode instead of aborting.
+    let orig = state_dir.join("dns-original");
+    fs::create_dir_all(&orig).expect("mkdir orig");
+    fs::write(orig.join("paths"), "").expect("paths");
+    fs::write(orig.join("services"), "").expect("services");
+    fs::write(orig.join("links"), "").expect("links");
+
+    let getent_calls = Rc::new(RefCell::new(0usize));
+    let getent_probe = getent_calls.clone();
+    let sys = FakeSystem::new(&["systemctl", "getent", "resolvectl", "ip"]).with_probe(
+        move |prog, args| match (prog, args) {
+            ("ip", ["-o", "link", "show"]) => {
+                ok_out("1: lo: <LOOPBACK>\n2: eth0: <BROADCAST> mtu 1500\n")
+            }
+            ("getent", ["hosts", "example.com"]) => {
+                let mut count = getent_probe.borrow_mut();
+                *count += 1;
+                if *count == 1 {
+                    fail_out(2, "still broken after snapshot restore")
+                } else {
+                    ok_out("93.184.216.34 example.com\n")
+                }
+            }
+            _ => ok_out(""),
+        },
+    );
+
+    recover_dns(
+        &state_dir,
+        &sys,
+        &RecoverDnsArgs {
+            iface: None,
+            with_fallback: false,
+            fallback: Some("9.9.9.9 1.1.1.1".to_string()),
+        },
+        Some(&root),
+        None,
+    )
+    .expect("passing fallback alone must imply with_fallback");
+
+    let recovery_conf =
+        fs::read_to_string(root.join("etc/systemd/resolved.conf.d/00-recovery-dns.conf"))
+            .expect("00-recovery-dns.conf must be written");
+    assert_eq!(
+        recovery_conf,
+        "[Resolve]\nDNS=9.9.9.9 1.1.1.1\nFallbackDNS=\n"
+    );
+}

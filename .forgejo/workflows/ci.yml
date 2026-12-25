@@ -35,6 +35,15 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Check VERSION matches Cargo.toml
+        run: |
+          file_ver="$(tr -d '[:space:]' < VERSION)"
+          cargo_ver="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          test -n "$file_ver" && test "$file_ver" = "$cargo_ver" || {
+            echo "VERSION ($file_ver) does not match Cargo.toml ($cargo_ver)" >&2
+            exit 1
+          }
+
       - name: Installer syntax and shellcheck
         run: |
           bash -n scripts/install.sh

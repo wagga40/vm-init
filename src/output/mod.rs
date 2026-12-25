@@ -157,6 +157,9 @@ impl LogFileSink {
         protected_paths: &[PathBuf],
         chmod_parent: bool,
     ) -> Result<Self, OutputError> {
+        if protected_paths.iter().any(|p| p == path) {
+            return Err(OutputError::UnsafeLogPath(path.to_path_buf()));
+        }
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let parent_existed = parent.exists();
             fs::create_dir_all(parent).map_err(|source| OutputError::Io {

@@ -148,7 +148,9 @@ pub fn write_user_file_as_with_exe(
         source,
     })?;
     if let Some(mut stdin) = child.stdin.take() {
-        if let Err(source) = stdin.write_all(content) {
+        let write_res = stdin.write_all(content);
+        drop(stdin);
+        if let Err(source) = write_res {
             if source.kind() != ErrorKind::BrokenPipe {
                 let _ = child.wait();
                 return Err(RuntimeError::Io {

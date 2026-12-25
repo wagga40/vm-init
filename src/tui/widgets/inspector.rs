@@ -90,10 +90,7 @@ pub fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
     }
 
     let selected_drifts = state.drifts_for_module(selected.id);
-    let show_drift = !state.is_running()
-        && ((state.drift_view_active && !selected_drifts.is_empty())
-            || (matches!(state.phase, RunPhase::Complete | RunPhase::Failed)
-                && !selected_drifts.is_empty()));
+    let show_drift = state.is_showing_selected_drift();
 
     if state.is_running() {
         build_running_lines(&mut lines, state, inner_w, theme);

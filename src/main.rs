@@ -9,24 +9,21 @@ use anyhow::{anyhow, Result};
 use crossbeam_channel::unbounded;
 
 use vm_init::cli::{
-    parse_args, render_help, render_recover_dns_help, Action, CliArgs, ProgressMode, RepairTarget,
-    ThemeChoice, VERSION,
+    parse_args_from_env, render_help, render_recover_dns_help, Action, CliArgs, ProgressMode,
+    RepairTarget, ThemeChoice, VERSION,
 };
 use vm_init::config::accounts::{resolve_accounts, AccountSelection, TargetAccount};
 use vm_init::config::{default_yaml, load_and_validate, Config, ModuleId, VALID_THEMES};
 use vm_init::forge::ForgeClient;
-use vm_init::layout::{
-    migrate_legacy_layout, select_config, validate_prefix, ConfigOrigin, Layout, DEFAULT_BIN_DIR,
-    DEFAULT_PREFIX,
-};
+use vm_init::layout::{migrate_legacy_layout, select_config, ConfigOrigin, Layout};
 use vm_init::modules::recover_dns::{recover_dns, RecoverDnsArgs};
 use vm_init::modules::ufw::{confirm_firewall, detect_ssh_connection, internal_ufw_rollback};
 use vm_init::modules::ModuleFlags;
 use vm_init::orchestrator::{
-    apply_setup_choices, generate_run_id, load_failed_run, load_passwd_entries,
-    resolve_forge_override as resolve_forge_override_for_layout, run_list_modules,
-    run_plain_setup_wizard, run_prepare, run_write_default_config, Orchestrator, RunMode,
-    SetupWizardOutcome, SetupWizardRequest, StdinPrompt,
+    apply_setup_choices, generate_run_id, infer_enabled_features, load_failed_run,
+    load_passwd_entries, resolve_forge_override as resolve_forge_override_for_layout,
+    run_list_modules, run_plain_setup_wizard, run_prepare, run_write_default_config, Orchestrator,
+    RunMode, SetupWizardOutcome, SetupWizardRequest, StdinPrompt,
 };
 use vm_init::output::{
     detect_color, detect_unicode, EventDispatcher, EventSink, JsonStatusSink, LogFileSink,
@@ -36,7 +33,7 @@ use vm_init::runtime::{check_os_release, Cancellation, EnvConfig, FileLock, Real
 use vm_init::state::StateStore;
 use vm_init::tui::state::TuiMode;
 use vm_init::tui::theme::Theme;
-use vm_init::tui::{run_tui, DeferredLogConfig, TuiLaunchContext};
+use vm_init::tui::{run_tui, DeferredLogConfig, DeferredSelfInstall, TuiLaunchContext};
 use vm_init::update::{
     check_passive_notice, install_self_if_standalone, resolve_forge_and_repo, run_update,
     UpdateAction as RuntimeUpdateAction,
@@ -120,17 +117,7 @@ fn is_root() -> bool {
 }
 
 fn resolve_layout_from_env() -> Result<Layout> {
-    let prefix = std::env::var_os("VM_INIT_PREFIX")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_PREFIX));
-    validate_prefix(&prefix)?;
-    let bin_dir = std::env::var_os("VM_INIT_BIN_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_BIN_DIR));
-    let no_symlink = std::env::var_os("VM_INIT_NO_SYMLINK").is_some_and(|v| v == "1");
-    Ok(Layout::new(prefix, bin_dir, no_symlink, None))
+    Ok(Layout::from_env()?)
 }
 
 fn resolve_forge_override(args: &CliArgs, layout: &Layout) -> Result<Option<(String, String)>> {
@@ -208,7 +195,7 @@ fn main() -> ExitCode {
 }
 
 fn try_main() -> Result<i32> {
-    let args = parse_args(std::env::args_os())?;
+    let args = parse_args_from_env(std::env::args_os())?;
     let use_color = detect_color(io::stdout().is_terminal());
     let use_unicode = detect_unicode();
 
@@ -232,7 +219,9 @@ fn try_main() -> Result<i32> {
         Action::InternalUfwRollback(ref snapshot) => {
             let env = EnvConfig::from_env_and_validate()?;
             let layout = resolve_layout_from_env()?;
-            let state_dir = if std::env::var_os("VM_INIT_PREFIX").is_some_and(|v| !v.is_empty()) {
+            let state_dir = if std::env::var_os("VM_INIT_PREFIX").is_some_and(|v| !v.is_empty())
+                || std::env::var_os("VM_INIT_STATE_DIR").is_some_and(|v| !v.is_empty())
+            {
                 layout.state_dir
             } else {
                 snapshot
@@ -466,7 +455,12 @@ fn run_readonly_command(args: &CliArgs, mode: RunMode) -> Result<i32> {
         } else {
             cfg.users.clone()
         };
-        cfg = apply_setup_choices(&cfg, is_template, &user_names, &args.features)?;
+        let features = if args.features.is_empty() {
+            infer_enabled_features(&cfg)
+        } else {
+            args.features.clone()
+        };
+        cfg = apply_setup_choices(&cfg, is_template, &user_names, &features)?;
     }
 
     let target_users = maybe_resolve_users(args, &cfg, &args.only, &args.skip)?;
@@ -537,6 +531,7 @@ fn run_readonly_command(args: &CliArgs, mode: RunMode) -> Result<i32> {
             executable: current_executable_name(),
             log_sink,
             deferred_log: None,
+            deferred_self_install: None,
             update_notice,
         };
         return Ok(run_tui(tui_mode, ctx)?);
@@ -656,7 +651,18 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
     }
     check_os_release(Path::new(OS_RELEASE_PATH))?;
 
-    // Handle `repair failed` config & flags restoration before acquiring run lock.
+    // Acquire lock safely before migration and state reads; replace lock if migration moves state_dir.
+    if !layout.state_dir.exists() {
+        fs::create_dir_all(&layout.state_dir)?;
+        fs::set_permissions(&layout.state_dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let mut _run_lock = FileLock::try_acquire(&layout.state_dir.join("run.lock"))?;
+    let migration = migrate_legacy_layout(&mut layout)?;
+    if let Some(new_lock) = migration.new_run_lock {
+        _run_lock = FileLock::from_file(new_lock)?;
+    }
+
+    // Handle `repair failed` config & flags restoration under run.lock after migration.
     let mut effective_only = args.only.clone();
     let mut effective_force = args.force;
     let mut effective_restore = args.restore_config;
@@ -672,17 +678,6 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
         effective_no_upgrade = failed.no_upgrade;
     }
 
-    // Acquire lock safely before migration; replace lock if migration moves state_dir.
-    if !layout.state_dir.exists() {
-        fs::create_dir_all(&layout.state_dir)?;
-        fs::set_permissions(&layout.state_dir, fs::Permissions::from_mode(0o700))?;
-    }
-    let mut _run_lock = FileLock::try_acquire(&layout.state_dir.join("run.lock"))?;
-    let migration = migrate_legacy_layout(&mut layout)?;
-    if let Some(new_lock) = migration.new_run_lock {
-        _run_lock = FileLock::from_file(new_lock)?;
-    }
-
     let (mut cfg, mut cfg_path, mut origin, cfg_yaml) =
         load_config_and_origin(&layout, explicit_cfg.as_deref())?;
     let theme_choice = resolve_theme(args, Some(&cfg))?;
@@ -696,9 +691,28 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
     let forge_ref = forge_override
         .as_ref()
         .map(|(u, r)| (u.as_str(), r.as_str()));
-    if let Ok((forge_url, repo)) = resolve_forge_and_repo(&layout, forge_ref) {
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = install_self_if_standalone(&layout, &exe, &forge_url, &repo, VERSION, &cancel)?;
+    let pending_self_install = match (
+        resolve_forge_and_repo(&layout, forge_ref),
+        std::env::current_exe(),
+    ) {
+        (Ok((forge_url, repo)), Ok(exe)) => Some(DeferredSelfInstall {
+            exe,
+            forge_url,
+            repo,
+            version: VERSION.to_string(),
+        }),
+        _ => None,
+    };
+    if !needs_setup {
+        if let Some(ref self_install) = pending_self_install {
+            let _ = install_self_if_standalone(
+                &layout,
+                &self_install.exe,
+                &self_install.forge_url,
+                &self_install.repo,
+                &self_install.version,
+                &cancel,
+            )?;
         }
     }
 
@@ -807,6 +821,11 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
             executable: current_executable_name(),
             log_sink,
             deferred_log,
+            deferred_self_install: if needs_setup {
+                pending_self_install
+            } else {
+                None
+            },
             update_notice,
         };
         return Ok(run_tui(tui_mode, ctx)?);
@@ -868,6 +887,16 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
                 saved_path,
                 ..
             } => {
+                if let Some(ref self_install) = pending_self_install {
+                    let _ = install_self_if_standalone(
+                        &layout,
+                        &self_install.exe,
+                        &self_install.forge_url,
+                        &self_install.repo,
+                        &self_install.version,
+                        &cancel,
+                    )?;
+                }
                 cfg = *config;
                 cfg_path = Some(saved_path);
                 origin = ConfigOrigin::SavedConfiguration;

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, Receiver, TryRecvError};
 use crossterm::cursor::{Hide, Show};
@@ -22,7 +22,7 @@ use thiserror::Error;
 
 use crate::config::accounts::{resolve_accounts, AccountSelection, TargetAccount};
 use crate::config::editor::{open_in_editor, EditorResult};
-use crate::config::{Config, ModuleId};
+use crate::config::{load_and_validate, Config, ModuleId};
 use crate::events::{AppEvent, LogLevel};
 use crate::forge::ForgeClient;
 use crate::layout::{ConfigOrigin, Layout};
@@ -30,6 +30,7 @@ use crate::modules::ModuleFlags;
 use crate::orchestrator::{save_setup_config, Orchestrator, RunMode, RunSummary};
 use crate::output::{EventSink, LogFileSink};
 use crate::runtime::{Cancellation, EnvConfig, RealSystem, Redactor};
+use crate::update::install_self_if_standalone;
 
 use crate::tui::layout::compute_layout;
 use crate::tui::state::{AppState, BannerTone, RunPhase, TuiMode, UserAction};
@@ -85,10 +86,10 @@ impl TerminalOps for CrosstermTerminalOps {
     }
 }
 
-/// Unconditionally attempt to restore cooked mode, show cursor, and leave alternate screen.
+/// Unconditionally attempt to restore cooked mode, leave alternate screen, and show cursor.
 pub fn restore_crossterm_best_effort() -> io::Result<()> {
     let r1 = disable_raw_mode();
-    let r2 = crossterm::execute!(io::stdout(), Show, LeaveAlternateScreen);
+    let r2 = crossterm::execute!(io::stdout(), LeaveAlternateScreen, Show);
     let r3 = io::stdout().flush();
     r1.and(r2).and(r3)
 }
@@ -212,6 +213,14 @@ pub struct DeferredLogConfig {
     pub protected_paths: Vec<PathBuf>,
 }
 
+#[derive(Debug, Clone)]
+pub struct DeferredSelfInstall {
+    pub exe: PathBuf,
+    pub forge_url: String,
+    pub repo: String,
+    pub version: String,
+}
+
 pub struct TuiLaunchContext {
     pub config: Config,
     pub config_yaml: String,
@@ -236,7 +245,60 @@ pub struct TuiLaunchContext {
     pub executable: String,
     pub log_sink: Option<LogFileSink>,
     pub deferred_log: Option<DeferredLogConfig>,
+    pub deferred_self_install: Option<DeferredSelfInstall>,
     pub update_notice: Option<String>,
+}
+
+/// Validate `state.config` (serializing + schema checking via `load_and_validate`) BEFORE
+/// writing to disk. Surfaces errors in `state.banner` and leaves `save_config_path` untouched
+/// whenever serialization, validation, or persistence fails.
+pub fn commit_setup_config(
+    state: &mut AppState,
+    save_config_path: &Path,
+    run_id: &str,
+) -> Option<String> {
+    let yaml = match serde_yaml_ng::to_string(&state.config) {
+        Ok(yaml) => yaml,
+        Err(err) => {
+            state.set_banner(BannerTone::Err, format!("Cannot serialize config: {err}"));
+            return None;
+        }
+    };
+    if let Err(err) = load_and_validate(&yaml) {
+        state.set_banner(BannerTone::Err, format!("Invalid configuration: {err}"));
+        return None;
+    }
+    if let Err(err) = save_setup_config(save_config_path, &yaml, run_id) {
+        state.set_banner(BannerTone::Err, format!("Cannot save config: {err}"));
+        return None;
+    }
+    Some(yaml)
+}
+
+/// Perform deferred standalone self-installation after setup confirmation.
+pub fn run_deferred_self_install(
+    deferred: &mut Option<DeferredSelfInstall>,
+    layout: &Layout,
+    cancel: &Cancellation,
+    state: &mut AppState,
+) {
+    let Some(self_install) = deferred.take() else {
+        return;
+    };
+    if let Err(err) = install_self_if_standalone(
+        layout,
+        &self_install.exe,
+        &self_install.forge_url,
+        &self_install.repo,
+        &self_install.version,
+        cancel,
+    ) {
+        state.push_system_log(
+            None,
+            LogLevel::Warn,
+            &format!("Self-install skipped ({err}). Continuing apply."),
+        );
+    }
 }
 
 pub struct ActiveWorker {
@@ -374,6 +436,7 @@ pub fn run_tui(initial_mode: TuiMode, mut ctx: TuiLaunchContext) -> Result<i32, 
                 &ctx.executable,
                 log_sink,
                 &mut ctx.deferred_log,
+                &mut ctx.deferred_self_install,
                 w,
             )
         },
@@ -438,6 +501,7 @@ fn run_tui_event_loop(
     executable: &str,
     log_sink: &mut Option<LogFileSink>,
     deferred_log: &mut Option<DeferredLogConfig>,
+    deferred_self_install: &mut Option<DeferredSelfInstall>,
     worker: &mut Option<ActiveWorker>,
 ) -> Result<i32, TuiError> {
     terminal.clear()?;
@@ -500,6 +564,7 @@ fn run_tui_event_loop(
     }
 
     let mut last_tick = Instant::now();
+    let mut last_fw_sync = Instant::now();
 
     loop {
         // 1. Drain worker events and forward to both AppState and LogFileSink.
@@ -509,7 +574,12 @@ fn run_tui_event_loop(
                 if let Some(sink) = log_sink.as_mut() {
                     sink.handle(&ev);
                 }
+                let is_fw_event = matches!(ev, AppEvent::FirewallCountdown { .. });
                 state.apply_event(&ev);
+                if is_fw_event {
+                    state.sync_firewall_state_from_dir(&layout.state_dir, run_id);
+                    last_fw_sync = Instant::now();
+                }
             }
             match w.result_rx.try_recv() {
                 Ok(res) => worker_finished = Some(res),
@@ -537,11 +607,16 @@ fn run_tui_event_loop(
             match result {
                 Ok(summary) => state.apply_summary(&summary),
                 Err(msg) => {
+                    state.active_only_override = None;
                     state.exit_code = 1;
                     state.phase = RunPhase::Failed;
                     state.set_banner(BannerTone::Err, msg.clone());
                     state.push_system_log(None, LogLevel::Fail, &msg);
                 }
+            }
+            if state.firewall_countdown.is_some() {
+                state.sync_firewall_state_from_dir(&layout.state_dir, run_id);
+                last_fw_sync = Instant::now();
             }
             if was_stopping {
                 return Ok(cancel.exit_code().unwrap_or(130));
@@ -605,49 +680,38 @@ fn run_tui_event_loop(
                         }
                         UserAction::SaveAndApply => {
                             if worker.is_none() {
-                                match serde_yaml_ng::to_string(&state.config) {
-                                    Ok(yaml) => {
-                                        match save_setup_config(save_config_path, &yaml, run_id) {
-                                            Ok(()) => {
-                                                *config_yaml = yaml;
-                                                *config_path = Some(save_config_path.to_path_buf());
-                                                *config_origin = ConfigOrigin::SavedConfiguration;
-                                                state.config_path =
-                                                    Some(save_config_path.to_path_buf());
-                                                state.config_dirty = false;
-                                                state.mode = TuiMode::Apply;
-                                                ensure_deferred_log_open(
-                                                    layout,
-                                                    run_id,
-                                                    log_sink,
-                                                    deferred_log,
-                                                    state,
-                                                );
-                                                *worker = start_run_worker(
-                                                    state,
-                                                    &spawn_ctx,
-                                                    config_path.as_ref(),
-                                                    *config_origin,
-                                                    RunMode::Apply,
-                                                    None,
-                                                    false,
-                                                    false,
-                                                );
-                                            }
-                                            Err(err) => {
-                                                state.set_banner(
-                                                    BannerTone::Err,
-                                                    format!("Cannot save config: {err}"),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Err(err) => {
-                                        state.set_banner(
-                                            BannerTone::Err,
-                                            format!("Cannot serialize config: {err}"),
-                                        );
-                                    }
+                                if let Some(yaml) =
+                                    commit_setup_config(state, save_config_path, run_id)
+                                {
+                                    *config_yaml = yaml;
+                                    *config_path = Some(save_config_path.to_path_buf());
+                                    *config_origin = ConfigOrigin::SavedConfiguration;
+                                    state.config_path = Some(save_config_path.to_path_buf());
+                                    state.config_dirty = false;
+                                    state.mode = TuiMode::Apply;
+                                    run_deferred_self_install(
+                                        deferred_self_install,
+                                        layout,
+                                        cancel,
+                                        state,
+                                    );
+                                    ensure_deferred_log_open(
+                                        layout,
+                                        run_id,
+                                        log_sink,
+                                        deferred_log,
+                                        state,
+                                    );
+                                    *worker = start_run_worker(
+                                        state,
+                                        &spawn_ctx,
+                                        config_path.as_ref(),
+                                        *config_origin,
+                                        RunMode::Apply,
+                                        None,
+                                        false,
+                                        false,
+                                    );
                                 }
                             }
                         }
@@ -707,11 +771,17 @@ fn run_tui_event_loop(
             }
         }
 
-        // 6. Advance animation & elapsed timers.
+        // 6. Advance animation & elapsed timers and poll pending firewall confirmation.
         let now = Instant::now();
         let dt = now.saturating_duration_since(last_tick);
         last_tick = now;
         state.tick(dt);
+        if state.firewall_countdown.is_some()
+            && now.saturating_duration_since(last_fw_sync) >= Duration::from_millis(500)
+        {
+            state.sync_firewall_state_from_dir(&layout.state_dir, run_id);
+            last_fw_sync = now;
+        }
     }
 }
 

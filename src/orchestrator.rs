@@ -1497,6 +1497,23 @@ pub fn load_passwd_entries(path: &Path) -> Result<Vec<TargetAccount>, ConfigErro
     Ok(entries)
 }
 
+pub fn infer_enabled_features(cfg: &Config) -> Vec<String> {
+    let mut inferred = Vec::new();
+    if cfg.shell.enabled {
+        inferred.push("shell".to_string());
+    }
+    if cfg.docker.enabled {
+        inferred.push("docker".to_string());
+    }
+    if cfg.python.enabled {
+        inferred.push("python".to_string());
+    }
+    if cfg.github_releases.enabled {
+        inferred.push("tools".to_string());
+    }
+    inferred
+}
+
 pub fn apply_setup_choices(
     base: &Config,
     is_template: bool,
@@ -1577,20 +1594,7 @@ pub fn run_plain_setup_wizard(
     )?;
 
     let mut features = if req.initial_features.is_empty() {
-        let mut inferred = Vec::new();
-        if req.base_config.shell.enabled {
-            inferred.push("shell".to_string());
-        }
-        if req.base_config.docker.enabled {
-            inferred.push("docker".to_string());
-        }
-        if req.base_config.python.enabled {
-            inferred.push("python".to_string());
-        }
-        if req.base_config.github_releases.enabled {
-            inferred.push("tools".to_string());
-        }
-        inferred
+        infer_enabled_features(req.base_config)
     } else {
         req.initial_features.clone()
     };

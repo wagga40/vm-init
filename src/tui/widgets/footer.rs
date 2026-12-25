@@ -43,6 +43,9 @@ pub fn render_footer(
         pills.push(("e", "Edit"));
         if !state.drifts.is_empty() {
             pills.push(("d", "Drift"));
+            if state.is_showing_selected_drift() {
+                pills.push(("k", "Keep"));
+            }
         }
         pills.push(("i/l", "Fold"));
         if tier == LayoutTier::Compact {
@@ -53,7 +56,9 @@ pub fn render_footer(
         pills.push(("↑↓", "Select"));
         if !state.drifts.is_empty() {
             pills.push(("d", "Drift"));
-            pills.push(("k", "Keep"));
+            if state.is_showing_selected_drift() {
+                pills.push(("k", "Keep"));
+            }
             if !state.mode.is_readonly() {
                 pills.push(("r", "Restore"));
             }
