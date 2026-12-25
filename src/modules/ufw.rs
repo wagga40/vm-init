@@ -760,9 +760,14 @@ fn inspect_ufw_remove(ctx: &mut ModuleCtx<'_>) -> Result<(ReconcileAction, &'sta
         }
     };
 
-    let action = ctx
-        .reconciler
-        .decide(ModuleId::Ufw, UFW_KEY, None, desired, &observed, false)?;
+    let action = ctx.reconciler.decide(
+        ModuleId::Ufw,
+        UFW_KEY,
+        None,
+        desired,
+        &observed,
+        saved.is_none(),
+    )?;
     Ok((action, desired, observed))
 }
 

@@ -67,7 +67,9 @@ impl Module for KernelModule {
                 return Ok(ModuleOutcome::Failed);
             }
             ctx.inventory.kernel.managed = true;
-            ctx.inventory.kernel.mitigations_off_added = ctx.config.kernel.mitigations_off;
+            if !ctx.config.kernel.mitigations_off {
+                ctx.inventory.kernel.mitigations_off_added = false;
+            }
             return Ok(ctx.outcome_since(ModuleId::Kernel, note_start));
         }
 
@@ -115,6 +117,7 @@ impl Module for KernelModule {
                     source,
                 }
             })?;
+            ctx.inventory.kernel.mitigations_off_added = false;
             changed = true;
             ctx.emit_log(
                 Some(ModuleId::Kernel),
@@ -161,7 +164,9 @@ impl Module for KernelModule {
             changed,
         )?;
         ctx.inventory.kernel.managed = true;
-        ctx.inventory.kernel.mitigations_off_added = ctx.config.kernel.mitigations_off;
+        if !want {
+            ctx.inventory.kernel.mitigations_off_added = false;
+        }
         Ok(ctx.outcome_since(ModuleId::Kernel, note_start))
     }
 
@@ -371,9 +376,15 @@ fn inspect_kernel_remove(
     } else {
         "false"
     };
-    let action =
-        ctx.reconciler
-            .decide(ModuleId::Kernel, KERNEL_KEY, None, desired, observed, false)?;
+    let saved_missing = ctx.reconciler.load_baseline(KERNEL_KEY)?.is_none();
+    let action = ctx.reconciler.decide(
+        ModuleId::Kernel,
+        KERNEL_KEY,
+        None,
+        desired,
+        observed,
+        saved_missing,
+    )?;
     Ok((action, desired, observed))
 }
 

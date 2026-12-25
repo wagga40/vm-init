@@ -1927,12 +1927,12 @@ Status: active
         assert!(UfwModule.verify_absent(&mut ctx).expect("verify_absent"));
     }
 
-    // 4. --purge with owned package calls ufw --force reset, disable, and apt-get purge.
+    // 4. Missing baseline with active UFW returns Drift without disabling/resetting (even with --purge).
     inv.ufw.managed = true;
     inv.ufw.installed_package = true;
     *active.borrow_mut() = true;
     *has_vm_init_rule.borrow_mut() = true;
-    let before_purge = sys.recorded().len();
+    let before_missing_baseline = sys.recorded().len();
     {
         let mut ctx = make_ctx(
             &cfg_disabled,
@@ -1944,6 +1944,43 @@ Status: active
             &[],
             ModuleFlags {
                 purge: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = UfwModule
+            .remove(&mut ctx)
+            .expect("missing baseline remove must report drift");
+        assert_eq!(outcome, ModuleOutcome::Drift);
+    }
+    assert!(!sys.recorded()[before_missing_baseline..]
+        .iter()
+        .any(|c| c.program == "ufw"
+            && (c.args == ["--force", "disable"] || c.args == ["--force", "reset"])));
+    assert!(inv.ufw.managed);
+
+    // With restore_config=true + purge=true, removes active UFW: reset, disable, and apt-get purge.
+    let mut rec_restore = Reconciler::new(
+        layout.state_dir.clone(),
+        ReconcileOptions {
+            restore_config: true,
+            ..ReconcileOptions::default()
+        },
+    );
+    let before_purge = sys.recorded().len();
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout,
+            &state,
+            &mut rec_restore,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                purge: true,
+                restore_config: true,
                 ..ModuleFlags::default()
             },
             None,
@@ -2884,4 +2921,198 @@ dns:
     .expect("recover_dns legacy no inventory");
     assert!(!dnsproxy_n.exists());
     assert_eq!(store_n.get("module.dns.status").as_deref(), Some("removed"));
+}
+
+#[test]
+fn kernel_preserves_preexisting_mitigations_off_across_apply_and_remove() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let grub_path = tmp.path().join("etc/default/grub");
+    fs::create_dir_all(grub_path.parent().expect("etc/default")).expect("mkdir");
+    fs::write(
+        &grub_path,
+        "GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT=\"quiet splash mitigations=off\"\n",
+    )
+    .expect("write grub");
+
+    let cfg_enabled = load_and_validate("kernel: { enabled: true, mitigations_off: true }\n")
+        .expect("cfg enabled");
+    let cfg_disabled = load_and_validate("kernel: { enabled: false }\n").expect("cfg disabled");
+    let sys = FakeSystem::new(&["update-grub"]);
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
+    let kernel = KernelModule;
+
+    // Unchanged path with pre-existing mitigations=off must not claim ownership.
+    {
+        let mut ctx = make_ctx(
+            &cfg_enabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(kernel.apply(&mut ctx).expect("apply"), ModuleOutcome::Ok);
+    }
+    assert!(inv.kernel.managed);
+    assert!(!inv.kernel.mitigations_off_added);
+
+    // Apply path (`else if want`) under --force + pending journal must also leave mitigations_off_added=false.
+    rec.accept(
+        ModuleId::Kernel,
+        "kernel.mitigations_off",
+        None,
+        "false",
+        "false",
+        false,
+    )
+    .expect("seed false baseline");
+    rec.begin("kernel.mitigations_off", "true", "false")
+        .expect("seed pending journal");
+    let mut rec_force = Reconciler::new(
+        layout.state_dir.clone(),
+        ReconcileOptions {
+            force: true,
+            ..ReconcileOptions::default()
+        },
+    );
+    {
+        let mut ctx = make_ctx(
+            &cfg_enabled,
+            &layout,
+            &state,
+            &mut rec_force,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                force: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            kernel.apply(&mut ctx).expect("force apply"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(!inv.kernel.mitigations_off_added);
+
+    // remove() must preserve pre-existing mitigations=off and avoid update-grub.
+    let before_rm = sys.recorded().len();
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(kernel.remove(&mut ctx).expect("remove"), ModuleOutcome::Ok);
+    }
+    assert!(fs::read_to_string(&grub_path)
+        .expect("read grub")
+        .contains("mitigations=off"));
+    assert!(!sys.recorded()[before_rm..]
+        .iter()
+        .any(|c| c.program == "update-grub"));
+    assert!(!inv.kernel.managed);
+    assert!(!inv.kernel.mitigations_off_added);
+}
+
+#[test]
+fn dns_remove_cleans_leftover_files_when_dnsproxy_service_absent_without_recovery_dropin() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let cfg_disabled = load_and_validate("dns: { enabled: false }\n").expect("cfg disabled");
+
+    // dnsproxy.service and 00-recovery-dns.conf are absent, while the other managed DNS files remain.
+    let leftovers = [
+        "etc/systemd/system/vm-init-dns-pin.service",
+        "etc/systemd/system/systemd-resolved.service.d/10-vm-init-dnsproxy.conf",
+        "etc/systemd/resolved.conf.d/99-vm-init-dnsproxy.conf",
+        "usr/local/sbin/vm-init-dns-pin",
+    ];
+    for rel in leftovers {
+        let p = tmp.path().join(rel);
+        fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        fs::write(&p, "leftover\n").expect("write leftover");
+    }
+    let dnsproxy_bin = tmp.path().join("usr/local/bin/dnsproxy");
+    fs::create_dir_all(dnsproxy_bin.parent().expect("bin")).expect("mkdir bin");
+    fs::write(&dnsproxy_bin, "bin\n").expect("write bin");
+
+    let pin_active = Rc::new(RefCell::new(true));
+    let pin_active_probe = pin_active.clone();
+    let pin_stop = pin_active.clone();
+    let sys = FakeSystem::new(&["systemctl", "getent"]).with_probe(move |prog, args| {
+        match (prog, args) {
+            ("systemctl", ["is-active", "--quiet", "dnsproxy"]) => fail_out(3, "inactive"),
+            ("systemctl", ["is-active", "--quiet", "vm-init-dns-pin"]) => {
+                if *pin_active_probe.borrow() {
+                    ok_out("")
+                } else {
+                    fail_out(3, "inactive")
+                }
+            }
+            ("systemctl", ["is-enabled", "--quiet", "vm-init-dns-pin"]) => ok_out(""),
+            ("systemctl", ["disable", "--now", "vm-init-dns-pin"]) => {
+                *pin_stop.borrow_mut() = false;
+                ok_out("")
+            }
+            _ => ok_out(""),
+        }
+    });
+
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
+    inv.dns.managed = true;
+    inv.dns.installed_dnsproxy = true;
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            DnsModule.remove(&mut ctx).expect("remove"),
+            ModuleOutcome::Ok
+        );
+        assert!(DnsModule.verify_absent(&mut ctx).expect("verify_absent"));
+    }
+
+    for rel in leftovers {
+        assert!(!tmp.path().join(rel).exists(), "{rel} should be removed");
+    }
+    assert!(!dnsproxy_bin.exists());
+    assert!(!inv.dns.managed);
+    assert!(inv.dns.recovered);
+    assert!(!inv.dns.installed_dnsproxy);
+    let recorded = sys.recorded();
+    assert!(recorded
+        .iter()
+        .any(|c| c.program == "systemctl" && c.args == ["disable", "--now", "vm-init-dns-pin"]));
+    assert!(recorded
+        .iter()
+        .any(|c| c.program == "systemctl" && c.args == ["daemon-reload"]));
 }

@@ -308,6 +308,18 @@ impl Module for DnsModule {
     fn plan_remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
         let mut lines = Vec::new();
         if is_already_recovered(ctx) {
+            if ctx.runner.is_installed("systemctl")
+                && (is_service_active(ctx.runner, "vm-init-dns-pin")
+                    || is_service_enabled(ctx.runner, "vm-init-dns-pin"))
+            {
+                lines.push("- Disable and stop vm-init-dns-pin service".to_string());
+            }
+            for suffix in MANAGED_DNS_FILES {
+                let path = ctx.system_path(suffix);
+                if path.exists() || fs::symlink_metadata(&path).is_ok() {
+                    lines.push(format!("- Remove {suffix}"));
+                }
+            }
             if ctx.inventory.dns.installed_dnsproxy
                 && ctx.system_path("/usr/local/bin/dnsproxy").exists()
             {
@@ -362,6 +374,34 @@ impl Module for DnsModule {
         let orig_path = state_dir.join("dns-original");
 
         if is_already_recovered(ctx) {
+            if ctx.runner.is_installed("systemctl")
+                && (is_service_active(ctx.runner, "vm-init-dns-pin")
+                    || is_service_enabled(ctx.runner, "vm-init-dns-pin"))
+            {
+                let _ = ctx
+                    .runner
+                    .probe("systemctl", &["disable", "--now", "vm-init-dns-pin"]);
+            }
+            let mut removed_systemd_file = false;
+            let mut removed_files = Vec::new();
+            for suffix in MANAGED_DNS_FILES {
+                if remove_file_if_exists(&ctx.system_path(suffix))? {
+                    if suffix.starts_with("/etc/systemd/") {
+                        removed_systemd_file = true;
+                    }
+                    removed_files.push(suffix);
+                }
+            }
+            if removed_systemd_file && ctx.runner.is_installed("systemctl") {
+                let out = ctx.runner.probe("systemctl", &["daemon-reload"])?;
+                if !out.success() {
+                    return Err(ModuleError::CommandFailed {
+                        command: "systemctl daemon-reload".to_string(),
+                        message: out.stderr.trim().to_string(),
+                    }
+                    .into());
+                }
+            }
             let mut removed_dnsproxy = false;
             if ctx.inventory.dns.installed_dnsproxy {
                 removed_dnsproxy =
@@ -380,6 +420,9 @@ impl Module for DnsModule {
                     !report.protected_blocked.is_empty() || !report.cascade_blocked.is_empty();
             }
             ctx.inventory.dns.managed = ctx.inventory.dns.installed_dnsutils;
+            for suffix in removed_files {
+                ctx.record_removed(ModuleId::Dns, suffix, None);
+            }
             if removed_dnsproxy {
                 ctx.record_removed(ModuleId::Dns, "/usr/local/bin/dnsproxy", None);
             }
@@ -908,6 +951,18 @@ fn needs_dnsutils_remove(ctx: &ModuleCtx<'_>) -> Result<bool> {
 }
 
 fn has_recovery_cleanup_artifacts(ctx: &ModuleCtx<'_>) -> Result<bool> {
+    if ctx.runner.is_installed("systemctl")
+        && (is_service_active(ctx.runner, "vm-init-dns-pin")
+            || is_service_enabled(ctx.runner, "vm-init-dns-pin"))
+    {
+        return Ok(true);
+    }
+    for suffix in MANAGED_DNS_FILES {
+        let path = ctx.system_path(suffix);
+        if path.exists() || fs::symlink_metadata(&path).is_ok() {
+            return Ok(true);
+        }
+    }
     if ctx.inventory.dns.installed_dnsproxy && ctx.system_path("/usr/local/bin/dnsproxy").exists() {
         return Ok(true);
     }
@@ -930,9 +985,14 @@ fn inspect_dns_remove(ctx: &mut ModuleCtx<'_>) -> Result<ReconcileAction> {
         Some(ref baseline) => dns_observe_spec(ctx, &baseline.desired)?,
         None => "present".to_string(),
     };
-    let action = ctx
-        .reconciler
-        .decide(ModuleId::Dns, DNS_KEY, None, "absent", &observed, false)?;
+    let action = ctx.reconciler.decide(
+        ModuleId::Dns,
+        DNS_KEY,
+        None,
+        "absent",
+        &observed,
+        saved.is_none(),
+    )?;
     Ok(action)
 }
 

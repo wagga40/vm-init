@@ -644,13 +644,14 @@ fn inspect_fail2ban_remove(ctx: &mut ModuleCtx<'_>) -> Result<ReconcileAction> {
     } else {
         observe_fail2ban(ctx, &destination, &enabled)
     };
+    let saved_missing = ctx.reconciler.load_baseline(FAIL2BAN_KEY)?.is_none();
     let action = ctx.reconciler.decide(
         ModuleId::Fail2ban,
         FAIL2BAN_KEY,
         None,
         &desired,
         &observed,
-        false,
+        saved_missing,
     )?;
     Ok(action)
 }
