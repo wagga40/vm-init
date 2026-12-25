@@ -1,22 +1,22 @@
 # Configuration
 
-## Files and accounts
+## Precedence and schema
 
-Configuration precedence is `--config <path>`, the saved
-`/opt/vm-init/config/vm-init.yml`, then a separate `./vm-init.yml` in the current
-directory. Embedded defaults seed first-run setup when no file is present. vm-init
-prints the selected source; an invalid or unreadable configuration is an error.
-Legacy configurations under `/etc/vm-init/vm-init.yml` or `<prefix>/vm-init.yml`
-remain readable until migration.
+Configuration loads from the first available source:
 
-`vm-init write-default-config` (`--write-default-config`, `-w`) exports defaults
-to `./vm-init.yml` without overwriting an existing file. The shipped
-[vm-init.yml](../vm-init.yml) documents all supported fields. No external YAML
-parser (`yq` or `python3`) is required.
+1. `--config <path>`
+2. `/opt/vm-init/config/vm-init.yml`
+3. `./vm-init.yml`
+4. Embedded defaults (seeds first-run setup; legacy `/etc/vm-init/vm-init.yml` and
+   `<prefix>/vm-init.yml` remain readable until migrated)
+
+Export the full commented defaults with `vm-init write-default-config` (`-w`), which
+writes `./vm-init.yml` without overwriting an existing file. See [vm-init.yml](../vm-init.yml)
+for every supported key.
 
 ```yaml
 ui:
-  theme: midnight   # optional: midnight | catppuccin | nord | ansi
+  theme: midnight   # midnight | catppuccin | nord | ansi
 
 users: [root, alice, bob]
 apt:
@@ -25,7 +25,7 @@ apt:
     extra: [jq, git, curl]
 shell:
   enabled: true
-  default_shell: fish
+  default_shell: fish   # fish | bash
   fisher: false
   tide: false
   zoxide: true
@@ -35,46 +35,43 @@ docker:
   enabled: true
 ```
 
-CLI `--theme <name>` and `VM_INIT_THEME` override `ui.theme`. `NO_COLOR` and
-`VM_INIT_NO_COLOR=1` always force monochrome output (unless `VM_INIT_FORCE_COLOR=1`).
+- **Theme precedence:** `--theme <name>` > `VM_INIT_THEME` > `ui.theme` > `midnight`.
+  `NO_COLOR` and `VM_INIT_NO_COLOR=1` force monochrome unless `VM_INIT_FORCE_COLOR=1`.
+- **Accounts:** `--user root,alice` (or repeated `-U`) overrides `users: [...]`;
+  `--all-users` selects root and every human account with a login shell (mutually
+  exclusive with `--user`). Otherwise vm-init targets the invoking sudo user or
+  current account. Accounts must already exist; Docker group membership excludes root.
+- **Opt-in modules:** omitted or `enabled: false` sections are untouched for that run
+  (disabling a module never uninstalls packages or stops services). Unknown root YAML
+  keys are preserved across saves.
 
-`--user root,alice` or repeated `--user`/`-U` flags override YAML account selection.
-`--all-users` includes root and human accounts with login shells; it cannot be
-combined with `--user`. The fallback is the invoking sudo user, then the current
-account. Docker group membership is applied only to selected non-root accounts.
-
-An omitted or disabled module is unmanaged for that run. Disabling a module does
-not uninstall packages or stop an existing service. Unknown root YAML keys are
-preserved across serialization and reloads.
-
-## Features
+## Modules
 
 | Module | Default | Manages |
 | --- | --- | --- |
-| `apt` | on | Packages and dependencies |
+| `apt` | on | APT packages and dependencies |
 | `shell` | on | Fish or Bash, aliases, zoxide/direnv, Fisher/Tide |
 | `docker` | off | Engine, Buildx, Compose, group membership |
 | `python` | off | Shared pipx tools |
-| `github_tools` | off | GitHub CLI and act |
+| `github_tools` | off | GitHub CLI (`gh`) and `act` |
 | `github_releases` | off | Configured GitHub release binaries |
 | `yazi` | off | Yazi and its APT repository |
-| `ufw` | off | Firewall policies and vm-init-owned rules |
-| `fail2ban` | off | Fail2ban and the SSH jail |
-| `dns` | off | Encrypted DNS and resolver routing |
-| `kernel` | off | The `mitigations_off` boot parameter |
+| `ufw` | off | Firewall defaults and vm-init-owned rules |
+| `fail2ban` | off | Fail2ban and the `sshd` jail |
+| `dns` | off | Encrypted DNS (`dnsproxy`) and resolver routing |
+| `kernel` | off | `mitigations=off` GRUB boot parameter |
 
-Guided features (`--features`) are `shell`, `docker`, `python`, and `tools`
-(GitHub release tools). Use `setup` or `--features` to reopen configuration;
-existing unrelated settings are preserved. YAML and the TUI expose all 11 modules.
+`--features` accepts `shell`, `docker`, `python`, and `tools` (`github_tools` /
+`github_releases`). Reopening with `setup` or `--features` preserves unrelated settings;
+YAML and the TUI expose all 11 modules.
 
-Shell files belong to their account: Fish uses `~/.config/fish/conf.d/90-vm-init.fish`;
-Bash uses `~/.config/vm-init/bash.sh`, sourced by `.bashrc`. Other startup files
-are preserved. Ubuntu's `batcat` is used when `bat` is unavailable.
+Shell files live per account — Fish at `~/.config/fish/conf.d/90-vm-init.fish` and
+Bash at `~/.config/vm-init/bash.sh` (sourced from `.bashrc`) — leaving other startup
+files intact. Ubuntu's `batcat` is aliased automatically when `bat` is absent.
 
 ## GitHub release binaries
 
-Each `github_releases.generic` entry downloads a release archive or binary from
-GitHub:
+`github_releases.generic` installs declarative tarball or binary releases from GitHub:
 
 ```yaml
 github_releases:
@@ -86,16 +83,16 @@ github_releases:
       arch_map: {amd64: amd64, arm64: arm64}
 ```
 
-Available checksums must match before installation. Upstreams without checksum
-sidecars produce a warning. Set `GH_TOKEN` or `GITHUB_TOKEN` for private GitHub
-repositories. `--no-upgrade` skips updates for installed software while still
-installing missing dependencies.
+Available checksum sidecars must match before installation; upstreams without checksums
+emit a warning. Set `GH_TOKEN` or `GITHUB_TOKEN` for private repositories. Pass
+`--no-upgrade` to skip updates for already-installed tools while still installing
+missing ones.
 
-## Repeat runs
+## Repeat runs and drift
 
-vm-init compares YAML, live settings, and the last verified baseline. Matching
-settings are left alone; configuration changes are applied when safe. External
-edits and conflicting changes are preserved and reported as drift.
+vm-init performs three-way reconciliation across YAML, live state, and the last
+verified baseline. Unchanged settings are skipped, safe changes apply automatically,
+and external edits are preserved and reported as drift:
 
 ```bash
 sudo vm-init plan --only shell,ufw --restore-config --no-upgrade
@@ -103,6 +100,6 @@ sudo vm-init --only shell,ufw --restore-config --no-upgrade
 sudo vm-init status --only shell,ufw
 ```
 
-Restoration respects selected modules and accounts and preserves unrelated
-settings. `--force` also permits restoration and retains its broader software
-reinstallation behavior. Plans and status never advance baselines.
+`--restore-config` scopes restoration to the selected modules and accounts without
+touching unrelated settings; `--force` also permits restoration and reinstalls
+software. `plan` and `status` are read-only and never advance baselines.

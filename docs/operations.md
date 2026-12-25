@@ -2,12 +2,11 @@
 
 ## Installation and updates
 
-The default layout is `/opt/vm-init/{bin,config,state,logs}` with the single static
-Rust executable at `/opt/vm-init/bin/vm-init` and a symlink at `/usr/local/bin/vm-init`.
-Configuration and saved run data are private to root; use `sudo` to inspect saved
-configuration. No runtime dependencies (`yq`, `jq`, `python3`, or Bash 4+) are needed.
+The managed layout lives under `/opt/vm-init/{bin,config,state,logs}` with the static
+executable at `/opt/vm-init/bin/vm-init` and a symlink at `/usr/local/bin/vm-init`.
+Configuration and state are private to root.
 
-`scripts/install.sh` supports the following options:
+### Installer (`scripts/install.sh`)
 
 | Flag | Environment variable | Default |
 | --- | --- | --- |
@@ -18,17 +17,32 @@ configuration. No runtime dependencies (`yq`, `jq`, `python3`, or Bash 4+) are n
 | `--prefix <dir>` | `VM_INIT_PREFIX` | `/opt/vm-init` |
 | `--no-symlink` | `VM_INIT_NO_SYMLINK` | `0` |
 
-`VM_INIT_BIN_DIR` (default `/usr/local/bin`) controls the symlink target directory.
-The installer detects `x86_64` (`amd64`) and `aarch64`/`arm64` (`arm64`), downloads
-`vm-init-linux-<arch>` and its `.sha256` sidecar, verifies the exact asset digest,
-validates `--version` and `--help`, atomically swaps `<prefix>/bin/vm-init`, creates
-the symlink (if enabled), and records installation metadata in `<prefix>/.vm-init-managed`.
+`VM_INIT_BIN_DIR` (default `/usr/local/bin`) overrides the symlink directory. Online
+installs detect `amd64` / `arm64`, verify the `.sha256` sidecar, validate `--version`
+and `--help`, swap atomically on the target filesystem, and write `<prefix>/.vm-init-managed`.
+Set `GH_TOKEN` or `GITHUB_TOKEN` for private repositories (tokens are stripped across
+redirects and redacted from logs).
 
-### Private repositories
+### Manual static binary download
 
-Set `GH_TOKEN` or `GITHUB_TOKEN` when installing or updating from a private GitHub
-repository. Tokens are sent only to the matching origin (stripped automatically
-across redirects) and are redacted from logs and diagnostics.
+```bash
+(
+set -e
+arch=$(uname -m)
+case "$arch" in x86_64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; esac
+asset="vm-init-linux-${arch}"
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+curl -fsSL "https://github.com/wagga40/vm-init/releases/latest/download/${asset}" -o "$dir/${asset}"
+curl -fsSL "https://github.com/wagga40/vm-init/releases/latest/download/${asset}.sha256" -o "$dir/${asset}.sha256"
+(cd "$dir" && sha256sum -c "${asset}.sha256")
+chmod +x "$dir/${asset}"
+sudo "$dir/${asset}"
+)
+```
+
+On its first normal run, a standalone binary self-installs into `/opt/vm-init/bin/vm-init`
+(unless `VM_INIT_NO_SELF_INSTALL=1`) and links `/usr/local/bin/vm-init`.
 
 ### Self-update and rollback
 
@@ -40,142 +54,90 @@ sudo vm-init update --from-repo .
 sudo vm-init update --rollback
 ```
 
-Normal runs perform a non-fatal four-second redirect check for a newer stable
-release without calling the GitHub REST API and never auto-install updates. Set
-`VM_INIT_UPDATE_CHECK=0` to disable passive notices; explicit `update --check`
-still runs.
-
-The updater resolves the target tag from saved `.vm-init-managed`, falling back
-to the GitHub REST API when redirect lookup fails with 401/403/404 and a token is
-set. It pins both binary and `.sha256` sidecar to one release tag, requires
-checksum verification, validates `--version` and `--help` before and after atomic
-swap, and keeps one previous binary at `<prefix>/.bin-previous` for offline
-rollback. Standalone binaries keep a private `.<filename>.rollback` directory
-beside the resolved executable.
-
-A failed swap restores `<prefix>/.bin-pending` automatically; an interrupted update
-is recovered on the next `update` or installer run. Rollback restores the binary
-only and never reverts packages or system settings.
+- Normal runs do a non-fatal 4-second redirect check for newer releases without calling
+  the GitHub API and never auto-install; set `VM_INIT_UPDATE_CHECK=0` on air-gapped
+  machines (`update --check` still works explicitly).
+- Online `update` pins binary and `.sha256` to one release tag (falling back to the
+  GitHub API on 401/403/404 when a token is set) and refuses releases without a valid
+  checksum.
+- Every upgrade validates `--version` and `--help` before and after atomic swap,
+  auto-recovers `<prefix>/.bin-pending` if interrupted, and keeps the previous binary
+  at `<prefix>/.bin-previous` (or `.<filename>.rollback/previous` for standalone
+  binaries) so `update --rollback` works offline. Rollback restores the binary only.
 
 ### Offline and source upgrades
 
-`vm-init update` and `scripts/install.sh` support two local source flags with no
-release server required (`scripts/install.sh` does not require `curl` in either mode):
+Both `vm-init update` and `scripts/install.sh` accept two local modes with no release
+server required (`scripts/install.sh` does not require `curl` in either mode; both
+modes are mutually exclusive with each other and with `--version`, and allow
+reinstalling the same version):
 
-- `--from-file <path>`: installs or upgrades from a prebuilt binary with **zero
-  network access**. If an adjacent `<path>.sha256` file exists beside the binary,
-  its SHA-256 digest is verified against the staged copy before activation (a
-  mismatched or corrupt sidecar aborts the upgrade). When no `.sha256` file is
-  present, the binary is validated directly via `--version` and `--help`.
-- `--from-repo <dir>`: validates that `<dir>/Cargo.toml` defines `vm-init`, runs
-  `cargo build --release --locked` (automatically adding `--offline` when
-  `<dir>/vendor/` exists), and installs the compiled binary. When invoked under
-  `sudo` on a non-root checkout, the Cargo build runs as the repository owner using
-  their `~/.cargo/bin` toolchain so build scripts do not execute as root and
-  `<dir>/target/` keeps normal user ownership.
-
-Both modes stage on the target filesystem, validate `--version` and `--help`
-before and after atomic swap into `<prefix>/bin/vm-init`, save the previous binary
-to `<prefix>/.bin-previous` (so `sudo vm-init update --rollback` works offline),
-verify the command symlink, retire legacy v1 artifacts (`app/`, `.app-previous`,
-`bin/yq`), and allow reinstalling the same version for local rebuilds.
-
-#### Upgrade an existing v2 installation offline
+- **`--from-file <path>`** — zero-network install or upgrade from a local binary. If an
+  adjacent `<path>.sha256` exists, its digest is verified against the staged copy
+  before activation (mismatch or corrupt sidecar aborts); otherwise the binary is
+  validated directly via `--version` and `--help`.
+- **`--from-repo <dir>`** — verifies `<dir>/Cargo.toml` defines `vm-init`, runs
+  `cargo build --release --locked` (auto-adding `--offline` when `<dir>/vendor/`
+  exists; set `CARGO_NET_OFFLINE=true` to use cached crates in `~/.cargo`), and
+  installs the built binary. Under `sudo` on a non-root checkout, Cargo runs as the
+  repository owner using their `~/.cargo/bin` toolchain so build scripts do not run as
+  root and `<dir>/target/` stays user-owned.
 
 ```bash
-# Copy vm-init-linux-amd64 (and optionally vm-init-linux-amd64.sha256) to the VM, then:
-sudo vm-init update --from-file ./vm-init-linux-amd64
-```
-
-Both `--from-file` and `--from-repo` work for managed installations
-(`/opt/vm-init/bin/vm-init`) and standalone executables (preserving rollback
-history in `.<filename>.rollback/previous`).
-
-#### Fresh air-gapped install or v1.x offline upgrade
-
-```bash
-sudo bash scripts/install.sh --from-file ./vm-init-linux-amd64
-```
-
-`--from-file` and `--from-repo` are mutually exclusive, cannot be combined with
-`--version`, and support `--prefix` and `--no-symlink` just like online installs.
-Alternatively, running a standalone v2 binary directly on a fresh or v1.x VM
-(`sudo VM_INIT_UPDATE_CHECK=0 ./vm-init-linux-amd64`) self-installs it into
-`/opt/vm-init/bin/vm-init` on its first normal run.
-
-#### Build and upgrade from a git repository only
-
-**On the target Ubuntu machine** (requires Rust, `cmake`, and `build-essential`):
-
-```bash
+# Build and upgrade directly on an Ubuntu host (requires Rust, cmake, build-essential)
 git pull --ff-only
-sudo vm-init update --from-repo .
-# Or for a fresh install / v1.x upgrade:
-sudo bash scripts/install.sh --from-repo .
-```
+sudo vm-init update --from-repo .          # or: sudo bash scripts/install.sh --from-repo .
 
-For completely air-gapped hosts with no crates.io access, run `cargo vendor` once on
-a connected machine and copy the repository along with `vendor/` and
-`.cargo/config.toml` to the target host — `--from-repo` detects `vendor/` and
-passes `--offline` automatically (or set `CARGO_NET_OFFLINE=true` to use cached
-crates in `~/.cargo`). You can also build manually with
-`cargo build --release --locked` and pass `target/release/vm-init` to `--from-file`.
-
-**Cross-compiling static binaries from a workstation** (requires `zig` and
-`cargo-zigbuild`):
-
-```bash
-task build-musl   # builds dist/vm-init-linux-{amd64,arm64} and .sha256 sidecars
-task verify
+# Cross-compile static musl binaries on a workstation (requires zig + cargo-zigbuild)
+task build-musl && task verify
 scp dist/vm-init-linux-amd64 dist/vm-init-linux-amd64.sha256 user@vm:/tmp/
 ssh user@vm 'sudo vm-init update --from-file /tmp/vm-init-linux-amd64'
 ```
 
-On air-gapped VMs, export `VM_INIT_UPDATE_CHECK=0` to skip the non-fatal 4-second
-passive update check on normal runs.
+For fully air-gapped source builds, run `cargo vendor` once on a connected machine and
+copy the checkout together with `vendor/` and `.cargo/config.toml`.
 
 ### Upgrading from v1.x
 
-v2.0.0 upgrades in place over v1.x installations:
-- Legacy two-line `.vm-init-managed` files remain readable and are rewritten to
-  the v2 `key=value` format.
-- `/opt/vm-init/config`, `/opt/vm-init/state`, and `/opt/vm-init/logs` are preserved.
-- Legacy `<prefix>/app/`, `<prefix>/.app-previous`, and `<prefix>/bin/yq` are
-  removed after the new binary is validated and activated.
-- Legacy `/etc/vm-init`, `/var/lib/vm-init`, and `vm-init-*.log` paths migrate into
-  the canonical layout with compatibility symlinks during mutating runs unless a
-  conflict or pending firewall confirmation exists.
+Running `scripts/install.sh` or `vm-init update` upgrades v1.x installations in place:
+- Preserves `/opt/vm-init/{config,state,logs}` and converts two-line `.vm-init-managed`
+  metadata to the v2 `key=value` format.
+- Retires legacy `<prefix>/app/`, `<prefix>/.app-previous`, and `<prefix>/bin/yq`
+  after the new binary validates.
+- Migrates legacy `/etc/vm-init`, `/var/lib/vm-init`, and `vm-init-*.log` paths with
+  compatibility symlinks on mutating runs unless a conflict or pending firewall
+  confirmation exists.
 
-## Terminal UI and keybinds
+## Terminal UI
 
-When attached to a TTY with `--progress auto`, vm-init launches the Flipped Mission
-Control TUI (responsive tiers: Wide `>=110x20`, Medium `80..109`, Compact `<80` or
-`<18`).
+On an interactive TTY with `--progress auto`, vm-init launches the responsive
+three-pane TUI (**Wide** `>=110×20`, **Medium** `80..109`, **Compact** `<80` or `<18`).
+Live Activity auto-collapses while idle and expands automatically when a run starts.
 
 | Key | Action |
 | --- | --- |
-| `Tab` / `Shift+Tab` | Cycle focus across Modules, Inspector, and Activity Log |
+| `Tab` / `Shift+Tab` | Cycle focus (Modules, Inspector, Live Activity) |
 | `Up`/`Down`, `j`/`k` | Navigate modules or scroll focused pane |
-| `PgUp`/`PgDn`, `Home`/`End` | Scroll Activity Log or Inspector |
-| `i` / `l` | Collapse or expand Inspector / Activity Log panes |
+| `PgUp`/`PgDn`, `Home`/`End` | Scroll Live Activity or Inspector |
+| `i` / `l` | Fold or expand Inspector / Live Activity |
 | `m` | Toggle Modules Rail overlay (compact terminals) |
-| `/` | Filter Activity Log lines |
-| `f` | Toggle Activity Log follow mode |
-| `Space` | Toggle selected module enabled/disabled (setup or plan) |
+| `/` | Filter Live Activity lines (`Esc` clears) |
+| `f` | Toggle Live Activity follow mode |
+| `Space` | Enable or disable selected module (setup / plan) |
 | `u` | Cycle target accounts (setup) |
-| `Left`/`Right`, `o`, `1`-`5` | Select or toggle quick module options (setup or plan) |
-| `d` | Focus drift diff in Inspector |
+| `Left`/`Right`, `o`, `1`–`5` | Select or toggle quick module options (setup / plan) |
+| `d` | Open drift diff in Inspector |
+| `k` | Acknowledge selected drift for this session (when viewing drift) |
+| `r` | Restore drifted module to YAML (mutable modes) |
+| `R` | Retry failed modules (mutable modes) |
 | `p` | Run dry-run plan |
 | `Enter` | Save configuration and apply (setup) |
-| `r` | Restore drifted module to YAML (when mutable) |
-| `R` | Retry failed modules (when mutable) |
-| `e` | Suspend TUI and open configuration in `$EDITOR` |
-| `Esc` | Close overlay, clear filter, or exit drift view |
-| `q` | Quit when idle |
-| `Ctrl+C` | Interrupt active run and trigger graceful cleanup |
+| `e` | Suspend TUI and edit YAML in `$EDITOR` |
+| `Esc` / `q` | Close overlay/filter/drift view; quit when idle |
+| `Ctrl+C` | Interrupt active run and run graceful cleanup |
 
-Set `--theme midnight|catppuccin|nord|ansi`, `VM_INIT_THEME`, or `ui.theme` in
-YAML. Truecolor terminals default to Midnight Cobalt and degrade cleanly to
+Select a theme with `--theme midnight|catppuccin|nord|ansi`, `VM_INIT_THEME`, or
+`ui.theme`. Truecolor terminals default to Midnight Cobalt and degrade cleanly to
 ANSI-16 or `NO_COLOR`.
 
 ## Automation and diagnostics
@@ -187,80 +149,61 @@ sudo vm-init status --json --config /opt/vm-init/config/team.yml > status.json
 sudo vm-init repair failed
 ```
 
-First-run configuration needs a terminal or `--yes`. An existing explicit
-configuration applies without prompting. Configuration is saved before modules
-run; retries use the exact saved configuration, accounts, and unfinished modules.
+- First-run setup requires a TTY or `--yes`; an existing config applies without
+  prompting. Config is saved before execution so `repair failed` resumes the exact
+  config, accounts, and unfinished modules.
+- Non-TTY streams and `--progress plain|off` emit plain line output without redraws;
+  log files strip ANSI sequences and redact tokens.
+- `status --json` writes schema v1 to stdout (`configuration_state`: `in_sync`,
+  `pending`, `drifted`, `unknown`, `not_checked`) and diagnostics to stderr.
 
-For non-TTY streams, `--progress plain` emits periodic lines, and `--progress off`
-suppresses periodic updates. Logs omit redraws and ANSI escape sequences.
+## Interruption and recovery
 
-`status --json` emits schema version 1 on stdout and diagnostics on stderr,
-including run/configuration identifiers, module outcomes, `configuration_state`
-(`in_sync`, `pending`, `drifted`, `unknown`, `not_checked`), diffs, and messages.
-
-## Interruption and package recovery
-
-A failed module normally leaves independent modules running; blocked work appears
-as **Not run** with a reason. Use `--fail-fast` to stop scheduling after the first
-failure. Press Ctrl+C once to interrupt: vm-init signals the supervised command
-group, waits `VM_INIT_STOP_GRACE`, and exits with code 130 (SIGINT), 143 (SIGTERM),
-or 129 (SIGHUP).
-
-After an interrupted package operation, wait for other APT tasks to finish, never
-remove lock files, inspect `sudo dpkg --audit`, run `sudo dpkg --configure -a` if
-needed, and resume with `sudo vm-init repair failed`.
+- **Process cleanup:** independent modules keep running after a failure unless
+  `--fail-fast` is set. `Ctrl+C` signals the active process group, waits
+  `VM_INIT_STOP_GRACE`, and exits `130` (`SIGINT`), `143` (`SIGTERM`), or `129`
+  (`SIGHUP`).
+- **Interrupted APT:** wait for active APT tasks (never delete lock files), inspect
+  `sudo dpkg --audit`, run `sudo dpkg --configure -a` if needed, then run
+  `sudo vm-init repair failed`.
+- **Firewall lockout protection:** remote UFW changes preserve the active SSH port
+  (pass `sudo --preserve-env=SSH_CONNECTION` if SSH detection is unavailable) and
+  schedule automatic rollback after 120s (`VM_INIT_FIREWALL_CONFIRM_SECONDS`). Confirm
+  from a **new SSH session**:
+  ```bash
+  sudo vm-init confirm-firewall
+  ```
+  Only vm-init-tagged rules are removed when deleted from YAML.
+- **Offline DNS recovery:** DNS changes snapshot files, resolver links, and per-link
+  settings and roll back on failure. Built-in offline recovery:
+  ```bash
+  sudo vm-init repair dns
+  sudo vm-init repair dns --with-fallback   # optional: --iface <name> --fallback "1.1.1.1 9.9.9.9"
+  ```
+  After recovery, set `dns.enabled: false` or restore with `--only dns --restore-config`.
+- **Fail2ban:** supports `fail2ban.jails.sshd.enabled`; inspect with
+  `systemctl status fail2ban` and `journalctl -u fail2ban`.
 
 ## Environment settings
 
-| Environment setting | Default |
+| Variable | Default / behavior |
 | --- | --- |
 | `VM_INIT_PREFIX` | `/opt/vm-init` |
 | `VM_INIT_BIN_DIR` | `/usr/local/bin` |
-| `VM_INIT_NO_SYMLINK` | `0`; `1` skips command symlink |
-| `VM_INIT_NO_SELF_INSTALL` | `0`; `1` skips standalone self-install |
-| `VM_INIT_FROM_FILE` | Local binary path for offline `scripts/install.sh` installs |
-| `VM_INIT_FROM_REPO` | Local source checkout path for `scripts/install.sh` builds |
+| `VM_INIT_STATE_DIR` / `VM_INIT_STATE_FILE` | `<prefix>/state` / `<state_dir>/state.env` |
+| `VM_INIT_NO_SYMLINK` / `VM_INIT_NO_SELF_INSTALL` | `0`; set `1` to skip symlink / standalone self-install |
 | `VM_INIT_REPO` | `wagga40/vm-init` |
+| `VM_INIT_FROM_FILE` / `VM_INIT_FROM_REPO` | Local binary / source checkout for `scripts/install.sh` |
+| `VM_INIT_UPDATE_CHECK` | `1`; `0` disables passive 4s update notices |
 | `VM_INIT_THEME` | `midnight` (`catppuccin`, `nord`, `ansi`) |
-| `VM_INIT_MIN_DISK_MB` | `2048`; `0` disables the disk preflight |
-| `VM_INIT_APT_LOCK_TIMEOUT` | `1800` seconds |
-| `VM_INIT_CMD_TIMEOUT` | `900` seconds; `0` disables it |
-| `VM_INIT_STOP_GRACE` | `15` seconds before force-stopping a command group |
-| `VM_INIT_PROGRESS_INTERVAL` | `15` seconds between plain progress lines |
-| `VM_INIT_PROGRESS` | `auto` (`plain`, `off`) |
-| `VM_INIT_CURL_CONNECT_TIMEOUT` | `15` seconds |
-| `VM_INIT_CURL_MAX_TIME` | `300` seconds per transfer |
-| `VM_INIT_RETRIES` | `3` attempts for transient failures, up to `10` |
-| `VM_INIT_RETRY_DELAY` | `2` seconds initial retry backoff |
-| `VM_INIT_UPDATE_CHECK` | `1`; `0` disables passive release notices |
+| `VM_INIT_PROGRESS` / `VM_INIT_PROGRESS_INTERVAL` | `auto` (`plain`, `off`) / `15`s |
+| `VM_INIT_MIN_DISK_MB` | `2048`; `0` disables disk preflight |
+| `VM_INIT_APT_LOCK_TIMEOUT` | `1800`s |
+| `VM_INIT_CMD_TIMEOUT` / `VM_INIT_STOP_GRACE` | `900`s (`0` unlimited) / `15`s |
+| `VM_INIT_PROMPT_TIMEOUT` | `600`s |
+| `VM_INIT_FIREWALL_CONFIRM_SECONDS` | `120`s |
+| `VM_INIT_CURL_CONNECT_TIMEOUT` / `VM_INIT_CURL_MAX_TIME` | `15`s / `300`s |
+| `VM_INIT_RETRIES` / `VM_INIT_RETRY_DELAY` | `3` (1–10) / `2`s (0–99) |
+| `VM_INIT_FORCE` / `VM_INIT_NO_UPGRADE` / `VM_INIT_RESTORE_CONFIG` | `0`; set `1` as default for matching CLI flags |
 | `GH_TOKEN` / `GITHUB_TOKEN` | Token for private GitHub repositories |
-| `NO_COLOR` / `VM_INIT_NO_COLOR` | Disable colors |
-| `VM_INIT_FORCE_COLOR` | `1` forces colors |
-
-## Firewall and DNS recovery
-
-Remote firewall changes preserve the current SSH port and schedule rollback after
-120 seconds (`VM_INIT_FIREWALL_CONFIRM_SECONDS`). Confirm from a **new SSH session**:
-
-```bash
-sudo vm-init confirm-firewall
-```
-
-Only vm-init-tagged rules are removed when deleted from YAML; unrelated rules are
-preserved. If SSH detection is unavailable, use `sudo --preserve-env=SSH_CONNECTION`.
-
-DNS activation saves files, resolver links, service state, and per-link settings,
-and rolls back automatically on failure. Offline recovery is built directly into
-the binary:
-
-```bash
-sudo vm-init repair dns
-sudo vm-init repair dns --with-fallback
-```
-
-`--with-fallback` permits temporary public DNS if restoration is insufficient.
-Use `--iface <name>` or `--fallback "1.1.1.1 9.9.9.9"` when needed. After recovery,
-disable DNS management or restore explicitly with `--only dns --restore-config`.
-
-Fail2ban supports `fail2ban.jails.sshd.enabled`. Inspect failures with
-`systemctl status fail2ban` and `journalctl -u fail2ban`.
+| `NO_COLOR` / `VM_INIT_NO_COLOR` / `VM_INIT_FORCE_COLOR` | Color overrides |
