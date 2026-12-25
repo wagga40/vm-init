@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
-use std::fs;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -16,13 +16,13 @@ use crate::modules::{
     ensure_apt_packages, require_commands, sha256_hex, Module, ModuleCtx, ModuleError,
     ModuleOutcome,
 };
-use crate::reconcile::file::file_value;
 use crate::reconcile::{ReconcileAction, ReconcileError, ResourceState};
 use crate::runtime::CommandRunner;
 
 pub const DEFAULT_FISHER_URL: &str =
     "https://raw.githubusercontent.com/jorgebucaran/fisher/main/functions/fisher.fish";
 const FISH_PLUGIN_DIRS: [&str; 3] = ["functions", "completions", "conf.d"];
+const MAX_USER_READ_BYTES: u64 = 4 * 1024 * 1024;
 
 pub struct ShellModule;
 
@@ -212,8 +212,11 @@ impl Module for ShellModule {
             }
 
             let managed = shell_managed_path(default_shell, &home_dir);
-            let actual_bytes = fs::read(&managed).ok();
-            if actual_bytes.as_deref() != Some(expected.as_bytes()) {
+            let managed_matches = matches!(
+                read_user_file_safe(&home_dir, &managed, MAX_USER_READ_BYTES),
+                Ok(UserFileState::Regular(ref bytes)) if bytes.as_slice() == expected.as_bytes()
+            );
+            if !managed_matches {
                 ctx.emit_log(
                     Some(ModuleId::Shell),
                     LogLevel::Fail,
@@ -591,33 +594,46 @@ pub fn render_shell_config(
 
 /// Pure-Rust recursive SHA-256 fingerprint over Fish plugin files matching v1's
 /// inline Python script byte-for-byte (`rel_path + \0 + file_bytes + \0`, sorted by path).
+/// Refuses to traverse symlinks or open non-regular files (FIFOs, sockets, devices)
+/// and enforces a bounded per-file read limit.
 pub fn fish_plugin_fingerprint(home_dir: &Path) -> Result<String> {
     let root = home_dir.join(".config/fish");
-    let mut rel_paths = BTreeSet::new();
+    let mut hasher = Sha256::new();
+    if !is_safe_user_dir(home_dir, &root)? {
+        return Ok(hex::encode(hasher.finalize()));
+    }
 
+    let mut rel_paths = BTreeSet::new();
     let plugins_file = root.join("fish_plugins");
-    if plugins_file.is_file() {
+    if is_safe_regular_file(&plugins_file)? {
         rel_paths.insert(PathBuf::from("fish_plugins"));
     }
 
     for dir_name in FISH_PLUGIN_DIRS {
         let dir = root.join(dir_name);
-        if dir.is_dir() {
+        if is_safe_user_dir(home_dir, &dir)? {
             collect_fish_files(&root, &dir, &mut rel_paths)?;
         }
     }
 
-    let mut hasher = Sha256::new();
     for rel in rel_paths {
         let full = root.join(&rel);
-        if !full.is_file() {
-            continue;
+        match read_user_file_safe(home_dir, &full, MAX_USER_READ_BYTES)? {
+            UserFileState::Regular(bytes) => {
+                hasher.update(rel.to_string_lossy().as_bytes());
+                hasher.update([0u8]);
+                hasher.update(&bytes);
+                hasher.update([0u8]);
+            }
+            UserFileState::Absent | UserFileState::Symlink(_) | UserFileState::NotAFile => continue,
+            UserFileState::TooLarge => {
+                return Err(ModuleError::VerificationFailed(format!(
+                    "Fish plugin file exceeds {MAX_USER_READ_BYTES} bytes: {}",
+                    full.display()
+                ))
+                .into());
+            }
         }
-        let bytes = fs::read(&full).map_err(|source| ModuleError::Io { path: full, source })?;
-        hasher.update(rel.to_string_lossy().as_bytes());
-        hasher.update([0u8]);
-        hasher.update(&bytes);
-        hasher.update([0u8]);
     }
     Ok(hex::encode(hasher.finalize()))
 }
@@ -625,7 +641,7 @@ pub fn fish_plugin_fingerprint(home_dir: &Path) -> Result<String> {
 fn collect_fish_files(root: &Path, dir: &Path, out: &mut BTreeSet<PathBuf>) -> Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(source) => {
             return Err(ModuleError::Io {
                 path: dir.to_path_buf(),
@@ -642,18 +658,190 @@ fn collect_fish_files(root: &Path, dir: &Path, out: &mut BTreeSet<PathBuf>) -> R
         let path = entry.path();
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(source) => return Err(ModuleError::Io { path, source }.into()),
         };
-        if meta.file_type().is_dir() {
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
             collect_fish_files(root, &path, out)?;
-        } else if path.is_file() {
+        } else if ft.is_file() {
             if let Ok(rel) = path.strip_prefix(root) {
                 out.insert(rel.to_path_buf());
             }
         }
     }
     Ok(())
+}
+
+enum UserFileState {
+    Regular(Vec<u8>),
+    Absent,
+    Symlink(String),
+    NotAFile,
+    TooLarge,
+}
+
+fn is_safe_user_dir(home_dir: &Path, dir: &Path) -> Result<bool> {
+    let Ok(rel) = dir.strip_prefix(home_dir) else {
+        return Ok(false);
+    };
+    let mut current = home_dir.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(name) = comp else {
+            return Ok(false);
+        };
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(source) => {
+                return Err(ModuleError::Io {
+                    path: current,
+                    source,
+                }
+                .into());
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn is_safe_regular_file(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.file_type().is_file()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(ModuleError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+        .into()),
+    }
+}
+
+fn read_user_file_safe(home_dir: &Path, target: &Path, max_bytes: u64) -> Result<UserFileState> {
+    let Ok(rel) = target.strip_prefix(home_dir) else {
+        return Ok(UserFileState::NotAFile);
+    };
+    let components: Vec<Component<'_>> = rel.components().collect();
+    if components.is_empty() {
+        return Ok(UserFileState::NotAFile);
+    }
+
+    let mut current = home_dir.to_path_buf();
+    for comp in &components[..components.len() - 1] {
+        let Component::Normal(name) = comp else {
+            return Ok(UserFileState::NotAFile);
+        };
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = fs::read_link(&current)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                return Ok(UserFileState::Symlink(link));
+            }
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Ok(UserFileState::NotAFile),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(UserFileState::Absent),
+            Err(source) => {
+                return Err(ModuleError::Io {
+                    path: current,
+                    source,
+                }
+                .into());
+            }
+        }
+    }
+
+    let Component::Normal(leaf) = components[components.len() - 1] else {
+        return Ok(UserFileState::NotAFile);
+    };
+    current.push(leaf);
+
+    match fs::symlink_metadata(&current) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let link = fs::read_link(&current)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            return Ok(UserFileState::Symlink(link));
+        }
+        Ok(meta) if !meta.file_type().is_file() => return Ok(UserFileState::NotAFile),
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(UserFileState::Absent),
+        Err(source) => {
+            return Err(ModuleError::Io {
+                path: current,
+                source,
+            }
+            .into());
+        }
+    }
+
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&current)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(UserFileState::Absent),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Ok(UserFileState::Symlink(String::new()));
+        }
+        Err(source) => {
+            return Err(ModuleError::Io {
+                path: current,
+                source,
+            }
+            .into());
+        }
+    };
+
+    let meta = file.metadata().map_err(|source| ModuleError::Io {
+        path: current.clone(),
+        source,
+    })?;
+    if !meta.file_type().is_file() {
+        return Ok(UserFileState::NotAFile);
+    }
+    if meta.len() > max_bytes {
+        return Ok(UserFileState::TooLarge);
+    }
+
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|source| ModuleError::Io {
+            path: current,
+            source,
+        })?;
+    if buf.len() as u64 > max_bytes {
+        return Ok(UserFileState::TooLarge);
+    }
+    Ok(UserFileState::Regular(buf))
+}
+
+fn user_file_value(home_dir: &Path, target: &Path) -> Result<String> {
+    Ok(
+        match read_user_file_safe(home_dir, target, MAX_USER_READ_BYTES)? {
+            UserFileState::Regular(bytes) => sha256_hex(&bytes),
+            UserFileState::Absent => "absent".to_string(),
+            UserFileState::Symlink(link) => format!("symlink:{link}"),
+            UserFileState::NotAFile => "not-a-file".to_string(),
+            UserFileState::TooLarge => "too-large".to_string(),
+        },
+    )
+}
+
+fn bashrc_contains_line(home_dir: &Path, line: &str) -> bool {
+    matches!(
+        read_user_file_safe(home_dir, &home_dir.join(".bashrc"), MAX_USER_READ_BYTES),
+        Ok(UserFileState::Regular(ref bytes))
+            if String::from_utf8_lossy(bytes).lines().any(|l| l == line)
+    )
 }
 
 fn fish_quote(value: &str) -> String {
@@ -675,8 +863,7 @@ fn bash_hook_line(managed: &Path) -> String {
 
 fn bashrc_has_hook(home_dir: &Path, managed: &Path) -> bool {
     let wanted = bash_hook_line(managed);
-    fs::read_to_string(home_dir.join(".bashrc"))
-        .is_ok_and(|content| content.lines().any(|line| line == wanted))
+    bashrc_contains_line(home_dir, &wanted)
 }
 
 fn resolve_alias_value(value: &str, runner: &dyn CommandRunner) -> String {
@@ -835,12 +1022,11 @@ fn observe_spec(
     spec: &ShellSpec,
 ) -> Result<ShellSpec> {
     let actual_shell = lookup_passwd(runner, &account.name)?.shell;
-    let hash = file_value(Path::new(&spec.file))?;
+    let home_dir = Path::new(&spec.home);
+    let hash = user_file_value(home_dir, Path::new(&spec.file))?;
     let hook = if spec.hook.is_empty() {
         String::new()
-    } else if fs::read_to_string(Path::new(&spec.home).join(".bashrc"))
-        .is_ok_and(|content| content.lines().any(|line| line == spec.hook))
-    {
+    } else if bashrc_contains_line(home_dir, &spec.hook) {
         spec.hook.clone()
     } else {
         "absent".to_string()
@@ -903,7 +1089,7 @@ fn inspect_shell_account(
 
     let desired_json = serde_json::to_string(&desired_spec)?;
     let observed_json = serde_json::to_string(&effective_observed)?;
-    let legacy = fs::symlink_metadata(&managed).is_ok()
+    let legacy = initial_observed.content != "absent"
         || ctx.is_account_legacy(ModuleId::Shell, &account.name);
 
     let action = ctx.reconciler.decide(

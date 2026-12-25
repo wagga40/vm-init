@@ -353,8 +353,17 @@ fn release_skip_installed(ctx: &ModuleCtx<'_>, binary: &str) -> bool {
     false
 }
 
-fn require_forge<'a>(forge: Option<&'a ForgeClient>, url: &str) -> Result<&'a ForgeClient> {
+fn require_forge<'a>(
+    ctx: &ModuleCtx<'_>,
+    forge: Option<&'a ForgeClient>,
+    url: &str,
+) -> Result<&'a ForgeClient> {
     forge.ok_or_else(|| {
+        ctx.emit_log(
+            Some(ModuleId::GithubReleases),
+            LogLevel::Fail,
+            format!("Forge client is not configured for {url}"),
+        );
         ModuleError::DownloadFailed {
             url: url.to_string(),
             message: "forge client is not configured".to_string(),
@@ -363,15 +372,29 @@ fn require_forge<'a>(forge: Option<&'a ForgeClient>, url: &str) -> Result<&'a Fo
     })
 }
 
-fn fetch_latest_tag(forge: &ForgeClient, forge_url: &str, repo: &str) -> Result<String> {
-    let release =
-        forge
-            .latest_release_api(forge_url, repo)
-            .map_err(|err| ModuleError::DownloadFailed {
-                url: format!("{forge_url}/{repo}/releases/latest"),
-                message: err.to_string(),
-            })?;
+fn fetch_latest_tag(
+    ctx: &ModuleCtx<'_>,
+    forge: &ForgeClient,
+    forge_url: &str,
+    repo: &str,
+) -> Result<String> {
+    let release = forge.latest_release_api(forge_url, repo).map_err(|err| {
+        ctx.emit_log(
+            Some(ModuleId::GithubReleases),
+            LogLevel::Fail,
+            format!("Release API request failed for {repo}: {err}"),
+        );
+        ModuleError::DownloadFailed {
+            url: format!("{forge_url}/{repo}/releases/latest"),
+            message: err.to_string(),
+        }
+    })?;
     if release.tag_name.is_empty() || release.tag_name == "null" {
+        ctx.emit_log(
+            Some(ModuleId::GithubReleases),
+            LogLevel::Fail,
+            format!("No latest release found for {repo}"),
+        );
         return Err(ModuleError::DownloadFailed {
             url: format!("{forge_url}/{repo}/releases/latest"),
             message: format!("No latest release found for {repo}"),
@@ -517,8 +540,8 @@ fn install_generic_entry(
     }
 
     let forge_url = entry.forge_url.as_deref().unwrap_or(default_forge_url);
-    let forge = require_forge(ctx.forge, forge_url)?;
-    let tag = fetch_latest_tag(forge, forge_url, &entry.repo)?;
+    let forge = require_forge(ctx, ctx.forge, forge_url)?;
+    let tag = fetch_latest_tag(ctx, forge, forge_url, &entry.repo)?;
     let action = decide_for_binary(ctx, &entry.binary, &tag);
     if let ReleaseAction::Current { tag: current } = action {
         ctx.record_current(ModuleId::GithubReleases, &entry.binary, Some(&current));
@@ -593,9 +616,9 @@ fn install_bandwhich(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
     }
     ctx.emit_step(Some(ModuleId::GithubReleases), "bandwhich");
 
-    let forge = require_forge(ctx.forge, forge_url)?;
+    let forge = require_forge(ctx, ctx.forge, forge_url)?;
     let repo = "imsnif/bandwhich";
-    let tag = fetch_latest_tag(forge, forge_url, repo)?;
+    let tag = fetch_latest_tag(ctx, forge, forge_url, repo)?;
     let action = decide_for_binary(ctx, "bandwhich", &tag);
     if let ReleaseAction::Current { tag: current } = action {
         ctx.record_current(ModuleId::GithubReleases, "bandwhich", Some(&current));
@@ -623,16 +646,30 @@ fn install_bandwhich(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
     let archive_path = tmp.path().join("bandwhich.tar.gz");
     forge
         .download_release_asset(forge_url, repo, &tag, &asset, &archive_path, "bandwhich")
-        .map_err(|err| ModuleError::DownloadFailed {
-            url: format!("{forge_url}/{repo}/releases/download/{tag}/{asset}"),
-            message: err.to_string(),
+        .map_err(|err| {
+            ctx.emit_log(
+                Some(ModuleId::GithubReleases),
+                LogLevel::Fail,
+                format!("Failed to download bandwhich from {forge_url}/{repo}: {err}"),
+            );
+            ModuleError::DownloadFailed {
+                url: format!("{forge_url}/{repo}/releases/download/{tag}/{asset}"),
+                message: err.to_string(),
+            }
         })?;
     verify_optional_release_sha256(ctx, forge, &archive_path, forge_url, repo, &tag, &asset)?;
 
     let dest = ctx.system_path("/usr/local/bin/bandwhich");
     forge
         .extract_tar_gz_binary(&archive_path, "bandwhich", &dest)
-        .map_err(|err| ModuleError::VerificationFailed(err.to_string()))?;
+        .map_err(|err| {
+            ctx.emit_log(
+                Some(ModuleId::GithubReleases),
+                LogLevel::Fail,
+                format!("Failed to extract bandwhich: {err}"),
+            );
+            ModuleError::VerificationFailed(err.to_string())
+        })?;
 
     ctx.state.set("github_release.bandwhich", &tag)?;
     record_release_outcome(ctx, "bandwhich", &action, &tag);
@@ -645,9 +682,9 @@ fn install_vortix(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
     }
     ctx.emit_step(Some(ModuleId::GithubReleases), "vortix");
 
-    let forge = require_forge(ctx.forge, forge_url)?;
+    let forge = require_forge(ctx, ctx.forge, forge_url)?;
     let repo = "Harry-kp/vortix";
-    let tag = fetch_latest_tag(forge, forge_url, repo)?;
+    let tag = fetch_latest_tag(ctx, forge, forge_url, repo)?;
     let action = decide_for_binary(ctx, "vortix", &tag);
     if let ReleaseAction::Current { tag: current } = action {
         ctx.record_current(ModuleId::GithubReleases, "vortix", Some(&current));
@@ -668,9 +705,16 @@ fn install_vortix(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
             &installer,
             "vortix installer",
         )
-        .map_err(|err| ModuleError::DownloadFailed {
-            url: format!("{forge_url}/{repo}/releases/download/{tag}/vortix-installer.sh"),
-            message: err.to_string(),
+        .map_err(|err| {
+            ctx.emit_log(
+                Some(ModuleId::GithubReleases),
+                LogLevel::Fail,
+                format!("Failed to download vortix installer from {forge_url}/{repo}: {err}"),
+            );
+            ModuleError::DownloadFailed {
+                url: format!("{forge_url}/{repo}/releases/download/{tag}/vortix-installer.sh"),
+                message: err.to_string(),
+            }
         })?;
 
     let digest = sha256_file(&installer).unwrap_or_else(|_| "<unavailable>".to_string());
@@ -722,16 +766,32 @@ fn install_somo(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
     }
 
     ctx.emit_step(Some(ModuleId::GithubReleases), "somo");
-    let forge = require_forge(ctx.forge, forge_url)?;
+    let forge = require_forge(ctx, ctx.forge, forge_url)?;
     let repo = "theopfr/somo";
-    let release =
-        forge
-            .latest_release_api(forge_url, repo)
-            .map_err(|err| ModuleError::DownloadFailed {
-                url: format!("{forge_url}/{repo}/releases/latest"),
-                message: err.to_string(),
-            })?;
+    let release = forge.latest_release_api(forge_url, repo).map_err(|err| {
+        ctx.emit_log(
+            Some(ModuleId::GithubReleases),
+            LogLevel::Fail,
+            format!("Failed to fetch somo release metadata: {err}"),
+        );
+        ModuleError::DownloadFailed {
+            url: format!("{forge_url}/{repo}/releases/latest"),
+            message: err.to_string(),
+        }
+    })?;
     let tag = release.tag_name;
+    if tag.is_empty() || tag == "null" {
+        ctx.emit_log(
+            Some(ModuleId::GithubReleases),
+            LogLevel::Fail,
+            format!("No latest release found for {repo}"),
+        );
+        return Err(ModuleError::DownloadFailed {
+            url: format!("{forge_url}/{repo}/releases/latest"),
+            message: format!("No latest release found for {repo}"),
+        }
+        .into());
+    }
     let Some(deb_asset) = release.assets.iter().find(|a| a.name.ends_with(".deb")) else {
         ctx.emit_warn(
             ModuleId::GithubReleases,
@@ -762,9 +822,16 @@ fn install_somo(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
         })?;
     forge
         .download_to_file(&deb_asset.browser_download_url, deb_tmp.path(), "somo")
-        .map_err(|err| ModuleError::DownloadFailed {
-            url: deb_asset.browser_download_url.clone(),
-            message: err.to_string(),
+        .map_err(|err| {
+            ctx.emit_log(
+                Some(ModuleId::GithubReleases),
+                LogLevel::Fail,
+                format!("Failed to download somo .deb: {err}"),
+            );
+            ModuleError::DownloadFailed {
+                url: deb_asset.browser_download_url.clone(),
+                message: err.to_string(),
+            }
         })?;
     let sha_url = format!("{}.sha256", deb_asset.browser_download_url);
     verify_optional_url_sha256(ctx, forge, deb_tmp.path(), &deb_asset.name, &sha_url)?;
@@ -791,9 +858,9 @@ fn install_systemd_manager_tui(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Resu
     }
 
     ctx.emit_step(Some(ModuleId::GithubReleases), binary);
-    let forge = require_forge(ctx.forge, forge_url)?;
+    let forge = require_forge(ctx, ctx.forge, forge_url)?;
     let repo = "Matheus-git/systemd-manager-tui";
-    let tag = fetch_latest_tag(forge, forge_url, repo)?;
+    let tag = fetch_latest_tag(ctx, forge, forge_url, repo)?;
     let action = decide_for_binary(ctx, binary, &tag);
     if let ReleaseAction::Current { tag: current } = action {
         ctx.record_current(ModuleId::GithubReleases, binary, Some(&current));
@@ -811,9 +878,16 @@ fn install_systemd_manager_tui(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Resu
         })?;
     forge
         .download_release_asset(forge_url, repo, &tag, &asset, deb_tmp.path(), binary)
-        .map_err(|err| ModuleError::DownloadFailed {
-            url: format!("{forge_url}/{repo}/releases/download/{tag}/{asset}"),
-            message: err.to_string(),
+        .map_err(|err| {
+            ctx.emit_log(
+                Some(ModuleId::GithubReleases),
+                LogLevel::Fail,
+                format!("Failed to download {binary} from {forge_url}/{repo}: {err}"),
+            );
+            ModuleError::DownloadFailed {
+                url: format!("{forge_url}/{repo}/releases/download/{tag}/{asset}"),
+                message: err.to_string(),
+            }
         })?;
     verify_optional_release_sha256(ctx, forge, deb_tmp.path(), forge_url, repo, &tag, &asset)?;
     install_dpkg_deb(ctx, deb_tmp.path(), binary)?;
@@ -842,9 +916,9 @@ fn install_bat(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
     };
 
     ctx.emit_step(Some(ModuleId::GithubReleases), "bat");
-    let forge = require_forge(ctx.forge, forge_url)?;
+    let forge = require_forge(ctx, ctx.forge, forge_url)?;
     let repo = "sharkdp/bat";
-    let tag = fetch_latest_tag(forge, forge_url, repo)?;
+    let tag = fetch_latest_tag(ctx, forge, forge_url, repo)?;
     let action = decide_for_binary(ctx, "bat", &tag);
     if let ReleaseAction::Current { tag: current } = action {
         ctx.record_current(ModuleId::GithubReleases, "bat", Some(&current));
@@ -860,16 +934,30 @@ fn install_bat(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
     let archive_path = tmp.path().join(&asset);
     forge
         .download_release_asset(forge_url, repo, &tag, &asset, &archive_path, "bat")
-        .map_err(|err| ModuleError::DownloadFailed {
-            url: format!("{forge_url}/{repo}/releases/download/{tag}/{asset}"),
-            message: err.to_string(),
+        .map_err(|err| {
+            ctx.emit_log(
+                Some(ModuleId::GithubReleases),
+                LogLevel::Fail,
+                format!("Failed to download bat from {forge_url}/{repo}: {err}"),
+            );
+            ModuleError::DownloadFailed {
+                url: format!("{forge_url}/{repo}/releases/download/{tag}/{asset}"),
+                message: err.to_string(),
+            }
         })?;
     verify_optional_release_sha256(ctx, forge, &archive_path, forge_url, repo, &tag, &asset)?;
 
     let dest = ctx.system_path("/usr/local/bin/bat");
     forge
         .extract_tar_gz_binary(&archive_path, "bat", &dest)
-        .map_err(|err| ModuleError::VerificationFailed(err.to_string()))?;
+        .map_err(|err| {
+            ctx.emit_log(
+                Some(ModuleId::GithubReleases),
+                LogLevel::Fail,
+                format!("Failed to extract bat: {err}"),
+            );
+            ModuleError::VerificationFailed(err.to_string())
+        })?;
 
     ctx.state.set("github_release.bat", &tag)?;
     record_release_outcome(ctx, "bat", &action, &tag);
@@ -891,9 +979,9 @@ fn install_fresh(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
     }
 
     ctx.emit_step(Some(ModuleId::GithubReleases), "fresh");
-    let forge = require_forge(ctx.forge, forge_url)?;
+    let forge = require_forge(ctx, ctx.forge, forge_url)?;
     let repo = "sinelaw/fresh";
-    let tag = fetch_latest_tag(forge, forge_url, repo)?;
+    let tag = fetch_latest_tag(ctx, forge, forge_url, repo)?;
     let action = decide_for_binary(ctx, "fresh", &tag);
     if let ReleaseAction::Current { tag: current } = action {
         ctx.record_current(ModuleId::GithubReleases, "fresh", Some(&current));
@@ -911,9 +999,16 @@ fn install_fresh(ctx: &mut ModuleCtx<'_>, forge_url: &str) -> Result<()> {
         })?;
     forge
         .download_release_asset(forge_url, repo, &tag, &asset, deb_tmp.path(), "fresh")
-        .map_err(|err| ModuleError::DownloadFailed {
-            url: format!("{forge_url}/{repo}/releases/download/{tag}/{asset}"),
-            message: err.to_string(),
+        .map_err(|err| {
+            ctx.emit_log(
+                Some(ModuleId::GithubReleases),
+                LogLevel::Fail,
+                format!("Failed to download fresh from {forge_url}/{repo}: {err}"),
+            );
+            ModuleError::DownloadFailed {
+                url: format!("{forge_url}/{repo}/releases/download/{tag}/{asset}"),
+                message: err.to_string(),
+            }
         })?;
     verify_optional_release_sha256(ctx, forge, deb_tmp.path(), forge_url, repo, &tag, &asset)?;
     install_dpkg_deb(ctx, deb_tmp.path(), "fresh")?;

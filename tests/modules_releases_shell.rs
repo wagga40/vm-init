@@ -1539,3 +1539,458 @@ shell:
     // Keep unused mock server reference live cleanly
     let _ = server.base_url;
 }
+
+fn create_fifo(path: &Path) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create fifo parent");
+    }
+    let c_path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))
+        .expect("valid c path");
+    // SAFETY: `c_path` is a valid NUL-terminated path created immediately above.
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) };
+    assert_eq!(
+        rc,
+        0,
+        "mkfifo failed for {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+#[test]
+fn shell_rejects_symlinks_and_fifos_without_blocking_or_following() {
+    let tmp = tempdir().expect("tempdir");
+    let sys_root = tmp.path().join("sys");
+    write_fake_shell(&sys_root, "fish");
+    write_fake_shell(&sys_root, "bash");
+
+    let outside_dir = tmp.path().join("outside");
+    fs::create_dir_all(&outside_dir).expect("outside dir");
+    let outside_file = outside_dir.join("90-vm-init.fish");
+    let expected_fish = "# Managed by vm-init. Edit aliases and integrations in vm-init.yml.\nfish_add_path -g /usr/local/bin\n";
+    fs::write(&outside_file, expected_fish.as_bytes()).expect("write outside fish");
+
+    let cfg_fish = load_and_validate(
+        r#"
+shell:
+  enabled: true
+  default_shell: fish
+  fisher: false
+  tide: false
+  zoxide: false
+  direnv: false
+  aliases: {}
+"#,
+    )
+    .expect("valid fish config");
+
+    let cfg_bash = load_and_validate(
+        r#"
+shell:
+  enabled: true
+  default_shell: bash
+  fisher: false
+  tide: false
+  zoxide: false
+  direnv: false
+  aliases: {}
+"#,
+    )
+    .expect("valid bash config");
+
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_dir.join("state"));
+    let mut reconciler = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+
+    // (a) Symlinked managed file and symlinked conf.d directory must never be followed or hashed
+    let sym_home = tmp.path().join("home/symuser");
+    let sym_confd = sym_home.join(".config/fish/conf.d");
+    fs::create_dir_all(&sym_confd).expect("mkdir conf.d");
+    let sym_managed = sym_confd.join("90-vm-init.fish");
+    std::os::unix::fs::symlink(&outside_file, &sym_managed).expect("symlink managed file");
+    let sym_user = [TargetAccount {
+        name: "symuser".to_string(),
+        uid: 1010,
+        gid: 1010,
+        home: sym_home.clone(),
+        shell: "/usr/bin/fish".to_string(),
+    }];
+    let sym_home_s = sym_home.to_string_lossy().into_owned();
+    let sym_runner =
+        FakeSystem::new(&["chsh", "getent", "fish", "bash"]).with_probe(move |prog, args| {
+            if prog == "getent" && args == ["passwd", "symuser"] {
+                return ok_out(&format!(
+                    "symuser:x:1010:1010::{sym_home_s}:/usr/bin/fish\n"
+                ));
+            }
+            if prog == "dpkg-query" {
+                return ok_out("install ok installed");
+            }
+            ok_out("")
+        });
+
+    let empty_fp = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    assert_eq!(
+        fish_plugin_fingerprint(&sym_home).expect("fp ignores file symlink"),
+        empty_fp
+    );
+    let mut ctx_sym = make_ctx(
+        &cfg_fish,
+        &layout,
+        &state,
+        &mut reconciler,
+        &sym_runner,
+        None,
+        &sym_user,
+        ModuleFlags::default(),
+        None,
+        Some(sys_root.clone()),
+    );
+    assert!(
+        !ShellModule
+            .verify(&mut ctx_sym)
+            .expect("verify returns false on symlink"),
+        "verify must reject symlinked managed file even when target matches expected content"
+    );
+    assert_eq!(
+        ShellModule
+            .apply(&mut ctx_sym)
+            .expect("apply reports drift on symlink"),
+        ModuleOutcome::Drift
+    );
+    assert!(ctx_sym.reconciler.rows().iter().any(|r| {
+        r.state == vm_init::reconcile::ResourceState::Drifted && r.observed.contains("symlink:")
+    }));
+
+    // Replace conf.d with a symlink to outside_dir: intermediate dir symlink must also be rejected
+    fs::remove_file(&sym_managed).expect("remove file symlink");
+    fs::remove_dir(&sym_confd).expect("remove conf.d dir");
+    std::os::unix::fs::symlink(&outside_dir, &sym_confd).expect("symlink conf.d dir");
+    assert_eq!(
+        fish_plugin_fingerprint(&sym_home).expect("fp ignores dir symlink"),
+        empty_fp
+    );
+    let mut ctx_sym_dir = make_ctx(
+        &cfg_fish,
+        &layout,
+        &state,
+        &mut reconciler,
+        &sym_runner,
+        None,
+        &sym_user,
+        ModuleFlags::default(),
+        None,
+        Some(sys_root.clone()),
+    );
+    assert!(!ShellModule
+        .verify(&mut ctx_sym_dir)
+        .expect("verify rejects dir symlink"));
+    assert_eq!(
+        ShellModule
+            .apply(&mut ctx_sym_dir)
+            .expect("apply drifts on dir symlink"),
+        ModuleOutcome::Drift
+    );
+
+    // (b) Symlinked .bashrc pointing to file containing the expected hook must be rejected
+    let bash_sym_home = tmp.path().join("home/bashsym");
+    let bash_sym_managed = bash_sym_home.join(".config/vm-init/bash.sh");
+    fs::create_dir_all(bash_sym_managed.parent().expect("parent")).expect("mkdir vm-init");
+    let expected_bash = "# Managed by vm-init. Edit aliases and integrations in vm-init.yml.\n";
+    fs::write(&bash_sym_managed, expected_bash.as_bytes()).expect("write managed bash");
+    let hook_target = outside_dir.join("bashrc");
+    let hook_line = format!(
+        "source '{}' # vm-init",
+        bash_sym_managed.to_string_lossy().replace('\'', "'\\''")
+    );
+    fs::write(&hook_target, format!("{hook_line}\n")).expect("write hook target");
+    std::os::unix::fs::symlink(&hook_target, bash_sym_home.join(".bashrc"))
+        .expect("symlink bashrc");
+    let bash_sym_user = [TargetAccount {
+        name: "bashsym".to_string(),
+        uid: 1011,
+        gid: 1011,
+        home: bash_sym_home.clone(),
+        shell: "/usr/bin/bash".to_string(),
+    }];
+    let bash_sym_home_s = bash_sym_home.to_string_lossy().into_owned();
+    let bash_sym_runner =
+        FakeSystem::new(&["chsh", "getent", "bash"]).with_probe(move |prog, args| {
+            if prog == "getent" && args == ["passwd", "bashsym"] {
+                return ok_out(&format!(
+                    "bashsym:x:1011:1011::{bash_sym_home_s}:/usr/bin/bash\n"
+                ));
+            }
+            ok_out("")
+        });
+    let mut ctx_bash_sym = make_ctx(
+        &cfg_bash,
+        &layout,
+        &state,
+        &mut reconciler,
+        &bash_sym_runner,
+        None,
+        &bash_sym_user,
+        ModuleFlags::default(),
+        None,
+        Some(sys_root.clone()),
+    );
+    assert!(
+        !ShellModule
+            .verify(&mut ctx_bash_sym)
+            .expect("verify rejects symlinked bashrc"),
+        "verify must refuse to read .bashrc through a symlink"
+    );
+    ShellModule
+        .inspect(&mut ctx_bash_sym)
+        .expect("inspect handles symlinked bashrc");
+    assert!(ctx_bash_sym
+        .reconciler
+        .rows()
+        .iter()
+        .any(|r| { r.observed.contains("\"hook\":\"absent\"") }));
+
+    // (c) Real FIFOs at .bashrc, 90-vm-init.fish, and conf.d/pipe.fish must never block
+    let fifo_home = tmp.path().join("home/fifouser");
+    create_fifo(&fifo_home.join(".config/fish/conf.d/90-vm-init.fish"));
+    create_fifo(&fifo_home.join(".config/fish/conf.d/pipe.fish"));
+    create_fifo(&fifo_home.join(".bashrc"));
+    create_fifo(&fifo_home.join(".config/vm-init/bash.sh"));
+
+    assert_eq!(
+        fish_plugin_fingerprint(&fifo_home).expect("fp skips fifos without blocking"),
+        empty_fp
+    );
+    let fifo_user = [TargetAccount {
+        name: "fifouser".to_string(),
+        uid: 1012,
+        gid: 1012,
+        home: fifo_home.clone(),
+        shell: "/usr/bin/fish".to_string(),
+    }];
+    let fifo_home_s = fifo_home.to_string_lossy().into_owned();
+    let fifo_home_b = fifo_home_s.clone();
+    let fifo_fish_runner =
+        FakeSystem::new(&["chsh", "getent", "fish"]).with_probe(move |prog, args| {
+            if prog == "getent" && args == ["passwd", "fifouser"] {
+                return ok_out(&format!(
+                    "fifouser:x:1012:1012::{fifo_home_s}:/usr/bin/fish\n"
+                ));
+            }
+            if prog == "dpkg-query" {
+                return ok_out("install ok installed");
+            }
+            ok_out("")
+        });
+    let mut ctx_fifo_fish = make_ctx(
+        &cfg_fish,
+        &layout,
+        &state,
+        &mut reconciler,
+        &fifo_fish_runner,
+        None,
+        &fifo_user,
+        ModuleFlags::default(),
+        None,
+        Some(sys_root.clone()),
+    );
+    ShellModule
+        .inspect(&mut ctx_fifo_fish)
+        .expect("fish inspect skips fifo");
+    assert!(!ShellModule
+        .verify(&mut ctx_fifo_fish)
+        .expect("fish verify rejects fifo"));
+    assert_eq!(
+        ShellModule
+            .apply(&mut ctx_fifo_fish)
+            .expect("fish apply drifts on fifo"),
+        ModuleOutcome::Drift
+    );
+    assert!(ctx_fifo_fish
+        .reconciler
+        .rows()
+        .iter()
+        .any(|r| { r.observed.contains("\"content\":\"not-a-file\"") }));
+
+    let fifo_bash_runner =
+        FakeSystem::new(&["chsh", "getent", "bash"]).with_probe(move |prog, args| {
+            if prog == "getent" && args == ["passwd", "fifouser"] {
+                return ok_out(&format!(
+                    "fifouser:x:1012:1012::{fifo_home_b}:/usr/bin/bash\n"
+                ));
+            }
+            if prog == "dpkg-query" {
+                return ok_out("install ok installed");
+            }
+            ok_out("")
+        });
+    let mut ctx_fifo_bash = make_ctx(
+        &cfg_bash,
+        &layout,
+        &state,
+        &mut reconciler,
+        &fifo_bash_runner,
+        None,
+        &fifo_user,
+        ModuleFlags::default(),
+        None,
+        Some(sys_root.clone()),
+    );
+    ShellModule
+        .inspect(&mut ctx_fifo_bash)
+        .expect("bash inspect skips fifo");
+    assert!(!ShellModule
+        .verify(&mut ctx_fifo_bash)
+        .expect("bash verify rejects fifo"));
+    assert_eq!(
+        ShellModule
+            .apply(&mut ctx_fifo_bash)
+            .expect("bash apply drifts on fifo"),
+        ModuleOutcome::Drift
+    );
+
+    // (d) Oversized file (> 4 MiB) is rejected without unbounded memory read
+    let big_home = tmp.path().join("home/biguser");
+    fs::create_dir_all(big_home.join(".config/fish")).expect("mkdir big fish");
+    let big_file =
+        fs::File::create(big_home.join(".config/fish/fish_plugins")).expect("create big file");
+    big_file
+        .set_len(4 * 1024 * 1024 + 1)
+        .expect("set oversized len");
+    let big_err = fish_plugin_fingerprint(&big_home).expect_err("oversized file rejected");
+    assert!(big_err.to_string().contains("exceeds"));
+}
+
+#[test]
+fn github_releases_logs_all_custom_handler_failures_and_rejects_invalid_somo_tag() {
+    let bat_tar = make_tar_gz("bat-v0.25.0-x86_64-unknown-linux-gnu/bat", b"bat-ok");
+    let bat_sha = format!("{}\n", sha256_hex(&bat_tar));
+    let somo_tag = Arc::new(Mutex::new(String::new()));
+    let somo_tag_srv = somo_tag.clone();
+    let somo_deb_hits = Arc::new(AtomicUsize::new(0));
+    let somo_deb_hits_srv = somo_deb_hits.clone();
+    let base_slot = Arc::new(Mutex::new(String::new()));
+    let base_srv = base_slot.clone();
+
+    let server = MockServer::spawn(move |req| {
+        let url = req.url().to_string();
+        let base = base_srv.lock().expect("base lock").clone();
+        match url.as_str() {
+            // bandwhich: valid metadata, download 404
+            "/repos/imsnif/bandwhich/releases/latest" => {
+                let _ = req.respond(Response::from_string(r#"{"tag_name":"v0.23.1","assets":[]}"#));
+            }
+            // vortix: metadata 500
+            "/repos/Harry-kp/vortix/releases/latest" => {
+                let _ = req.respond(Response::empty(StatusCode(500)));
+            }
+            // somo: malformed empty/"null" tag with a .deb asset present
+            "/repos/theopfr/somo/releases/latest" => {
+                let tag = somo_tag_srv.lock().expect("tag lock").clone();
+                let body = format!(
+                    r#"{{"tag_name":"{tag}","assets":[{{"name":"somo_1.0.0_amd64.deb","browser_download_url":"{base}/downloads/somo.deb"}}]}}"#
+                );
+                let _ = req.respond(Response::from_string(body));
+            }
+            "/downloads/somo.deb" => {
+                somo_deb_hits_srv.fetch_add(1, Ordering::AcqRel);
+                let _ = req.respond(Response::from_data(b"bad-deb".to_vec()));
+            }
+            // bat: succeeds even though earlier custom handlers failed
+            "/repos/sharkdp/bat/releases/latest" => {
+                let _ = req.respond(Response::from_string(r#"{"tag_name":"v0.25.0","assets":[]}"#));
+            }
+            "/sharkdp/bat/releases/download/v0.25.0/bat-v0.25.0-x86_64-unknown-linux-gnu.tar.gz" => {
+                let _ = req.respond(Response::from_data(bat_tar.clone()));
+            }
+            "/sharkdp/bat/releases/download/v0.25.0/bat-v0.25.0-x86_64-unknown-linux-gnu.tar.gz.sha256" => {
+                let _ = req.respond(Response::from_string(bat_sha.clone()));
+            }
+            _ => {
+                let _ = req.respond(Response::empty(StatusCode(404)));
+            }
+        }
+    });
+    *base_slot.lock().expect("base lock") = server.base_url.clone();
+
+    let cfg = load_and_validate(
+        r#"
+github_releases:
+  enabled: true
+  custom:
+    bandwhich: true
+    vortix: true
+    somo: true
+    bat: true
+"#,
+    )
+    .expect("valid config");
+
+    let forge = ForgeClient::new(
+        fast_env(),
+        Cancellation::new(),
+        Redactor::new(Vec::<String>::new()),
+    )
+    .with_github_api_base(&server.base_url)
+    .with_forge_kind_override(ForgeKind::GitHub);
+
+    for bad_tag in ["", "null"] {
+        *somo_tag.lock().expect("tag lock") = bad_tag.to_string();
+        let tmp = tempdir().expect("tempdir");
+        let layout = test_layout(tmp.path());
+        let state = StateStore::open(layout.state_dir.join("state"));
+        let mut reconciler = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let runner = FakeSystem::new(&["dpkg"]).with_arch("amd64");
+        let (tx, rx) = unbounded();
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut reconciler,
+            &runner,
+            Some(&forge),
+            &[],
+            ModuleFlags::default(),
+            Some(&tx),
+            Some(tmp.path().to_path_buf()),
+        );
+        let _err = apply_with_github_base(&mut ctx, &server.base_url)
+            .expect_err("multiple custom failures must return Err");
+
+        let fail_messages: Vec<String> = rx
+            .try_iter()
+            .filter_map(|ev| match ev {
+                AppEvent::LogLine {
+                    level: LogLevel::Fail,
+                    message,
+                    ..
+                } => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            fail_messages.iter().any(|m| m.contains("bandwhich")),
+            "expected LogLevel::Fail for bandwhich, got: {fail_messages:?}"
+        );
+        assert!(
+            fail_messages.iter().any(|m| m.contains("vortix")),
+            "expected LogLevel::Fail for vortix, got: {fail_messages:?}"
+        );
+        assert!(
+            fail_messages
+                .iter()
+                .any(|m| m.contains("somo") && m.contains("No latest release")),
+            "expected LogLevel::Fail for somo bad tag '{bad_tag}', got: {fail_messages:?}"
+        );
+        assert_eq!(state.get("github_release.somo"), None);
+        assert_eq!(state.get("github_release.bat").as_deref(), Some("v0.25.0"));
+        assert!(
+            !runner
+                .recorded()
+                .iter()
+                .any(|c| c.program == "dpkg" && c.args.first().map(String::as_str) == Some("-i")),
+            "somo .deb must not be installed when tag_name is '{bad_tag}'"
+        );
+    }
+    assert_eq!(somo_deb_hits.load(Ordering::Acquire), 0);
+}
