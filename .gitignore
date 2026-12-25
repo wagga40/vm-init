@@ -48,3 +48,8 @@ dist/
 
 # Archived files kept locally but not published
 archives/
+
+# Rust build artifacts and local worktree/SDD state
+target/
+.superpowers/
+.worktrees/
