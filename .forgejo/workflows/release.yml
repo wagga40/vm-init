@@ -13,6 +13,8 @@ jobs:
   release:
     name: Validate, build, and publish Forgejo release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -101,7 +103,7 @@ jobs:
 
       - name: Publish Forgejo release and upload assets
         env:
-          FORGEJO_API_TOKEN: ${{ secrets.FORGEJO_TOKEN || secrets.GITHUB_TOKEN }}
+          FORGEJO_API_TOKEN: ${{ secrets.FORGEJO_TOKEN || secrets.GITHUB_TOKEN || github.token }}
           SERVER_URL: ${{ github.server_url }}
           REPO: ${{ github.repository }}
           TAG: ${{ steps.tag.outputs.tag }}
@@ -114,6 +116,13 @@ jobs:
           trap 'rm -f "$auth_cfg"' EXIT
           printf 'header = "Authorization: token %s"\n' "$FORGEJO_API_TOKEN" > "$auth_cfg"
 
+          repo_html_url=$(curl -fsSL -K "$auth_cfg" "${api_base}" 2>/dev/null | jq -r '.html_url // empty' || true)
+          if [[ -n "$repo_html_url" && "$repo_html_url" == *"/${REPO}" ]]; then
+            public_base="${repo_html_url%/"${REPO}"}"
+          else
+            public_base="${SERVER_URL%/}"
+          fi
+
           notes=$(
             {
               echo "## vm-init ${TAG}"
@@ -123,8 +132,8 @@ jobs:
               echo "### Install"
               echo ""
               echo '```bash'
-              echo "curl -fsSL ${SERVER_URL%/}/${REPO}/raw/branch/main/scripts/install.sh | \\"
-              echo "  sudo bash -s -- --forge-url ${SERVER_URL%/} --repo ${REPO}"
+              echo "curl -fsSL ${public_base}/${REPO}/raw/branch/main/scripts/install.sh | \\"
+              echo "  sudo bash -s -- --forge-url ${public_base} --repo ${REPO}"
               echo '```'
               echo ""
               echo "### Checksums"

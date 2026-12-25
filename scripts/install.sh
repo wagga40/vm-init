@@ -778,7 +778,7 @@ main() {
   fi
 
   local arch="" asset_name=""
-  arch="$(detect_arch)" || exit 1
+  arch="$(detect_arch "$(uname -m)")" || exit 1
   asset_name="vm-init-linux-${arch}"
 
   echo ""

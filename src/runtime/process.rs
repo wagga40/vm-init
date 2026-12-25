@@ -670,10 +670,7 @@ fn terminate_process_group(pgid: libc::pid_t, child: &mut Child, grace: Duration
             }
         }
 
-        // SAFETY: probing process group existence with signal 0 sends no signal.
-        let rc = unsafe { libc::killpg(pgid, 0) };
-        let group_gone = rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-        if leader_reaped && group_gone {
+        if leader_reaped && !process_group_has_live_members(pgid) {
             return;
         }
         if Instant::now() >= stop_at {
@@ -688,6 +685,68 @@ fn terminate_process_group(pgid: libc::pid_t, child: &mut Child, grace: Duration
         }
         thread::sleep(POLL_INTERVAL);
     }
+}
+
+fn process_group_has_live_members(pgid: libc::pid_t) -> bool {
+    // SAFETY: probing process group existence with signal 0 sends no signal.
+    let rc = unsafe { libc::killpg(pgid, 0) };
+    if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        return false;
+    }
+    procfs_pgid_has_live_members(pgid).unwrap_or(true)
+}
+
+/// Parse the process state and process group ID from a Linux `/proc/<pid>/stat` line.
+///
+/// Format: `<pid> (<comm>) <state> <ppid> <pgrp> ...` where `<comm>` may contain
+/// spaces or parentheses, so fields are parsed after the final `')'`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat_state_and_pgrp(stat: &str) -> Option<(&str, libc::pid_t)> {
+    let rparen = stat.rfind(')')?;
+    let mut fields = stat.get(rparen + 1..)?.split_ascii_whitespace();
+    let state = fields.next()?;
+    let _ppid = fields.next()?;
+    let pgrp = fields.next()?.parse::<libc::pid_t>().ok()?;
+    Some((state, pgrp))
+}
+
+/// On Linux containers whose PID 1 does not reap reparented children (e.g. CI containers
+/// running `tail -f /dev/null`), killed grandchildren remain as zombies (`Z`) in `pgid`,
+/// causing `killpg(pgid, 0)` to keep succeeding until `stop_grace` expires. Inspecting
+/// `/proc` distinguishes living descendants from unreaped zombies.
+#[cfg(target_os = "linux")]
+fn procfs_pgid_has_live_members(pgid: libc::pid_t) -> Option<bool> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    let mut saw_any_stat = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some((state, pgrp)) = parse_proc_stat_state_and_pgrp(&stat) else {
+            continue;
+        };
+        saw_any_stat = true;
+        if pgrp == pgid && !matches!(state, "Z" | "X" | "x") {
+            return Some(true);
+        }
+    }
+    if saw_any_stat {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn procfs_pgid_has_live_members(_pgid: libc::pid_t) -> Option<bool> {
+    None
 }
 
 /// Produce user-facing diagnostics and redacted tail lines matching v1 `command_problem`.
@@ -776,4 +835,23 @@ fn http_refused_re() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(r"(^|[^0-9])(403|429)([^0-9]|$)").expect("http regex must compile")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_proc_stat_state_and_pgrp;
+
+    #[test]
+    fn parse_proc_stat_handles_parens_spaces_and_zombie_state() {
+        assert_eq!(
+            parse_proc_stat_state_and_pgrp("42 (sleep) Z 1 40 40 0 -1"),
+            Some(("Z", 40))
+        );
+        assert_eq!(
+            parse_proc_stat_state_and_pgrp("99 (weird (proc) name) S 1 88 88 0 -1"),
+            Some(("S", 88))
+        );
+        assert_eq!(parse_proc_stat_state_and_pgrp("malformed"), None);
+        assert_eq!(parse_proc_stat_state_and_pgrp("99 (ok) Z 1 notanint"), None);
+    }
 }

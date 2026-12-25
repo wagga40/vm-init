@@ -52,13 +52,32 @@ fn wait_for_pid_file(path: &Path, timeout: Duration) -> libc::pid_t {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn proc_pid_is_zombie(pid: libc::pid_t) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(rparen) = stat.rfind(')') else {
+        return false;
+    };
+    matches!(
+        stat[rparen + 1..].split_ascii_whitespace().next(),
+        Some("Z" | "X" | "x")
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn proc_pid_is_zombie(_pid: libc::pid_t) -> bool {
+    false
+}
+
 fn process_alive(pid: libc::pid_t) -> bool {
     // SAFETY: `kill(pid, 0)` only probes existence without delivering a signal.
     let rc = unsafe { libc::kill(pid, 0) };
-    if rc == 0 {
-        return true;
+    if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        return false;
     }
-    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    !proc_pid_is_zombie(pid)
 }
 
 #[test]
