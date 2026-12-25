@@ -17,6 +17,7 @@ use vm_init::modules::dns::{dns_target, DnsModule};
 use vm_init::modules::fail2ban::{
     normalize_ignoreip_list, parse_fail2ban_duration, Fail2banModule,
 };
+use vm_init::modules::kernel::KernelModule;
 use vm_init::modules::recover_dns::{recover_dns, RecoverDnsArgs};
 use vm_init::modules::ufw::{
     apply_ufw_with_options, confirm_firewall, detect_ssh_connection_from_proc,
@@ -1652,4 +1653,1235 @@ fn recover_dns_fallback_option_implies_with_fallback() {
         recovery_conf,
         "[Resolve]\nDNS=9.9.9.9 1.1.1.1\nFallbackDNS=\n"
     );
+}
+
+#[test]
+fn ufw_remove_disables_firewall_respects_drift_and_firewall_pending() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    fs::create_dir_all(&layout.state_dir).expect("state dir");
+    fs::create_dir_all(tmp.path().join("etc/ufw")).expect("etc/ufw");
+    fs::create_dir_all(tmp.path().join("etc/default")).expect("etc/default");
+    fs::write(tmp.path().join("etc/default/ufw"), "IPV6=yes\n").expect("write default/ufw");
+
+    let state = StateStore::open(layout.state_file.clone());
+    let cfg_enabled = load_and_validate(
+        r#"
+ufw:
+  enabled: true
+  ipv6: true
+  defaults: {incoming: deny, outgoing: allow}
+  allow: [OpenSSH, 51820/udp]
+"#,
+    )
+    .expect("cfg enabled");
+    let cfg_disabled = load_and_validate("ufw: { enabled: false }\n").expect("cfg disabled");
+
+    // Pre-existing ufw must record managed=true, installed_package=false.
+    let active = Rc::new(RefCell::new(false));
+    let active_probe = active.clone();
+    let active_run = active.clone();
+    let has_vm_init_rule = Rc::new(RefCell::new(true));
+    let rule_probe = has_vm_init_rule.clone();
+    let rule_run = has_vm_init_rule.clone();
+    let drifted = Rc::new(RefCell::new(false));
+    let drift_probe = drifted.clone();
+
+    let sys = FakeSystem::new(&["apt-get", "ufw", "dpkg-query"])
+        .with_probe(move |prog, args| match (prog, args) {
+            ("ufw", ["app", "info", "OpenSSH"]) => ok_out("Profile: OpenSSH\n\nPort:\n  22/tcp\n"),
+            ("ufw", ["status"]) => {
+                if *active_probe.borrow() {
+                    ok_out("Status: active\n")
+                } else {
+                    ok_out("Status: inactive\n")
+                }
+            }
+            ("ufw", ["status", "verbose"]) => {
+                if !*active_probe.borrow() {
+                    ok_out("Status: inactive\n")
+                } else if *drift_probe.borrow() {
+                    ok_out(
+                        "\
+Status: active
+Default: allow (incoming), allow (outgoing), disabled (routed)
+
+To                         Action      From
+--                         ------      ----
+22/tcp (OpenSSH)           ALLOW IN    Anywhere
+9999/tcp                   ALLOW IN    Anywhere
+",
+                    )
+                } else {
+                    ok_out(
+                        "\
+Status: active
+Default: deny (incoming), allow (outgoing), disabled (routed)
+
+To                         Action      From
+--                         ------      ----
+22/tcp (OpenSSH)           ALLOW IN    Anywhere
+51820/udp                  ALLOW IN    Anywhere                   # vm-init
+22/tcp (OpenSSH) (v6)      ALLOW IN    Anywhere (v6)
+51820/udp (v6)             ALLOW IN    Anywhere (v6)              # vm-init
+",
+                    )
+                }
+            }
+            ("ufw", ["show", "added"]) => ok_out("ufw allow OpenSSH\nufw allow 51820/udp\n"),
+            ("ufw", ["status", "numbered"]) => {
+                if !*active_probe.borrow() {
+                    ok_out("Status: inactive\n")
+                } else if *rule_probe.borrow() {
+                    ok_out(
+                        "\
+Status: active
+
+     To                         Action      From
+     --                         ------      ----
+[ 1] 195.178.110.30             REJECT IN   Anywhere                   # by Fail2Ban
+[ 2] 51820/udp                  ALLOW IN    Anywhere                   # vm-init
+",
+                    )
+                } else {
+                    ok_out(
+                        "\
+Status: active
+
+     To                         Action      From
+     --                         ------      ----
+[ 1] 195.178.110.30             REJECT IN   Anywhere                   # by Fail2Ban
+",
+                    )
+                }
+            }
+            ("dpkg-query", ["-W", "-f=${Status}", "ufw"]) => ok_out("install ok installed"),
+            ("apt-get", ["-s", "remove", "ufw"]) => ok_out("Remv ufw [0.36.2]\n"),
+            ("apt-get", ["-s", "purge", "--auto-remove", "ufw"]) => ok_out("Purg ufw [0.36.2]\n"),
+            _ => ok_out(""),
+        })
+        .with_run(move |prog, args| {
+            if prog == "ufw" && args == ["--force", "enable"] {
+                *active_run.borrow_mut() = true;
+            }
+            if prog == "ufw" && args == ["--force", "disable"] {
+                *active_run.borrow_mut() = false;
+            }
+            if prog == "ufw" && args == ["--force", "delete", "2"] {
+                *rule_run.borrow_mut() = false;
+            }
+            if prog == "ufw" && args == ["--force", "reset"] {
+                *rule_run.borrow_mut() = false;
+            }
+            ok_out("")
+        });
+
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
+    {
+        let mut ctx = make_ctx(
+            &cfg_enabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = apply_ufw_with_options(
+            &mut ctx,
+            &UfwApplyOptions {
+                ssh_connection: None,
+                confirm_seconds: 90,
+                schedule_timer: false,
+                rollback_exe: None,
+            },
+        )
+        .expect("apply ufw");
+        assert_eq!(outcome, ModuleOutcome::Ok);
+    }
+    assert!(inv.ufw.managed);
+    assert!(!inv.ufw.installed_package);
+    assert!(layout
+        .state_dir
+        .join("baselines/ufw.configuration.json")
+        .is_file());
+    fs::write(layout.state_dir.join("firewall-result"), "r1 confirmed\n").expect("fw result");
+
+    // 1. firewall-pending present -> remove() returns Err.
+    let pending = layout.state_dir.join("firewall-pending");
+    fs::write(&pending, "snap\nssh\nr1\n").expect("write pending");
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let err = UfwModule
+            .remove(&mut ctx)
+            .expect_err("firewall-pending must refuse removal");
+        assert!(err.to_string().contains("confirmation"));
+    }
+    fs::remove_file(&pending).expect("rm pending");
+
+    // 2. Locally edited UFW rules -> Drift without calling ufw disable/reset.
+    *drifted.borrow_mut() = true;
+    let before_drift = sys.recorded().len();
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = UfwModule.remove(&mut ctx).expect("drifted remove");
+        assert_eq!(outcome, ModuleOutcome::Drift);
+    }
+    assert!(!sys.recorded()[before_drift..]
+        .iter()
+        .any(|c| c.program == "ufw"
+            && (c.args == ["--force", "disable"] || c.args == ["--force", "reset"])));
+    assert!(inv.ufw.managed);
+
+    // 3. Clean baseline -> deletes # vm-init rule (leaving Fail2ban rule), disables ufw,
+    // emits NoteKind::Warning, clears baseline and firewall-result, keeps pre-existing pkg.
+    *drifted.borrow_mut() = false;
+    let before_clean = sys.recorded().len();
+    let (tx, rx) = unbounded();
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            Some(&tx),
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = UfwModule.remove(&mut ctx).expect("clean remove");
+        assert_eq!(outcome, ModuleOutcome::Warned);
+        assert!(ctx
+            .notes
+            .iter()
+            .any(|n| n.kind == NoteKind::Warning && n.message.contains("UFW firewall")));
+        assert_eq!(ctx.tally.removed, 1);
+    }
+    let clean_calls = &sys.recorded()[before_clean..];
+    assert!(clean_calls
+        .iter()
+        .any(|c| c.program == "ufw" && c.args == ["--force", "delete", "2"]));
+    assert!(!clean_calls
+        .iter()
+        .any(|c| c.program == "ufw" && c.args == ["--force", "delete", "1"]));
+    assert!(clean_calls
+        .iter()
+        .any(|c| c.program == "ufw" && c.args == ["--force", "disable"]));
+    assert!(!clean_calls.iter().any(|c| c.kind == "run_apt"));
+    assert!(!inv.ufw.managed);
+    assert!(!layout
+        .state_dir
+        .join("baselines/ufw.configuration.json")
+        .exists());
+    assert!(!layout.state_dir.join("firewall-result").exists());
+    assert!(rx.try_iter().any(|e| matches!(
+        e,
+        AppEvent::Note {
+            module: Some(ModuleId::Ufw),
+            kind: NoteKind::Warning,
+            ..
+        }
+    )));
+
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert!(UfwModule.verify_absent(&mut ctx).expect("verify_absent"));
+    }
+
+    // 4. --purge with owned package calls ufw --force reset, disable, and apt-get purge.
+    inv.ufw.managed = true;
+    inv.ufw.installed_package = true;
+    *active.borrow_mut() = true;
+    *has_vm_init_rule.borrow_mut() = true;
+    let before_purge = sys.recorded().len();
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                purge: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = UfwModule.remove(&mut ctx).expect("purge remove");
+        assert_eq!(outcome, ModuleOutcome::Warned);
+    }
+    let purge_calls = &sys.recorded()[before_purge..];
+    assert!(purge_calls
+        .iter()
+        .any(|c| c.program == "ufw" && c.args == ["--force", "reset"]));
+    assert!(purge_calls
+        .iter()
+        .any(|c| c.program == "ufw" && c.args == ["--force", "disable"]));
+    assert!(purge_calls
+        .iter()
+        .any(|c| c.kind == "run_apt" && c.args == ["purge", "-y", "-q", "--auto-remove", "ufw"]));
+    assert!(!inv.ufw.managed);
+    assert!(!inv.ufw.installed_package);
+
+    // 5. verify_absent propagates probe errors instead of swallowing them.
+    let err_sys = FakeSystem::new(&["ufw"]).with_probe(|prog, args| match (prog, args) {
+        ("ufw", ["status", "verbose"]) => Err(RuntimeError::CommandFailed {
+            command: "ufw status verbose".to_string(),
+            status: 1,
+            message: "boom".to_string(),
+        }),
+        _ => ok_out(""),
+    });
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &err_sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert!(UfwModule.verify_absent(&mut ctx).is_err());
+    }
+}
+
+#[test]
+fn fail2ban_apply_remove_and_reenable_roundtrip_has_no_false_drift() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    fs::create_dir_all(tmp.path().join("usr/sbin")).expect("usr/sbin");
+
+    let cfg_enabled = load_and_validate(
+        r#"
+fail2ban:
+  enabled: true
+  bantime: 1h
+  findtime: 10m
+  maxretry: 5
+  backend: systemd
+  banaction: auto
+  ignoreip: [127.0.0.1/8, "::1"]
+  jails:
+    sshd:
+      enabled: true
+"#,
+    )
+    .expect("cfg enabled");
+    let cfg_disabled = load_and_validate("fail2ban: { enabled: false }\n").expect("cfg disabled");
+
+    let pkg_installed = Rc::new(RefCell::new(false));
+    let pkg_probe = pkg_installed.clone();
+    let pkg_apt = pkg_installed.clone();
+    let active = Rc::new(RefCell::new(false));
+    let active_status = active.clone();
+    let active_run = active.clone();
+    let active_probe = active.clone();
+    let enabled = Rc::new(RefCell::new("disabled".to_string()));
+    let enabled_probe = enabled.clone();
+    let enabled_set = enabled.clone();
+
+    let sys_absent = FakeSystem::new(&["apt-get", "systemctl", "ufw", "dpkg-query"])
+        .with_apt(move |args| {
+            if args.first() == Some(&"install") {
+                *pkg_apt.borrow_mut() = true;
+            } else if args.first() == Some(&"remove") || args.first() == Some(&"purge") {
+                *pkg_apt.borrow_mut() = false;
+            }
+            ok_out("")
+        })
+        .with_probe(move |prog, args| match (prog, args) {
+            ("systemctl", ["is-enabled", "fail2ban"]) => ok_out(&enabled_probe.borrow()),
+            ("systemctl", ["enable", "fail2ban"]) => {
+                *enabled_set.borrow_mut() = "enabled".to_string();
+                ok_out("")
+            }
+            ("systemctl", ["disable", "--now", "fail2ban"]) => {
+                *enabled_set.borrow_mut() = "disabled".to_string();
+                *active_probe.borrow_mut() = false;
+                ok_out("")
+            }
+            ("fail2ban-client", ["status", "sshd"]) => ok_out("Status for the jail: sshd\n"),
+            ("fail2ban-client", ["get", "sshd", "bantime"]) => ok_out("3600\n"),
+            ("fail2ban-client", ["get", "sshd", "findtime"]) => ok_out("600\n"),
+            ("fail2ban-client", ["get", "sshd", "maxretry"]) => ok_out("5\n"),
+            ("fail2ban-client", ["get", "sshd", "actions"]) => ok_out("ufw\n"),
+            ("fail2ban-client", ["get", "sshd", "ignoreip"]) => ok_out("|- 127.0.0.1/8\n`- ::1\n"),
+            ("fail2ban-client", ["-d"]) => ok_out("['add', 'sshd', 'systemd']\n"),
+            ("fail2ban-client", ["get", "sshd", "journalmatch"]) => {
+                ok_out("_SYSTEMD_UNIT=sshd.service\n")
+            }
+            ("dpkg-query", ["-W", "-f=${Status}", "fail2ban"]) => {
+                if *pkg_probe.borrow() {
+                    ok_out("install ok installed")
+                } else {
+                    fail_out(1, "not installed")
+                }
+            }
+            ("apt-get", ["-s", "remove", "fail2ban"]) => ok_out("Remv fail2ban [1.0]\n"),
+            _ => ok_out(""),
+        })
+        .with_status(move |prog, args| match (prog, args) {
+            ("systemctl", ["is-active", "--quiet", "fail2ban"]) => {
+                if *active_status.borrow() {
+                    0
+                } else {
+                    3
+                }
+            }
+            _ => 0,
+        })
+        .with_run(move |prog, args| {
+            if prog == "systemctl" && args == ["start", "fail2ban"] {
+                *active_run.borrow_mut() = true;
+            }
+            ok_out("")
+        });
+
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
+    let f2b = Fail2banModule;
+
+    // 1. Initial apply (fail2ban-client absent -> installed_package=true).
+    {
+        let mut ctx = make_ctx(
+            &cfg_enabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys_absent,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = f2b.apply(&mut ctx).expect("initial apply");
+        assert_eq!(outcome, ModuleOutcome::Warned); // fail2ban-client not in initial PATH
+    }
+    assert!(inv.fail2ban.managed);
+    assert!(inv.fail2ban.installed_package);
+    let local_cfg = tmp.path().join("etc/fail2ban/jail.d/vm-init.local");
+    assert!(local_cfg.is_file());
+    assert!(layout
+        .state_dir
+        .join("baselines/fail2ban.configuration.json")
+        .is_file());
+
+    // 2. Locally modified vm-init.local -> remove() reports Drift without disabling or deleting.
+    let saved_cfg = fs::read_to_string(&local_cfg).expect("read cfg");
+    fs::write(&local_cfg, "[DEFAULT]\nmaxretry = 99\n").expect("tamper");
+    let pkg_installed2 = Rc::new(RefCell::new(true));
+    let pkg_probe2 = pkg_installed2.clone();
+    let pkg_apt2 = pkg_installed2.clone();
+    let active2 = Rc::new(RefCell::new(true));
+    let active_status2 = active2.clone();
+    let active_probe2 = active2.clone();
+    let active_run2 = active2.clone();
+    let enabled2 = Rc::new(RefCell::new("enabled".to_string()));
+    let enabled_probe2 = enabled2.clone();
+    let enabled_set2 = enabled2.clone();
+
+    let sys_installed = FakeSystem::new(&[
+        "apt-get",
+        "systemctl",
+        "ufw",
+        "dpkg-query",
+        "fail2ban-client",
+    ])
+    .with_apt(move |args| {
+        if args.first() == Some(&"remove") || args.first() == Some(&"purge") {
+            *pkg_apt2.borrow_mut() = false;
+        } else if args.first() == Some(&"install") {
+            *pkg_apt2.borrow_mut() = true;
+        }
+        ok_out("")
+    })
+    .with_probe(move |prog, args| match (prog, args) {
+        ("systemctl", ["is-enabled", "fail2ban"]) => ok_out(&enabled_probe2.borrow()),
+        ("systemctl", ["enable", "fail2ban"]) => {
+            *enabled_set2.borrow_mut() = "enabled".to_string();
+            ok_out("")
+        }
+        ("systemctl", ["disable", "--now", "fail2ban"]) => {
+            *enabled_set2.borrow_mut() = "disabled".to_string();
+            *active_probe2.borrow_mut() = false;
+            ok_out("")
+        }
+        ("fail2ban-client", ["status", "sshd"]) => ok_out("Status for the jail: sshd\n"),
+        ("fail2ban-client", ["get", "sshd", "bantime"]) => ok_out("3600\n"),
+        ("fail2ban-client", ["get", "sshd", "findtime"]) => ok_out("600\n"),
+        ("fail2ban-client", ["get", "sshd", "maxretry"]) => ok_out("5\n"),
+        ("fail2ban-client", ["get", "sshd", "actions"]) => ok_out("ufw\n"),
+        ("fail2ban-client", ["get", "sshd", "ignoreip"]) => ok_out("|- 127.0.0.1/8\n`- ::1\n"),
+        ("fail2ban-client", ["-d"]) => ok_out("['add', 'sshd', 'systemd']\n"),
+        ("fail2ban-client", ["get", "sshd", "journalmatch"]) => {
+            ok_out("_SYSTEMD_UNIT=sshd.service\n")
+        }
+        ("dpkg-query", ["-W", "-f=${Status}", "fail2ban"]) => {
+            if *pkg_probe2.borrow() {
+                ok_out("install ok installed")
+            } else {
+                fail_out(1, "not installed")
+            }
+        }
+        ("apt-get", ["-s", "remove", "fail2ban"]) => ok_out("Remv fail2ban [1.0]\n"),
+        _ => ok_out(""),
+    })
+    .with_status(move |prog, args| match (prog, args) {
+        ("systemctl", ["is-active", "--quiet", "fail2ban"]) => {
+            if *active_status2.borrow() {
+                0
+            } else {
+                3
+            }
+        }
+        _ => 0,
+    })
+    .with_run(move |prog, args| {
+        if prog == "systemctl" && args == ["start", "fail2ban"] {
+            *active_run2.borrow_mut() = true;
+        }
+        ok_out("")
+    });
+
+    let before_drift = sys_installed.recorded().len();
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys_installed,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = f2b.remove(&mut ctx).expect("drifted remove");
+        assert_eq!(outcome, ModuleOutcome::Drift);
+    }
+    assert!(local_cfg.is_file());
+    assert!(!sys_installed.recorded()[before_drift..]
+        .iter()
+        .any(|c| c.program == "systemctl" && c.args == ["disable", "--now", "fail2ban"]));
+
+    // 3. Clean remove stops/disables service, deletes vm-init.local, removes fail2ban pkg, clears baseline.
+    fs::write(&local_cfg, &saved_cfg).expect("restore cfg");
+    let before_rm = sys_installed.recorded().len();
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys_installed,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = f2b.remove(&mut ctx).expect("clean remove");
+        assert_eq!(outcome, ModuleOutcome::Ok);
+    }
+    let rm_calls = &sys_installed.recorded()[before_rm..];
+    assert!(rm_calls
+        .iter()
+        .any(|c| c.program == "systemctl" && c.args == ["disable", "--now", "fail2ban"]));
+    assert!(rm_calls
+        .iter()
+        .any(|c| c.kind == "run_apt" && c.args == ["remove", "-y", "-q", "fail2ban"]));
+    assert!(!local_cfg.exists());
+    assert!(!layout
+        .state_dir
+        .join("baselines/fail2ban.configuration.json")
+        .exists());
+    assert!(!inv.fail2ban.managed);
+    assert!(!inv.fail2ban.installed_package);
+
+    // 4. verify_absent returns true.
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys_installed,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert!(f2b.verify_absent(&mut ctx).expect("verify_absent"));
+    }
+
+    // 5. Simulate Orchestrator persisting module.fail2ban.status=removed, then re-apply -> Ok (no drift).
+    state
+        .set("module.fail2ban.status", "removed")
+        .expect("set removed status");
+    {
+        let mut ctx = make_ctx(
+            &cfg_enabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys_installed,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = f2b.apply(&mut ctx).expect("re-apply fail2ban");
+        assert_eq!(outcome, ModuleOutcome::Ok);
+    }
+    assert!(local_cfg.is_file());
+    assert!(inv.fail2ban.managed);
+}
+
+#[test]
+fn kernel_remove_strips_mitigations_off_runs_update_grub_and_emits_reboot_action() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let grub_path = tmp.path().join("etc/default/grub");
+    let backup_path = tmp.path().join("etc/default/grub.vm-init.bak");
+    fs::create_dir_all(grub_path.parent().expect("etc/default")).expect("mkdir");
+    fs::write(
+        &grub_path,
+        "GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT=\"quiet splash\"\n",
+    )
+    .expect("write grub");
+
+    let cfg_enabled = load_and_validate("kernel: { enabled: true, mitigations_off: true }\n")
+        .expect("cfg enabled");
+    let cfg_disabled = load_and_validate("kernel: { enabled: false }\n").expect("cfg disabled");
+    let sys = FakeSystem::new(&["update-grub"]);
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
+    let kernel = KernelModule;
+
+    // Apply mitigations_off=true.
+    {
+        let mut ctx = make_ctx(
+            &cfg_enabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = kernel.apply(&mut ctx).expect("kernel apply");
+        assert_eq!(outcome, ModuleOutcome::NeedsAction);
+    }
+    assert!(inv.kernel.managed);
+    assert!(inv.kernel.mitigations_off_added);
+    assert!(backup_path.is_file());
+    assert!(fs::read_to_string(&grub_path)
+        .expect("grub")
+        .contains("mitigations=off"));
+
+    // Remove without --purge: strips mitigations=off, runs update-grub, emits reboot action,
+    // keeps grub.vm-init.bak, clears baseline.
+    let before_rm = sys.recorded().len();
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = kernel.remove(&mut ctx).expect("kernel remove");
+        assert_eq!(outcome, ModuleOutcome::NeedsAction);
+        assert!(ctx
+            .notes
+            .iter()
+            .any(|n| n.kind == NoteKind::Action && n.summary == "reboot required"));
+        assert_eq!(ctx.tally.removed, 1);
+    }
+    assert!(sys.recorded()[before_rm..]
+        .iter()
+        .any(|c| c.program == "update-grub"));
+    assert!(!fs::read_to_string(&grub_path)
+        .expect("grub after remove")
+        .contains("mitigations=off"));
+    assert!(backup_path.is_file(), "backup kept without --purge");
+    assert!(!layout
+        .state_dir
+        .join("baselines/kernel.mitigations_off.json")
+        .exists());
+    assert!(!inv.kernel.managed);
+    assert!(!inv.kernel.mitigations_off_added);
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert!(kernel.verify_absent(&mut ctx).expect("verify_absent"));
+    }
+
+    // Re-apply with module.kernel.status=removed (no false drift even though .bak remains),
+    // then remove with --purge to delete grub.vm-init.bak.
+    state
+        .set("module.kernel.status", "removed")
+        .expect("set removed");
+    {
+        let mut ctx = make_ctx(
+            &cfg_enabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = kernel.apply(&mut ctx).expect("kernel reapply");
+        assert_eq!(outcome, ModuleOutcome::NeedsAction);
+    }
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                purge: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = kernel.remove(&mut ctx).expect("kernel purge");
+        assert_eq!(outcome, ModuleOutcome::NeedsAction);
+    }
+    assert!(!backup_path.exists(), "backup deleted with --purge");
+    assert!(!inv.kernel.managed);
+
+    // Drift protection: baseline observed="false", user manually added mitigations=off while
+    // mitigations_off_added=true -> remove() returns Drift without stripping or running update-grub.
+    fs::write(
+        &grub_path,
+        "GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT=\"quiet splash mitigations=off\"\n",
+    )
+    .expect("write manual mitigations=off");
+    rec.accept(
+        ModuleId::Kernel,
+        "kernel.mitigations_off",
+        None,
+        "false",
+        "false",
+        false,
+    )
+    .expect("seed false baseline");
+    inv.kernel.managed = true;
+    inv.kernel.mitigations_off_added = true;
+    let before_drift = sys.recorded().len();
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            kernel.remove(&mut ctx).expect("drifted kernel remove"),
+            ModuleOutcome::Drift
+        );
+    }
+    assert!(fs::read_to_string(&grub_path)
+        .expect("grub preserved")
+        .contains("mitigations=off"));
+    assert!(!sys.recorded()[before_drift..]
+        .iter()
+        .any(|c| c.program == "update-grub"));
+    assert!(inv.kernel.managed);
+}
+
+#[test]
+fn dns_remove_restores_original_rolls_back_on_resolution_failure_and_handles_repair_dns() {
+    let cfg_enabled = load_and_validate(
+        r#"
+dns:
+  enabled: true
+  server: https://dns.google/dns-query
+  listen_address: "127.0.0.1"
+  listen_port: 5353
+  bootstrap: [8.8.8.8]
+"#,
+    )
+    .expect("cfg enabled");
+    let cfg_disabled = load_and_validate("dns: { enabled: false }\n").expect("cfg disabled");
+
+    // Case A: clean remove restores dns-original, removes /usr/local/bin/dnsproxy, verifies getent,
+    // deletes dns-original and baseline; removes owned dnsutils, never uninstalls systemd-resolved.
+    let tmp_a = tempdir().expect("tempdir a");
+    let layout_a = test_layout(tmp_a.path());
+    let state_a = StateStore::open(layout_a.state_file.clone());
+    let resolv_a = tmp_a.path().join("etc/resolv.conf");
+    fs::create_dir_all(resolv_a.parent().expect("etc")).expect("mkdir etc");
+    fs::write(&resolv_a, "nameserver 8.8.8.8\n").expect("orig resolv");
+    let dnsproxy_bin_a = tmp_a.path().join("usr/local/bin/dnsproxy");
+    fs::create_dir_all(dnsproxy_bin_a.parent().expect("bin")).expect("mkdir bin");
+    fs::write(&dnsproxy_bin_a, "fake-dnsproxy\n").expect("write dnsproxy");
+
+    let active_proxy_a = Rc::new(RefCell::new(false));
+    let proxy_probe_a = active_proxy_a.clone();
+    let proxy_restart_a = active_proxy_a.clone();
+    let proxy_stop_a = active_proxy_a.clone();
+    let getent_ok_a = Rc::new(RefCell::new(true));
+    let getent_probe_a = getent_ok_a.clone();
+
+    let sys_a = FakeSystem::new(&[
+        "dnsproxy",
+        "dpkg",
+        "dpkg-query",
+        "apt-get",
+        "systemctl",
+        "getent",
+        "ss",
+        "dig",
+        "resolvectl",
+        "ip",
+    ])
+    .with_probe(move |prog, args| match (prog, args) {
+        ("systemctl", ["is-enabled", "dnsproxy" | "vm-init-dns-pin" | "systemd-resolved"]) => {
+            ok_out("enabled\n")
+        }
+        ("systemctl", ["is-enabled", "--quiet", _]) => ok_out(""),
+        ("systemctl", ["is-active", "--quiet", "dnsproxy"]) => {
+            if *proxy_probe_a.borrow() {
+                ok_out("")
+            } else {
+                fail_out(3, "inactive")
+            }
+        }
+        ("systemctl", ["is-active", "--quiet", "systemd-resolved"]) => ok_out(""),
+        ("systemctl", ["is-active", "--quiet", "vm-init-dns-pin"]) => fail_out(3, "inactive"),
+        ("systemctl", ["restart", "dnsproxy"]) => {
+            *proxy_restart_a.borrow_mut() = true;
+            ok_out("")
+        }
+        ("systemctl", ["stop", "dnsproxy", "vm-init-dns-pin"])
+        | ("systemctl", ["disable", "--now", "dnsproxy", "vm-init-dns-pin"])
+        | ("systemctl", ["stop", "dnsproxy"]) => {
+            *proxy_stop_a.borrow_mut() = false;
+            ok_out("")
+        }
+        ("systemctl", ["show", "dnsproxy", "--property=ExecStart", "--value"]) => ok_out(
+            "{ path=/usr/local/bin/dnsproxy ; argv[]=/usr/local/bin/dnsproxy --upstream=https://dns.google/dns-query --listen=127.0.0.1 --port=5353 --bootstrap 8.8.8.8 --cache --upstream-mode=parallel ; }\n",
+        ),
+        ("systemctl", ["list-unit-files", "systemd-resolved.service"]) => {
+            ok_out("systemd-resolved.service enabled\n")
+        }
+        ("systemctl", ["cat", "systemd-resolved.service"]) => ok_out("[Unit]\n"),
+        ("ss", ["-lunH", "sport = :5353"]) => ok_out("UNCONN 0 0 127.0.0.1:5353 0.0.0.0:*\n"),
+        ("resolvectl", ["dns"]) => ok_out("Global: 127.0.0.1:5353\nLink 2 (eth0): 127.0.0.1:5353\n"),
+        ("resolvectl", ["domain"]) => ok_out("Global:\nLink 2 (eth0): ~.\n"),
+        ("resolvectl", ["default-route"]) => ok_out("Link 2 (eth0): yes\n"),
+        ("ip", ["-4", "route", "show", "default"]) => ok_out("default via 192.0.2.1 dev eth0\n"),
+        ("ip", ["-6", "route", "show", "default"]) => ok_out(""),
+        ("getent", ["hosts", "example.com"]) => {
+            if *getent_probe_a.borrow() {
+                ok_out("93.184.216.34 example.com\n")
+            } else {
+                fail_out(2, "resolution failed")
+            }
+        }
+        ("dig", _) => ok_out("93.184.216.34\n"),
+        ("dpkg-query", ["-W", "-f=${Status}", "dnsutils"]) => ok_out("install ok installed"),
+        ("apt-get", ["-s", "remove", "dnsutils"]) => ok_out("Remv dnsutils [1:9.18]\n"),
+        _ => ok_out(""),
+    });
+
+    let mut rec_a = Reconciler::new(layout_a.state_dir.clone(), ReconcileOptions::default());
+    let mut inv_a = Inventory::default();
+    {
+        let mut ctx = make_ctx(
+            &cfg_enabled,
+            &layout_a,
+            &state_a,
+            &mut rec_a,
+            &mut inv_a,
+            &sys_a,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp_a.path().to_path_buf()),
+        );
+        assert_eq!(
+            DnsModule.apply(&mut ctx).expect("dns apply"),
+            ModuleOutcome::Ok
+        );
+    }
+    inv_a.dns.installed_dnsproxy = true;
+    inv_a.dns.installed_dnsutils = true;
+    inv_a.dns.installed_systemd_resolved = true;
+
+    // Case B: getent hosts fails during remove -> rolls back transaction snapshot and keeps managed=true.
+    *getent_ok_a.borrow_mut() = false;
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout_a,
+            &state_a,
+            &mut rec_a,
+            &mut inv_a,
+            &sys_a,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp_a.path().to_path_buf()),
+        );
+        assert!(DnsModule.remove(&mut ctx).is_err());
+    }
+    assert!(inv_a.dns.managed, "managed must stay true after rollback");
+    assert!(layout_a.state_dir.join("dns-original").is_dir());
+    assert!(layout_a
+        .state_dir
+        .join("baselines/dns.configuration.json")
+        .is_file());
+    assert!(tmp_a
+        .path()
+        .join("etc/systemd/system/dnsproxy.service")
+        .is_file());
+    assert!(dnsproxy_bin_a.is_file());
+
+    // Now Case A succeeds when getent works!
+    *getent_ok_a.borrow_mut() = true;
+    *active_proxy_a.borrow_mut() = true;
+    let before_rm_a = sys_a.recorded().len();
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout_a,
+            &state_a,
+            &mut rec_a,
+            &mut inv_a,
+            &sys_a,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp_a.path().to_path_buf()),
+        );
+        assert_eq!(
+            DnsModule.remove(&mut ctx).expect("clean dns remove"),
+            ModuleOutcome::Ok
+        );
+    }
+    let rm_calls_a = &sys_a.recorded()[before_rm_a..];
+    assert_eq!(
+        fs::read_to_string(&resolv_a).expect("restored resolv"),
+        "nameserver 8.8.8.8\n"
+    );
+    assert!(!dnsproxy_bin_a.exists());
+    assert!(!layout_a.state_dir.join("dns-original").exists());
+    assert!(!layout_a
+        .state_dir
+        .join("baselines/dns.configuration.json")
+        .exists());
+    assert!(rm_calls_a
+        .iter()
+        .any(|c| c.kind == "run_apt" && c.args == ["remove", "-y", "-q", "dnsutils"]));
+    assert!(!rm_calls_a
+        .iter()
+        .any(|c| c.kind == "run_apt" && c.args.iter().any(|a| a == "systemd-resolved")));
+    assert!(!inv_a.dns.managed);
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout_a,
+            &state_a,
+            &mut rec_a,
+            &mut inv_a,
+            &sys_a,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp_a.path().to_path_buf()),
+        );
+        assert!(DnsModule.verify_absent(&mut ctx).expect("verify_absent"));
+    }
+
+    // Case C1: repair dns --with-fallback creates 00-recovery-dns.conf, cleans baseline/pending,
+    // dns-original, owned <system_root>/usr/local/bin/dnsproxy, and updates inventory.json.
+    let tmp_c = tempdir().expect("tempdir c");
+    let state_c = tmp_c.path().join("state");
+    let root_c = tmp_c.path().join("root");
+    fs::create_dir_all(state_c.join("baselines")).expect("mkdir baselines");
+    fs::create_dir_all(state_c.join("dns-original")).expect("mkdir orig");
+    fs::write(state_c.join("baselines/dns.configuration.json"), "{}\n").expect("baseline");
+    fs::write(
+        state_c.join("baselines/dns.configuration.json.pending"),
+        "{}\n",
+    )
+    .expect("pending");
+    let dnsproxy_c = root_c.join("usr/local/bin/dnsproxy");
+    fs::create_dir_all(dnsproxy_c.parent().expect("bin")).expect("mkdir bin");
+    fs::write(&dnsproxy_c, "bin\n").expect("write dnsproxy");
+    let mut inv_c = Inventory::default();
+    inv_c.dns.managed = true;
+    inv_c.dns.installed_dnsproxy = true;
+    inv_c.save(&state_c).expect("save inv_c");
+
+    let sys_c = FakeSystem::new(&["systemctl", "getent", "resolvectl", "ip"]).with_probe(
+        |prog, args| match (prog, args) {
+            ("ip", ["-o", "link", "show"]) => ok_out("1: lo: <LOOPBACK>\n2: eth0: <BROADCAST>\n"),
+            _ => ok_out(""),
+        },
+    );
+    recover_dns(
+        &state_c,
+        &sys_c,
+        &RecoverDnsArgs {
+            iface: None,
+            with_fallback: true,
+            fallback: Some("1.1.1.1 9.9.9.9".to_string()),
+        },
+        Some(&root_c),
+        None,
+    )
+    .expect("recover_dns fallback");
+    assert!(root_c
+        .join("etc/systemd/resolved.conf.d/00-recovery-dns.conf")
+        .is_file());
+    assert!(!state_c.join("baselines/dns.configuration.json").exists());
+    assert!(!state_c
+        .join("baselines/dns.configuration.json.pending")
+        .exists());
+    assert!(!state_c.join("dns-original").exists());
+    assert!(!dnsproxy_c.exists());
+    let reloaded_c = Inventory::load_or_bootstrap(
+        &state_c,
+        &StateStore::open(state_c.join("state")),
+        None,
+        &[],
+        Some(&root_c),
+    )
+    .expect("reload inv_c");
+    assert!(!reloaded_c.dns.managed);
+    assert!(reloaded_c.dns.recovered);
+    assert!(!reloaded_c.dns.installed_dnsproxy);
+
+    // Case C2: legacy v2.0.x host with 00-recovery-dns.conf + stale baseline + dns-original + dnsproxy ->
+    // DnsModule::remove cleans up without drift and preserves 00-recovery-dns.conf.
+    let tmp_l = tempdir().expect("tempdir legacy");
+    let layout_l = test_layout(tmp_l.path());
+    let state_l = StateStore::open(layout_l.state_file.clone());
+    let recovery_l = tmp_l
+        .path()
+        .join("etc/systemd/resolved.conf.d/00-recovery-dns.conf");
+    fs::create_dir_all(recovery_l.parent().expect("dir")).expect("mkdir");
+    fs::write(&recovery_l, "[Resolve]\nDNS=1.1.1.1\nFallbackDNS=\n").expect("write recovery");
+    fs::create_dir_all(layout_l.state_dir.join("baselines")).expect("mkdir baselines");
+    fs::create_dir_all(layout_l.state_dir.join("dns-original")).expect("mkdir orig");
+    fs::write(
+        layout_l.state_dir.join("baselines/dns.configuration.json"),
+        "{\"schema_version\":1,\"desired\":\"stale\",\"observed\":\"stale\",\"run_id\":\"v2\"}\n",
+    )
+    .expect("stale baseline");
+    let dnsproxy_l = tmp_l.path().join("usr/local/bin/dnsproxy");
+    fs::create_dir_all(dnsproxy_l.parent().expect("bin")).expect("mkdir bin");
+    fs::write(&dnsproxy_l, "old-dnsproxy\n").expect("write old dnsproxy");
+
+    let mut rec_l = Reconciler::new(layout_l.state_dir.clone(), ReconcileOptions::default());
+    let mut inv_l = Inventory::default();
+    inv_l.dns.managed = true;
+    inv_l.dns.installed_dnsproxy = true;
+    let sys_l = FakeSystem::new(&["systemctl", "getent"]);
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout_l,
+            &state_l,
+            &mut rec_l,
+            &mut inv_l,
+            &sys_l,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp_l.path().to_path_buf()),
+        );
+        DnsModule
+            .inspect_remove(&mut ctx)
+            .expect("inspect_remove legacy");
+        assert_eq!(
+            DnsModule.remove(&mut ctx).expect("remove legacy"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(
+        recovery_l.is_file(),
+        "00-recovery-dns.conf must be preserved"
+    );
+    assert!(!dnsproxy_l.exists());
+    assert!(!layout_l.state_dir.join("dns-original").exists());
+    assert!(!layout_l
+        .state_dir
+        .join("baselines/dns.configuration.json")
+        .exists());
+    assert!(!inv_l.dns.managed);
+    assert!(inv_l.dns.recovered);
+    assert!(!inv_l.dns.installed_dnsproxy);
+    assert!(!sys_l
+        .recorded()
+        .iter()
+        .any(|c| c.program == "systemctl" && c.args == ["daemon-reload"]));
+
+    // Case C3: recover_dns fast path (dns-original) cleans baseline, pending, dns-original,
+    // owned <system_root>/usr/local/bin/dnsproxy, and inventory.json.
+    let tmp_f = tempdir().expect("tempdir fast");
+    let state_f = tmp_f.path().join("state");
+    let root_f = tmp_f.path().join("root");
+    let orig_f = state_f.join("dns-original");
+    fs::create_dir_all(state_f.join("baselines")).expect("mkdir baselines");
+    fs::create_dir_all(&orig_f).expect("mkdir orig");
+    fs::write(orig_f.join("paths"), "").expect("paths");
+    fs::write(orig_f.join("services"), "").expect("services");
+    fs::write(orig_f.join("links"), "").expect("links");
+    fs::write(state_f.join("baselines/dns.configuration.json"), "{}\n").expect("baseline");
+    fs::write(
+        state_f.join("baselines/dns.configuration.json.pending"),
+        "{}\n",
+    )
+    .expect("pending");
+    let dnsproxy_f = root_f.join("usr/local/bin/dnsproxy");
+    fs::create_dir_all(dnsproxy_f.parent().expect("bin")).expect("mkdir bin");
+    fs::write(&dnsproxy_f, "bin\n").expect("write dnsproxy");
+    let mut inv_f = Inventory::default();
+    inv_f.dns.managed = true;
+    inv_f.dns.installed_dnsproxy = true;
+    inv_f.save(&state_f).expect("save inv_f");
+
+    let sys_f = FakeSystem::new(&["systemctl", "getent"]);
+    recover_dns(
+        &state_f,
+        &sys_f,
+        &RecoverDnsArgs::default(),
+        Some(&root_f),
+        None,
+    )
+    .expect("recover_dns fast path");
+    assert!(!state_f.join("baselines/dns.configuration.json").exists());
+    assert!(!state_f
+        .join("baselines/dns.configuration.json.pending")
+        .exists());
+    assert!(!orig_f.exists());
+    assert!(!dnsproxy_f.exists());
+    let reloaded_f = Inventory::load_or_bootstrap(
+        &state_f,
+        &StateStore::open(state_f.join("state")),
+        None,
+        &[],
+        Some(&root_f),
+    )
+    .expect("reload inv_f");
+    assert!(!reloaded_f.dns.managed);
+    assert!(reloaded_f.dns.recovered);
+    assert!(!reloaded_f.dns.installed_dnsproxy);
+
+    // Case C4: legacy host without inventory.json removes <system_root>/usr/local/bin/dnsproxy
+    // and marks module.dns.status=removed in state.
+    let tmp_n = tempdir().expect("tempdir noinv");
+    let state_n = tmp_n.path().join("state");
+    let root_n = tmp_n.path().join("root");
+    let orig_n = state_n.join("dns-original");
+    fs::create_dir_all(&orig_n).expect("mkdir orig");
+    fs::write(orig_n.join("paths"), "").expect("paths");
+    fs::write(orig_n.join("services"), "").expect("services");
+    fs::write(orig_n.join("links"), "").expect("links");
+    let store_n = StateStore::open(state_n.join("state"));
+    store_n.set("module.dns.status", "ok").expect("set status");
+    let dnsproxy_n = root_n.join("usr/local/bin/dnsproxy");
+    fs::create_dir_all(dnsproxy_n.parent().expect("bin")).expect("mkdir bin");
+    fs::write(&dnsproxy_n, "legacy-bin\n").expect("write legacy dnsproxy");
+
+    recover_dns(
+        &state_n,
+        &sys_f,
+        &RecoverDnsArgs::default(),
+        Some(&root_n),
+        None,
+    )
+    .expect("recover_dns legacy no inventory");
+    assert!(!dnsproxy_n.exists());
+    assert_eq!(store_n.get("module.dns.status").as_deref(), Some("removed"));
 }

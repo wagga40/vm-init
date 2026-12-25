@@ -8,15 +8,17 @@ use crossbeam_channel::Sender;
 
 use crate::config::ModuleId;
 use crate::events::{AppEvent, LogLevel};
+use crate::inventory::Inventory;
 use crate::layout::write_atomic_file;
 use crate::modules::dns::{dns_restore_state, replace_symlink};
 use crate::modules::ModuleError;
 use crate::runtime::CommandRunner;
+use crate::state::StateStore;
 
 const DEFAULT_FALLBACK_DNS: &str = "1.1.1.1 9.9.9.9";
 const STUB_RESOLV_TARGET: &str = "/run/systemd/resolve/stub-resolv.conf";
 
-const MANAGED_DNS_FILES: [&str; 5] = [
+pub(crate) const MANAGED_DNS_FILES: [&str; 5] = [
     "/etc/systemd/system/dnsproxy.service",
     "/etc/systemd/system/vm-init-dns-pin.service",
     "/etc/systemd/system/systemd-resolved.service.d/10-vm-init-dnsproxy.conf",
@@ -63,6 +65,7 @@ pub fn recover_dns(
                 .probe("getent", &["hosts", "example.com"])
                 .is_ok_and(|o| o.success())
         {
+            cleanup_after_recovery(state_dir, system_root, events)?;
             emit_log(events, LogLevel::Ok, "DNS recovery complete.");
             emit_log(
                 events,
@@ -177,6 +180,7 @@ pub fn recover_dns(
         .into());
     }
 
+    cleanup_after_recovery(state_dir, system_root, events)?;
     emit_log(events, LogLevel::Ok, "DNS recovery complete.");
     emit_log(
         events,
@@ -184,6 +188,107 @@ pub fn recover_dns(
         "Set dns.enabled: false before applying this configuration again.",
     );
     Ok(())
+}
+
+fn cleanup_after_recovery(
+    state_dir: &Path,
+    system_root: Option<&Path>,
+    events: Option<&Sender<AppEvent>>,
+) -> Result<()> {
+    let baselines_dir = state_dir.join("baselines");
+    for file in [
+        baselines_dir.join("dns.configuration.json"),
+        baselines_dir.join("dns.configuration.json.pending"),
+    ] {
+        remove_file_if_exists(&file)?;
+    }
+
+    let orig_snapshot = state_dir.join("dns-original");
+    match fs::remove_dir_all(&orig_snapshot) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(ModuleError::Io {
+                path: orig_snapshot,
+                source,
+            }
+            .into());
+        }
+    }
+
+    let dnsproxy_path = root_join(system_root, "/usr/local/bin/dnsproxy");
+    let inv_path = Inventory::path(state_dir);
+    match fs::read_to_string(&inv_path) {
+        Ok(raw) => match serde_json::from_str::<Inventory>(&raw) {
+            Ok(mut inv) if inv.schema_version == crate::inventory::INVENTORY_SCHEMA_VERSION => {
+                if inv.dns.installed_dnsproxy {
+                    remove_file_if_exists(&dnsproxy_path)?;
+                }
+                inv.dns.managed = false;
+                inv.dns.recovered = true;
+                inv.dns.installed_dnsproxy = false;
+                inv.save(state_dir).map_err(|err| {
+                    ModuleError::VerificationFailed(format!("Failed to update inventory: {err}"))
+                })?;
+            }
+            Ok(inv) => {
+                emit_log(
+                    events,
+                    LogLevel::Warn,
+                    &format!(
+                        "Unsupported inventory schema_version {}; leaving {} untouched",
+                        inv.schema_version,
+                        dnsproxy_path.display()
+                    ),
+                );
+            }
+            Err(err) => {
+                emit_log(
+                    events,
+                    LogLevel::Warn,
+                    &format!(
+                        "Could not parse inventory.json ({err}); leaving {} untouched",
+                        dnsproxy_path.display()
+                    ),
+                );
+            }
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            // Legacy v2.0.x host without inventory.json: remove dnsproxy if present.
+            remove_file_if_exists(&dnsproxy_path)?;
+        }
+        Err(err) => {
+            emit_log(
+                events,
+                LogLevel::Warn,
+                &format!(
+                    "Could not read inventory.json ({err}); leaving {} untouched",
+                    dnsproxy_path.display()
+                ),
+            );
+        }
+    }
+
+    let state_path = state_dir.join("state");
+    if state_path.is_file() {
+        let state = StateStore::open(state_path);
+        if state.get("module.dns.status").is_some() {
+            let _ = state.set("module.dns.status", "removed");
+        }
+    }
+    Ok(())
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(ModuleError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+        .into()),
+    }
 }
 
 fn parse_fallback_ips(raw: &str) -> Result<Vec<IpAddr>> {
@@ -205,7 +310,7 @@ fn parse_fallback_ips(raw: &str) -> Result<Vec<IpAddr>> {
     Ok(ips)
 }
 
-fn parse_non_loopback_links(output: &str) -> Vec<String> {
+pub(crate) fn parse_non_loopback_links(output: &str) -> Vec<String> {
     let mut links = Vec::new();
     for line in output.lines() {
         let Some(after_idx) = line.split(": ").nth(1) else {

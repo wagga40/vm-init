@@ -17,6 +17,7 @@ use crate::config::ModuleId;
 use crate::events::{AppEvent, LogLevel, NoteKind};
 use crate::layout::write_atomic_file;
 use crate::modules::{
+    apt_is_installed, apt_remove_packages, is_pkg_protected, protected_apt_packages,
     require_commands, restore_paths, snapshot_paths, Module, ModuleCtx, ModuleError, ModuleOutcome,
 };
 use crate::reconcile::{ReconcileAction, ResourceState};
@@ -91,6 +92,173 @@ impl Module for UfwModule {
         let ssh_conn = detect_ssh_connection();
         let rules = ufw_effective_rules(&ctx.config.ufw.allow, ssh_conn.as_deref(), false);
         verify_ufw_internal(ctx, &rules, false)
+    }
+
+    fn inspect_remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<()> {
+        let _ = inspect_ufw_remove(ctx)?;
+        Ok(())
+    }
+
+    fn plan_remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
+        let mut lines = Vec::new();
+        if ctx.runner.is_installed("ufw") {
+            if ctx.flags.purge {
+                lines.push("- Purge UFW firewall (reset rules and disable)".to_string());
+            } else {
+                lines.push("- Remove # vm-init UFW rules and disable firewall".to_string());
+            }
+        }
+        if ctx.inventory.ufw.installed_package {
+            let protected = protected_apt_packages(ctx.config);
+            if is_pkg_protected("ufw", &protected) {
+                lines.push(
+                    "Would keep protected package ufw (required by system or enabled module)"
+                        .to_string(),
+                );
+            } else {
+                let verb = if ctx.flags.purge { "Purge" } else { "Remove" };
+                lines.push(format!("- {verb} package: ufw"));
+            }
+        }
+        lines.push(
+            "Warning: disabling UFW removes firewall filtering for incoming connections"
+                .to_string(),
+        );
+        Ok(lines)
+    }
+
+    fn remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome> {
+        let note_start = ctx.notes.len();
+        let state_dir = ctx.layout.state_dir.clone();
+        ensure_state_dir(&state_dir)?;
+        let _fw_lock = acquire_firewall_lock(&state_dir)?;
+
+        let pending_path = state_dir.join("firewall-pending");
+        if pending_path.is_file() {
+            ctx.emit_log(
+                Some(ModuleId::Ufw),
+                LogLevel::Fail,
+                "A firewall change is waiting for confirmation. Use a new SSH session to confirm it, or wait for rollback.",
+            );
+            return Err(ModuleError::VerificationFailed(
+                "A firewall change is waiting for confirmation.".to_string(),
+            )
+            .into());
+        }
+
+        let (action, _desired, _observed) = inspect_ufw_remove(ctx)?;
+        if action == ReconcileAction::Drift {
+            return Ok(ModuleOutcome::Drift);
+        }
+
+        let mut disabled_firewall = false;
+        if ctx.runner.is_installed("ufw") && (action == ReconcileAction::Apply || ctx.flags.purge) {
+            if ctx.flags.purge {
+                run_ufw_quiet(ctx.runner, &["--force", "reset"])?;
+            } else {
+                let numbered = ctx.runner.probe("ufw", &["status", "numbered"])?;
+                if !numbered.success() {
+                    return Err(ModuleError::CommandFailed {
+                        command: "ufw status numbered".to_string(),
+                        message: numbered.stderr.trim().to_string(),
+                    }
+                    .into());
+                }
+                for number in ufw_stale_rule_numbers(&[], &numbered.stdout, ctx.runner) {
+                    let num_str = number.to_string();
+                    run_ufw_quiet(ctx.runner, &["--force", "delete", &num_str])?;
+                }
+            }
+            run_ufw_quiet(ctx.runner, &["--force", "disable"])?;
+            disabled_firewall = true;
+        }
+
+        let mut removed_pkg = false;
+        if ctx.inventory.ufw.installed_package {
+            let protected = protected_apt_packages(ctx.config);
+            let report = apt_remove_packages(ctx, ModuleId::Ufw, &["ufw".to_string()], &protected)?;
+            removed_pkg = !report.removed.is_empty();
+            ctx.inventory.ufw.installed_package =
+                !report.protected_blocked.is_empty() || !report.cascade_blocked.is_empty();
+        }
+
+        ctx.reconciler.remove_baseline(UFW_KEY)?;
+        remove_if_exists(&state_dir.join("firewall-result"))?;
+        ctx.inventory.ufw.managed = ctx.inventory.ufw.installed_package;
+
+        if disabled_firewall {
+            ctx.add_note(
+                NoteKind::Warning,
+                ModuleId::Ufw,
+                "firewall disabled",
+                "UFW firewall has been disabled; incoming connections are no longer filtered by UFW.",
+            );
+            if !removed_pkg {
+                ctx.record_removed(ModuleId::Ufw, "ufw", Some("disabled"));
+            }
+        }
+
+        Ok(ctx.outcome_since(ModuleId::Ufw, note_start))
+    }
+
+    fn verify_absent(&self, ctx: &mut ModuleCtx<'_>) -> Result<bool> {
+        let mut ok = true;
+        if ctx.runner.is_installed("ufw") {
+            let status = ctx.runner.probe("ufw", &["status", "verbose"])?;
+            if !status.success() {
+                return Err(ModuleError::CommandFailed {
+                    command: "ufw status verbose".to_string(),
+                    message: status.stderr.trim().to_string(),
+                }
+                .into());
+            }
+            if is_ufw_active_text(&status.stdout) {
+                ctx.emit_log(
+                    Some(ModuleId::Ufw),
+                    LogLevel::Fail,
+                    "UFW firewall is still active",
+                );
+                ok = false;
+            }
+            let numbered = ctx.runner.probe("ufw", &["status", "numbered"])?;
+            if !numbered.success() {
+                return Err(ModuleError::CommandFailed {
+                    command: "ufw status numbered".to_string(),
+                    message: numbered.stderr.trim().to_string(),
+                }
+                .into());
+            }
+            if !ufw_stale_rule_numbers(&[], &numbered.stdout, ctx.runner).is_empty() {
+                ctx.emit_log(
+                    Some(ModuleId::Ufw),
+                    LogLevel::Fail,
+                    "vm-init firewall rules still remain",
+                );
+                ok = false;
+            }
+        }
+        if ctx.inventory.ufw.installed_package {
+            let protected = protected_apt_packages(ctx.config);
+            if !is_pkg_protected("ufw", &protected)
+                && ctx.runner.is_installed("dpkg-query")
+                && apt_is_installed(ctx.runner, "ufw")?
+            {
+                ctx.emit_log(
+                    Some(ModuleId::Ufw),
+                    LogLevel::Fail,
+                    "ufw package is still installed",
+                );
+                ok = false;
+            }
+        }
+        if ok {
+            ctx.emit_log(
+                Some(ModuleId::Ufw),
+                LogLevel::Ok,
+                "UFW firewall disabled and vm-init rules absent",
+            );
+        }
+        Ok(ok)
     }
 }
 
@@ -453,10 +621,148 @@ fn inspect_ufw(
         .probe("ufw", &["show", "added"])
         .map(|o| o.stdout.contains("vm-init"))
         .unwrap_or(false);
-    let legacy = ctx.is_legacy(ModuleId::Ufw) || legacy_added;
+    let legacy = module_is_legacy(ctx, ModuleId::Ufw) || legacy_added;
     let action =
         ctx.reconciler
             .decide(ModuleId::Ufw, UFW_KEY, None, &desired, &observed, legacy)?;
+    Ok((action, desired, observed))
+}
+
+fn module_is_legacy(ctx: &ModuleCtx<'_>, id: ModuleId) -> bool {
+    ctx.state
+        .get(&format!("module.{}.status", id.as_str()))
+        .is_some_and(|status| status != "skipped" && status != "removed")
+}
+
+fn ufw_config_matches_outputs(
+    ctx: &ModuleCtx<'_>,
+    candidate_json: &str,
+    status_stdout: &str,
+    numbered_stdout: &str,
+) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(candidate_json) else {
+        return false;
+    };
+    let Some(ufw) = value.get("ufw") else {
+        return false;
+    };
+    let incoming = ufw
+        .get("defaults")
+        .and_then(|d| d.get("incoming"))
+        .and_then(Value::as_str)
+        .unwrap_or("deny");
+    let outgoing = ufw
+        .get("defaults")
+        .and_then(|d| d.get("outgoing"))
+        .and_then(Value::as_str)
+        .unwrap_or("allow");
+    let ipv6 = ufw.get("ipv6").and_then(Value::as_bool).unwrap_or(true);
+    let rules: Vec<String> = ufw
+        .get("allow")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if !is_ufw_active_text(status_stdout) {
+        return false;
+    }
+    let expected_default = format!("Default: {incoming} (incoming), {outgoing} (outgoing)");
+    if !status_stdout.contains(&expected_default) {
+        return false;
+    }
+    let actual_ipv6 =
+        read_ufw_ipv6_setting(&ctx.system_path("/etc/default/ufw")).unwrap_or_default();
+    if (ipv6 && actual_ipv6 != "yes") || (!ipv6 && actual_ipv6 != "no") {
+        return false;
+    }
+    for rule in &rules {
+        if !ufw_rule_present(rule, status_stdout, 4, ctx.runner) {
+            return false;
+        }
+        if ipv6 && !ufw_rule_present(rule, status_stdout, 6, ctx.runner) {
+            return false;
+        }
+    }
+    ufw_stale_rule_numbers(&rules, numbered_stdout, ctx.runner).is_empty()
+}
+
+fn inspect_ufw_remove(ctx: &mut ModuleCtx<'_>) -> Result<(ReconcileAction, &'static str, String)> {
+    let desired = "absent";
+    let saved = ctx.reconciler.load_baseline(UFW_KEY)?;
+    let needs_pkg_remove = if ctx.inventory.ufw.installed_package {
+        let protected = protected_apt_packages(ctx.config);
+        !is_pkg_protected("ufw", &protected)
+            && ctx.runner.is_installed("dpkg-query")
+            && apt_is_installed(ctx.runner, "ufw")?
+    } else {
+        false
+    };
+
+    let observed = if !ctx.runner.is_installed("ufw") {
+        if needs_pkg_remove {
+            saved
+                .as_ref()
+                .map_or_else(|| "present".to_string(), |b| b.observed.clone())
+        } else {
+            "absent".to_string()
+        }
+    } else {
+        let status_out = ctx.runner.probe("ufw", &["status", "verbose"])?;
+        if !status_out.success() {
+            return Err(ModuleError::CommandFailed {
+                command: "ufw status verbose".to_string(),
+                message: status_out.stderr.trim().to_string(),
+            }
+            .into());
+        }
+        let numbered_out = ctx.runner.probe("ufw", &["status", "numbered"])?;
+        if !numbered_out.success() {
+            return Err(ModuleError::CommandFailed {
+                command: "ufw status numbered".to_string(),
+                message: numbered_out.stderr.trim().to_string(),
+            }
+            .into());
+        }
+        if is_ufw_active_text(&status_out.stdout) {
+            if let Some(ref baseline) = saved {
+                if ufw_config_matches_outputs(
+                    ctx,
+                    &baseline.desired,
+                    &status_out.stdout,
+                    &numbered_out.stdout,
+                ) {
+                    baseline.observed.clone()
+                } else {
+                    let ipv6 = read_ufw_ipv6_setting(&ctx.system_path("/etc/default/ufw"))
+                        .unwrap_or_default();
+                    format!("{}\nIPV6={ipv6}", status_out.stdout)
+                }
+            } else {
+                let ipv6 =
+                    read_ufw_ipv6_setting(&ctx.system_path("/etc/default/ufw")).unwrap_or_default();
+                format!("{}\nIPV6={ipv6}", status_out.stdout)
+            }
+        } else {
+            let has_rules =
+                !ufw_stale_rule_numbers(&[], &numbered_out.stdout, ctx.runner).is_empty();
+            if has_rules || needs_pkg_remove || ctx.flags.purge {
+                saved
+                    .as_ref()
+                    .map_or_else(|| "present".to_string(), |b| b.observed.clone())
+            } else {
+                "absent".to_string()
+            }
+        }
+    };
+
+    let action = ctx
+        .reconciler
+        .decide(ModuleId::Ufw, UFW_KEY, None, desired, &observed, false)?;
     Ok((action, desired, observed))
 }
 
@@ -640,7 +946,8 @@ pub fn apply_ufw_with_options(
         .into());
     }
 
-    if !ctx.runner.is_installed("ufw") {
+    let was_installed = ctx.runner.is_installed("ufw");
+    if !was_installed {
         let upd = ctx.runner.run_apt(&["update", "-q"])?;
         if !upd.success() {
             return Err(ModuleError::CommandFailed {
@@ -657,6 +964,7 @@ pub fn apply_ufw_with_options(
             }
             .into());
         }
+        ctx.inventory.ufw.installed_package = true;
     }
 
     let (action, desired, observed) = inspect_ufw(ctx, opts.ssh_connection)?;
@@ -666,6 +974,8 @@ pub fn apply_ufw_with_options(
     if action == ReconcileAction::Unchanged {
         ctx.reconciler
             .accept(ModuleId::Ufw, UFW_KEY, None, &desired, &observed, false)?;
+        ctx.inventory.ufw.managed = true;
+        ctx.inventory.ufw.installed_package |= !was_installed;
         ctx.emit_log(
             Some(ModuleId::Ufw),
             LogLevel::Ok,
@@ -899,6 +1209,9 @@ pub fn apply_ufw_with_options(
     } else if !pending_path.is_file() {
         let _ = fs::remove_dir_all(&snapshot_dir);
     }
+
+    ctx.inventory.ufw.managed = true;
+    ctx.inventory.ufw.installed_package |= !was_installed;
 
     Ok(ctx.outcome_since(ModuleId::Ufw, note_start))
 }

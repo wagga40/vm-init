@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -10,7 +11,10 @@ use serde_json::{Map, Value};
 use crate::config::ModuleId;
 use crate::events::LogLevel;
 use crate::layout::write_atomic_file;
-use crate::modules::{require_commands, sha256_hex, Module, ModuleCtx, ModuleError, ModuleOutcome};
+use crate::modules::{
+    apt_is_installed, apt_remove_packages, is_pkg_protected, protected_apt_packages,
+    require_commands, sha256_hex, Module, ModuleCtx, ModuleError, ModuleOutcome,
+};
 use crate::reconcile::{ReconcileAction, ResourceState};
 use crate::runtime::{PolicyRcGuard, DEFAULT_POLICY_RC_PATH};
 
@@ -59,7 +63,8 @@ impl Module for Fail2banModule {
 
         // Block service auto-start during APT install: fail2ban uses Type=notify
         // and its initial start against an empty config can hang past timeouts.
-        if !ctx.runner.is_installed("fail2ban-client") {
+        let was_installed = ctx.runner.is_installed("fail2ban-client");
+        if !was_installed {
             ctx.emit_step(Some(ModuleId::Fail2ban), "Installing fail2ban");
             let upd = ctx.runner.run_apt(&["update", "-q"])?;
             if !upd.success() {
@@ -84,6 +89,7 @@ impl Module for Fail2banModule {
                 }
                 .into());
             }
+            ctx.inventory.fail2ban.installed_package = true;
             ctx.emit_log(Some(ModuleId::Fail2ban), LogLevel::Ok, "fail2ban installed");
         } else if ctx.flags.should_force() {
             ctx.emit_step(Some(ModuleId::Fail2ban), "Reinstalling fail2ban (--force)");
@@ -115,7 +121,7 @@ impl Module for Fail2banModule {
         let destination = ctx.system_path(FAIL2BAN_CONFIG_PATH);
         let rendered = render_fail2ban_config(ctx);
         let existing = fs::read_to_string(&destination).ok();
-        let legacy = ctx.is_legacy(ModuleId::Fail2ban) || destination.is_file();
+        let legacy = module_is_legacy(ctx, ModuleId::Fail2ban) || destination.is_file();
 
         let desired = fail2ban_spec(Some(&rendered), "enabled", "matching");
         let actual_enabled = probe_enabled_state(ctx);
@@ -268,11 +274,155 @@ impl Module for Fail2banModule {
             &desired,
             changed,
         )?;
+        ctx.inventory.fail2ban.managed = true;
+        ctx.inventory.fail2ban.installed_package |= !was_installed;
         Ok(ctx.outcome_since(ModuleId::Fail2ban, note_start))
     }
 
     fn verify(&self, ctx: &mut ModuleCtx<'_>) -> Result<bool> {
         verify_fail2ban(ctx)
+    }
+
+    fn inspect_remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<()> {
+        let action = inspect_fail2ban_remove(ctx)?;
+        if action == ReconcileAction::Unchanged && needs_fail2ban_pkg_remove(ctx)? {
+            ctx.reconciler.report(
+                ModuleId::Fail2ban,
+                "fail2ban.package.fail2ban",
+                None,
+                ResourceState::Pending,
+                "absent",
+                "present",
+                "pending removal",
+                false,
+            );
+        }
+        Ok(())
+    }
+
+    fn plan_remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
+        let mut lines = Vec::new();
+        if ctx.runner.is_installed("systemctl") {
+            lines.push("- Disable and stop fail2ban service".to_string());
+        }
+        if ctx.system_path(FAIL2BAN_CONFIG_PATH).is_file() {
+            lines.push(format!("- Remove {FAIL2BAN_CONFIG_PATH}"));
+        }
+        if ctx.inventory.fail2ban.installed_package {
+            let protected = protected_apt_packages(ctx.config);
+            if is_pkg_protected("fail2ban", &protected) {
+                lines.push(
+                    "Would keep protected package fail2ban (required by system or enabled module)"
+                        .to_string(),
+                );
+            } else {
+                let verb = if ctx.flags.purge { "Purge" } else { "Remove" };
+                lines.push(format!("- {verb} package: fail2ban"));
+            }
+        }
+        if lines.is_empty() {
+            lines.push("No fail2ban resources to remove".to_string());
+        }
+        Ok(lines)
+    }
+
+    fn remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome> {
+        let note_start = ctx.notes.len();
+        let action = inspect_fail2ban_remove(ctx)?;
+        if action == ReconcileAction::Drift {
+            return Ok(ModuleOutcome::Drift);
+        }
+
+        if ctx.runner.is_installed("systemctl") {
+            let out = ctx
+                .runner
+                .probe("systemctl", &["disable", "--now", "fail2ban"])?;
+            if !out.success() && !is_unit_absent_or_inactive(&out.stderr) {
+                return Err(ModuleError::CommandFailed {
+                    command: "systemctl disable --now fail2ban".to_string(),
+                    message: out.stderr.trim().to_string(),
+                }
+                .into());
+            }
+        }
+
+        let destination = ctx.system_path(FAIL2BAN_CONFIG_PATH);
+        match fs::remove_file(&destination) {
+            Ok(()) => {
+                ctx.record_removed(ModuleId::Fail2ban, FAIL2BAN_CONFIG_PATH, None);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(ModuleError::Io {
+                    path: destination,
+                    source,
+                }
+                .into());
+            }
+        }
+
+        if ctx.inventory.fail2ban.installed_package {
+            let protected = protected_apt_packages(ctx.config);
+            let report = apt_remove_packages(
+                ctx,
+                ModuleId::Fail2ban,
+                &["fail2ban".to_string()],
+                &protected,
+            )?;
+            ctx.inventory.fail2ban.installed_package =
+                !report.protected_blocked.is_empty() || !report.cascade_blocked.is_empty();
+        }
+
+        ctx.reconciler.remove_baseline(FAIL2BAN_KEY)?;
+        ctx.inventory.fail2ban.managed = ctx.inventory.fail2ban.installed_package;
+        Ok(ctx.outcome_since(ModuleId::Fail2ban, note_start))
+    }
+
+    fn verify_absent(&self, ctx: &mut ModuleCtx<'_>) -> Result<bool> {
+        let mut ok = true;
+        if ctx.system_path(FAIL2BAN_CONFIG_PATH).is_file() {
+            ctx.emit_log(
+                Some(ModuleId::Fail2ban),
+                LogLevel::Fail,
+                format!("{FAIL2BAN_CONFIG_PATH} still exists"),
+            );
+            ok = false;
+        }
+        if ctx.runner.is_installed("systemctl") {
+            if is_fail2ban_active(ctx) {
+                ctx.emit_log(
+                    Some(ModuleId::Fail2ban),
+                    LogLevel::Fail,
+                    "fail2ban service is still active",
+                );
+                ok = false;
+            }
+            let enabled = probe_enabled_state(ctx);
+            if matches!(enabled.as_str(), "enabled" | "enabled-runtime") {
+                ctx.emit_log(
+                    Some(ModuleId::Fail2ban),
+                    LogLevel::Fail,
+                    "fail2ban service is still enabled",
+                );
+                ok = false;
+            }
+        }
+        if needs_fail2ban_pkg_remove(ctx)? {
+            ctx.emit_log(
+                Some(ModuleId::Fail2ban),
+                LogLevel::Fail,
+                "fail2ban package is still installed",
+            );
+            ok = false;
+        }
+        if ok {
+            ctx.emit_log(
+                Some(ModuleId::Fail2ban),
+                LogLevel::Ok,
+                "fail2ban service, config, and owned package absent",
+            );
+        }
+        Ok(ok)
     }
 }
 
@@ -464,7 +614,7 @@ fn inspect_fail2ban(ctx: &mut ModuleCtx<'_>) -> Result<ReconcileAction> {
     let enabled = probe_enabled_state(ctx);
     let desired = fail2ban_spec(Some(&rendered), "enabled", "matching");
     let observed = observe_fail2ban(ctx, &destination, &enabled);
-    let legacy = ctx.is_legacy(ModuleId::Fail2ban) || destination.is_file();
+    let legacy = module_is_legacy(ctx, ModuleId::Fail2ban) || destination.is_file();
     let action = ctx.reconciler.decide(
         ModuleId::Fail2ban,
         FAIL2BAN_KEY,
@@ -474,6 +624,56 @@ fn inspect_fail2ban(ctx: &mut ModuleCtx<'_>) -> Result<ReconcileAction> {
         legacy,
     )?;
     Ok(action)
+}
+
+fn module_is_legacy(ctx: &ModuleCtx<'_>, id: ModuleId) -> bool {
+    ctx.state
+        .get(&format!("module.{}.status", id.as_str()))
+        .is_some_and(|status| status != "skipped" && status != "removed")
+}
+
+fn inspect_fail2ban_remove(ctx: &mut ModuleCtx<'_>) -> Result<ReconcileAction> {
+    let destination = ctx.system_path(FAIL2BAN_CONFIG_PATH);
+    let desired = fail2ban_spec(None, "absent", "matching");
+    let enabled = probe_enabled_state(ctx);
+    let observed = if !destination.is_file()
+        && !is_fail2ban_active(ctx)
+        && matches!(enabled.as_str(), "absent" | "disabled" | "not-found")
+    {
+        desired.clone()
+    } else {
+        observe_fail2ban(ctx, &destination, &enabled)
+    };
+    let action = ctx.reconciler.decide(
+        ModuleId::Fail2ban,
+        FAIL2BAN_KEY,
+        None,
+        &desired,
+        &observed,
+        false,
+    )?;
+    Ok(action)
+}
+
+fn needs_fail2ban_pkg_remove(ctx: &ModuleCtx<'_>) -> Result<bool> {
+    if !ctx.inventory.fail2ban.installed_package || !ctx.runner.is_installed("dpkg-query") {
+        return Ok(false);
+    }
+    let protected = protected_apt_packages(ctx.config);
+    if is_pkg_protected("fail2ban", &protected) {
+        return Ok(false);
+    }
+    apt_is_installed(ctx.runner, "fail2ban")
+}
+
+fn is_unit_absent_or_inactive(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("not loaded")
+        || lower.contains("not found")
+        || lower.contains("does not exist")
+        || lower.contains("no such file")
+        || lower.contains("not active")
+        || lower.contains("inactive")
 }
 
 fn probe_enabled_state(ctx: &ModuleCtx<'_>) -> String {

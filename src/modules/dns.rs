@@ -16,8 +16,10 @@ use crate::config::ModuleId;
 use crate::events::{LogLevel, NoteKind};
 use crate::forge::ChecksumOutcome;
 use crate::layout::write_atomic_file;
+use crate::modules::recover_dns::{parse_non_loopback_links, MANAGED_DNS_FILES};
 use crate::modules::{
-    copy_entry_preserving, require_commands, restore_paths, snapshot_paths, Module, ModuleCtx,
+    apt_is_installed, apt_remove_packages, copy_entry_preserving, is_pkg_protected,
+    protected_apt_packages, require_commands, restore_paths, snapshot_paths, Module, ModuleCtx,
     ModuleError, ModuleOutcome,
 };
 use crate::reconcile::file::file_value;
@@ -144,6 +146,8 @@ impl Module for DnsModule {
             }
             ctx.reconciler
                 .accept(ModuleId::Dns, DNS_KEY, None, &desired, &observed, false)?;
+            ctx.inventory.dns.managed = true;
+            ctx.inventory.dns.recovered = false;
             ctx.emit_log(
                 Some(ModuleId::Dns),
                 LogLevel::Ok,
@@ -151,6 +155,9 @@ impl Module for DnsModule {
             );
             return Ok(ctx.outcome_since(ModuleId::Dns, note_start));
         }
+
+        let had_dnsproxy = ctx.runner.is_installed("dnsproxy");
+        let had_dig = ctx.runner.is_installed("dig");
 
         ctx.reconciler.begin(DNS_KEY, &desired, &observed)?;
         let state_dir = ctx.layout.state_dir.clone();
@@ -183,8 +190,10 @@ impl Module for DnsModule {
                 );
                 return Err(err);
             }
-            ensure_systemd_resolved(ctx)?;
-            if !ctx.runner.is_installed("dig") {
+            if ensure_systemd_resolved(ctx)? {
+                ctx.inventory.dns.installed_systemd_resolved = true;
+            }
+            if !had_dig {
                 let out = ctx.runner.run_apt(&["install", "-y", "-q", "dnsutils"])?;
                 if !out.success() {
                     return Err(ModuleError::CommandFailed {
@@ -193,6 +202,7 @@ impl Module for DnsModule {
                     }
                     .into());
                 }
+                ctx.inventory.dns.installed_dnsutils = true;
             }
             configure_dns(ctx, stage.path(), &desired, &observed)?;
             dns_verify_routing(
@@ -254,6 +264,9 @@ impl Module for DnsModule {
         }
 
         let _ = fs::remove_dir_all(&snapshot);
+        ctx.inventory.dns.managed = true;
+        ctx.inventory.dns.recovered = false;
+        ctx.inventory.dns.installed_dnsproxy |= !had_dnsproxy;
         ctx.emit_log(
             Some(ModuleId::Dns),
             LogLevel::Ok,
@@ -270,6 +283,313 @@ impl Module for DnsModule {
 
     fn verify(&self, ctx: &mut ModuleCtx<'_>) -> Result<bool> {
         verify_dns(ctx)
+    }
+
+    fn inspect_remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<()> {
+        if is_already_recovered(ctx) {
+            if has_recovery_cleanup_artifacts(ctx)? {
+                ctx.reconciler.report(
+                    ModuleId::Dns,
+                    DNS_KEY,
+                    None,
+                    ResourceState::Pending,
+                    "absent",
+                    "present",
+                    "pending cleanup after recovery",
+                    false,
+                );
+            }
+            return Ok(());
+        }
+        let _ = inspect_dns_remove(ctx)?;
+        Ok(())
+    }
+
+    fn plan_remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
+        let mut lines = Vec::new();
+        if is_already_recovered(ctx) {
+            if ctx.inventory.dns.installed_dnsproxy
+                && ctx.system_path("/usr/local/bin/dnsproxy").exists()
+            {
+                lines.push("- Remove /usr/local/bin/dnsproxy".to_string());
+            }
+            if ctx.layout.state_dir.join("dns-original").is_dir() {
+                lines.push("- Remove saved dns-original snapshot".to_string());
+            }
+            if ctx
+                .reconciler
+                .baseline_path(DNS_KEY)
+                .is_ok_and(|p| p.is_file())
+            {
+                lines.push("- Clear dns.configuration baseline".to_string());
+            }
+            if ctx.system_path(RECOVERY_DROPIN_PATH).is_file() {
+                lines.push(
+                    "DNS recovery override (00-recovery-dns.conf) will be preserved".to_string(),
+                );
+            }
+        } else {
+            if ctx.layout.state_dir.join("dns-original").is_dir() {
+                lines.push("- Restore original DNS configuration from dns-original".to_string());
+            } else {
+                lines.push(
+                    "- Remove managed DNS files and revert systemd-resolved links".to_string(),
+                );
+            }
+            if ctx.inventory.dns.installed_dnsproxy {
+                lines.push("- Remove /usr/local/bin/dnsproxy".to_string());
+            }
+        }
+        if ctx.inventory.dns.installed_dnsutils {
+            let protected = protected_apt_packages(ctx.config);
+            if is_pkg_protected("dnsutils", &protected) {
+                lines.push(
+                    "Would keep protected package dnsutils (required by system or enabled module)"
+                        .to_string(),
+                );
+            } else {
+                let verb = if ctx.flags.purge { "Purge" } else { "Remove" };
+                lines.push(format!("- {verb} package: dnsutils"));
+            }
+        }
+        lines.push("systemd-resolved will not be uninstalled".to_string());
+        Ok(lines)
+    }
+
+    fn remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome> {
+        let note_start = ctx.notes.len();
+        let state_dir = ctx.layout.state_dir.clone();
+        let orig_path = state_dir.join("dns-original");
+
+        if is_already_recovered(ctx) {
+            let mut removed_dnsproxy = false;
+            if ctx.inventory.dns.installed_dnsproxy {
+                removed_dnsproxy =
+                    remove_file_if_exists(&ctx.system_path("/usr/local/bin/dnsproxy"))?;
+            }
+            remove_dir_if_exists(&orig_path)?;
+            ctx.reconciler.remove_baseline(DNS_KEY)?;
+            ctx.inventory.dns.installed_dnsproxy = false;
+            ctx.inventory.dns.installed_systemd_resolved = false;
+            ctx.inventory.dns.recovered = true;
+            if ctx.inventory.dns.installed_dnsutils {
+                let protected = protected_apt_packages(ctx.config);
+                let report =
+                    apt_remove_packages(ctx, ModuleId::Dns, &["dnsutils".to_string()], &protected)?;
+                ctx.inventory.dns.installed_dnsutils =
+                    !report.protected_blocked.is_empty() || !report.cascade_blocked.is_empty();
+            }
+            ctx.inventory.dns.managed = ctx.inventory.dns.installed_dnsutils;
+            if removed_dnsproxy {
+                ctx.record_removed(ModuleId::Dns, "/usr/local/bin/dnsproxy", None);
+            }
+            return Ok(ctx.outcome_since(ModuleId::Dns, note_start));
+        }
+
+        let action = inspect_dns_remove(ctx)?;
+        if action == ReconcileAction::Drift {
+            return Ok(ModuleOutcome::Drift);
+        }
+
+        require_commands(ctx, ModuleId::Dns, &["systemctl", "getent"])?;
+        if !orig_path.is_dir() {
+            require_commands(ctx, ModuleId::Dns, &["resolvectl", "ip"])?;
+        }
+
+        fs::create_dir_all(&state_dir).map_err(|source| ModuleError::Io {
+            path: state_dir.clone(),
+            source,
+        })?;
+        let snapshot = Builder::new()
+            .prefix("dns-remove-transaction.")
+            .tempdir_in(&state_dir)
+            .map_err(|source| ModuleError::Io {
+                path: state_dir.clone(),
+                source,
+            })?
+            .keep();
+        if let Err(err) = dns_save_state(&snapshot, ctx.system_root.as_deref(), ctx.runner) {
+            let _ = fs::remove_dir_all(&snapshot);
+            return Err(err);
+        }
+
+        let remove_dnsproxy_owned = ctx.inventory.dns.installed_dnsproxy;
+        let remove_res: Result<bool> = (|| {
+            let _ = ctx.runner.probe(
+                "systemctl",
+                &["disable", "--now", "dnsproxy", "vm-init-dns-pin"],
+            );
+
+            if orig_path.is_dir() {
+                dns_restore_state(&orig_path, ctx.runner)?;
+            } else {
+                for suffix in MANAGED_DNS_FILES {
+                    remove_file_if_exists(&ctx.system_path(suffix))?;
+                }
+                let link_out = ctx.runner.probe("ip", &["-o", "link", "show"])?;
+                if !link_out.success() {
+                    return Err(ModuleError::CommandFailed {
+                        command: "ip -o link show".to_string(),
+                        message: link_out.stderr.trim().to_string(),
+                    }
+                    .into());
+                }
+                for link in parse_non_loopback_links(&link_out.stdout) {
+                    let out = ctx.runner.probe("resolvectl", &["revert", &link])?;
+                    if !out.success() {
+                        return Err(ModuleError::CommandFailed {
+                            command: format!("resolvectl revert {link}"),
+                            message: out.stderr.trim().to_string(),
+                        }
+                        .into());
+                    }
+                }
+                for (prog, args) in [
+                    ("systemctl", &["daemon-reload"][..]),
+                    ("systemctl", &["enable", "--now", "systemd-resolved"][..]),
+                    ("systemctl", &["restart", "systemd-resolved"][..]),
+                ] {
+                    let out = ctx.runner.probe(prog, args)?;
+                    if !out.success() {
+                        return Err(ModuleError::CommandFailed {
+                            command: format!("{prog} {}", args.join(" ")),
+                            message: out.stderr.trim().to_string(),
+                        }
+                        .into());
+                    }
+                }
+                replace_symlink(&ctx.system_path("/etc/resolv.conf"), STUB_RESOLV_TARGET)?;
+            }
+
+            let mut removed_dnsproxy = false;
+            if remove_dnsproxy_owned {
+                removed_dnsproxy =
+                    remove_file_if_exists(&ctx.system_path("/usr/local/bin/dnsproxy"))?;
+            }
+
+            if !ctx
+                .runner
+                .probe("getent", &["hosts", "example.com"])
+                .is_ok_and(|o| o.success())
+            {
+                return Err(ModuleError::VerificationFailed(
+                    "Name resolution failed after removing DNS configuration".to_string(),
+                )
+                .into());
+            }
+            Ok(removed_dnsproxy)
+        })();
+
+        let removed_dnsproxy = match remove_res {
+            Ok(flag) => flag,
+            Err(err) => {
+                ctx.emit_log(
+                    Some(ModuleId::Dns),
+                    LogLevel::Warn,
+                    "DNS removal failed; restoring the previous DNS configuration",
+                );
+                match dns_restore_state(&snapshot, ctx.runner) {
+                    Ok(()) => {
+                        ctx.emit_log(
+                            Some(ModuleId::Dns),
+                            LogLevel::Ok,
+                            "Previous DNS configuration restored",
+                        );
+                        let _ = fs::remove_dir_all(&snapshot);
+                    }
+                    Err(rb_err) => {
+                        ctx.emit_log(
+                            Some(ModuleId::Dns),
+                            LogLevel::Fail,
+                            format!(
+                                "Automatic DNS restoration failed ({rb_err}); backup retained at {}",
+                                snapshot.display()
+                            ),
+                        );
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        let _ = fs::remove_dir_all(&snapshot);
+        remove_dir_if_exists(&orig_path)?;
+        ctx.reconciler.remove_baseline(DNS_KEY)?;
+        ctx.inventory.dns.installed_dnsproxy = false;
+        ctx.inventory.dns.installed_systemd_resolved = false;
+
+        if ctx.inventory.dns.installed_dnsutils {
+            let protected = protected_apt_packages(ctx.config);
+            let report =
+                apt_remove_packages(ctx, ModuleId::Dns, &["dnsutils".to_string()], &protected)?;
+            ctx.inventory.dns.installed_dnsutils =
+                !report.protected_blocked.is_empty() || !report.cascade_blocked.is_empty();
+        }
+        ctx.inventory.dns.managed = ctx.inventory.dns.installed_dnsutils;
+
+        if removed_dnsproxy {
+            ctx.record_removed(ModuleId::Dns, "/usr/local/bin/dnsproxy", None);
+        } else {
+            ctx.record_removed(ModuleId::Dns, "dns configuration", None);
+        }
+        Ok(ctx.outcome_since(ModuleId::Dns, note_start))
+    }
+
+    fn verify_absent(&self, ctx: &mut ModuleCtx<'_>) -> Result<bool> {
+        let mut ok = true;
+        if ctx.runner.is_installed("systemctl") {
+            for service in ["dnsproxy", "vm-init-dns-pin"] {
+                let out = ctx
+                    .runner
+                    .probe("systemctl", &["is-active", "--quiet", service])?;
+                if out.success() {
+                    ctx.emit_log(
+                        Some(ModuleId::Dns),
+                        LogLevel::Fail,
+                        format!("{service} service is still active"),
+                    );
+                    ok = false;
+                }
+            }
+        }
+        for suffix in MANAGED_DNS_FILES {
+            let path = ctx.system_path(suffix);
+            if path.exists() || fs::symlink_metadata(&path).is_ok() {
+                ctx.emit_log(
+                    Some(ModuleId::Dns),
+                    LogLevel::Fail,
+                    format!("{suffix} still exists"),
+                );
+                ok = false;
+            }
+        }
+        if ctx.inventory.dns.installed_dnsproxy {
+            let bin = ctx.system_path("/usr/local/bin/dnsproxy");
+            if bin.exists() || fs::symlink_metadata(&bin).is_ok() {
+                ctx.emit_log(
+                    Some(ModuleId::Dns),
+                    LogLevel::Fail,
+                    "/usr/local/bin/dnsproxy still exists",
+                );
+                ok = false;
+            }
+        }
+        if needs_dnsutils_remove(ctx)? {
+            ctx.emit_log(
+                Some(ModuleId::Dns),
+                LogLevel::Fail,
+                "dnsutils package is still installed",
+            );
+            ok = false;
+        }
+        if ok {
+            ctx.emit_log(
+                Some(ModuleId::Dns),
+                LogLevel::Ok,
+                "Managed DNS units, files, and owned artifacts absent",
+            );
+        }
+        Ok(ok)
     }
 }
 
@@ -552,7 +872,7 @@ fn dns_prepare(
         }
     }
 
-    let legacy = ctx.is_legacy(ModuleId::Dns)
+    let legacy = module_is_legacy(ctx, ModuleId::Dns)
         || ctx
             .system_path("/etc/systemd/system/dnsproxy.service")
             .is_file();
@@ -560,6 +880,84 @@ fn dns_prepare(
         ctx.reconciler
             .decide(ModuleId::Dns, DNS_KEY, None, &desired, &observed, legacy)?;
     Ok((action, desired, observed))
+}
+
+fn module_is_legacy(ctx: &ModuleCtx<'_>, id: ModuleId) -> bool {
+    ctx.state
+        .get(&format!("module.{}.status", id.as_str()))
+        .is_some_and(|status| status != "skipped" && status != "removed")
+}
+
+fn is_already_recovered(ctx: &ModuleCtx<'_>) -> bool {
+    ctx.system_path(RECOVERY_DROPIN_PATH).is_file()
+        || (!ctx
+            .system_path("/etc/systemd/system/dnsproxy.service")
+            .is_file()
+            && !is_service_active(ctx.runner, "dnsproxy"))
+}
+
+fn needs_dnsutils_remove(ctx: &ModuleCtx<'_>) -> Result<bool> {
+    if !ctx.inventory.dns.installed_dnsutils || !ctx.runner.is_installed("dpkg-query") {
+        return Ok(false);
+    }
+    let protected = protected_apt_packages(ctx.config);
+    if is_pkg_protected("dnsutils", &protected) {
+        return Ok(false);
+    }
+    apt_is_installed(ctx.runner, "dnsutils")
+}
+
+fn has_recovery_cleanup_artifacts(ctx: &ModuleCtx<'_>) -> Result<bool> {
+    if ctx.inventory.dns.installed_dnsproxy && ctx.system_path("/usr/local/bin/dnsproxy").exists() {
+        return Ok(true);
+    }
+    if ctx.layout.state_dir.join("dns-original").is_dir() {
+        return Ok(true);
+    }
+    if ctx
+        .reconciler
+        .baseline_path(DNS_KEY)
+        .is_ok_and(|p| p.is_file())
+    {
+        return Ok(true);
+    }
+    needs_dnsutils_remove(ctx)
+}
+
+fn inspect_dns_remove(ctx: &mut ModuleCtx<'_>) -> Result<ReconcileAction> {
+    let saved = ctx.reconciler.load_baseline(DNS_KEY)?;
+    let observed = match saved {
+        Some(ref baseline) => dns_observe_spec(ctx, &baseline.desired)?,
+        None => "present".to_string(),
+    };
+    let action = ctx
+        .reconciler
+        .decide(ModuleId::Dns, DNS_KEY, None, "absent", &observed, false)?;
+    Ok(action)
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(ModuleError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+        .into()),
+    }
+}
+
+fn remove_dir_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(ModuleError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+        .into()),
+    }
 }
 
 fn install_dnsproxy_binary(ctx: &ModuleCtx<'_>) -> Result<()> {
@@ -671,7 +1069,7 @@ fn install_dnsproxy_binary(ctx: &ModuleCtx<'_>) -> Result<()> {
     Ok(())
 }
 
-fn ensure_systemd_resolved(ctx: &ModuleCtx<'_>) -> Result<()> {
+fn ensure_systemd_resolved(ctx: &ModuleCtx<'_>) -> Result<bool> {
     let has_unit = ctx
         .runner
         .probe(
@@ -683,6 +1081,7 @@ fn ensure_systemd_resolved(ctx: &ModuleCtx<'_>) -> Result<()> {
             .runner
             .probe("systemctl", &["cat", "systemd-resolved.service"])
             .is_ok_and(|o| o.success());
+    let mut installed_now = false;
     if !has_unit {
         ctx.emit_step(Some(ModuleId::Dns), "Installing systemd-resolved");
         let out = ctx
@@ -695,6 +1094,7 @@ fn ensure_systemd_resolved(ctx: &ModuleCtx<'_>) -> Result<()> {
             }
             .into());
         }
+        installed_now = true;
     }
 
     if !is_service_enabled(ctx.runner, "systemd-resolved") {
@@ -730,7 +1130,7 @@ fn ensure_systemd_resolved(ctx: &ModuleCtx<'_>) -> Result<()> {
         )
         .into());
     }
-    Ok(())
+    Ok(installed_now)
 }
 
 fn configure_dns(
