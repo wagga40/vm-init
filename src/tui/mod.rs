@@ -434,6 +434,15 @@ fn spawn_worker(spec: WorkerSpec) -> ActiveWorker {
     }
 }
 
+/// Record the interrupted phase and signal exit code on `state` so the post-exit
+/// recap always matches the process exit code even after a worker summary or error.
+pub fn finalize_stopping_state(state: &mut AppState, cancel: &Cancellation) -> i32 {
+    let code = cancel.exit_code().unwrap_or(130);
+    state.phase = RunPhase::Stopping;
+    state.exit_code = code;
+    code
+}
+
 /// Format a concise post-exit shell recap after leaving the alternate screen.
 /// Returns `None` when the user exited before running (e.g. quit Setup or idle timeout).
 pub fn format_tui_exit_recap(
@@ -448,10 +457,10 @@ pub fn format_tui_exit_recap(
     } else {
         ("", "", "", "", "", "", "")
     };
-    let (ok_sym, warn_sym, fail_sym, dash) = if use_unicode {
-        ("✔", "▲", "✘", "—")
+    let (ok_sym, warn_sym, fail_sym, dash, sep) = if use_unicode {
+        ("✔", "▲", "✘", "—", " · ")
     } else {
-        ("[OK]", "[!!]", "[XX]", "-")
+        ("[OK]", "[!!]", "[XX]", "-", " | ")
     };
 
     if state.phase == RunPhase::Stopping {
@@ -524,7 +533,7 @@ pub fn format_tui_exit_recap(
         if failed > 0 {
             parts.push(format!("{failed} failed"));
         }
-        parts.join(" · ")
+        parts.join(sep)
     } else {
         let mut parts = vec![format!("{ready} ready")];
         if removed > 0 {
@@ -536,7 +545,7 @@ pub fn format_tui_exit_recap(
         if not_run > 0 {
             parts.push(format!("{not_run} not run"));
         }
-        parts.join(" · ")
+        parts.join(sep)
     };
 
     let mut lines = vec![format!(
@@ -849,7 +858,7 @@ fn run_tui_event_loop(
                 last_fw_sync = Instant::now();
             }
             if was_stopping {
-                return Ok(cancel.exit_code().unwrap_or(130));
+                return Ok(finalize_stopping_state(state, cancel));
             }
         }
 
@@ -865,7 +874,7 @@ fn run_tui_event_loop(
                     );
                 }
             } else {
-                return Ok(cancel.exit_code().unwrap_or(130));
+                return Ok(finalize_stopping_state(state, cancel));
             }
         }
 

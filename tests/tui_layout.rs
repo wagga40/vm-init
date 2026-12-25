@@ -33,9 +33,9 @@ use vm_init::tui::state::{
 };
 use vm_init::tui::theme::{Theme, ThemeId};
 use vm_init::tui::{
-    commit_setup_config, format_tui_exit_recap, install_scoped_panic_restore_hook, render_ui,
-    run_deferred_self_install, run_with_worker_cleanup, ActiveWorker, DeferredSelfInstall,
-    TerminalGuard, TerminalOps,
+    commit_setup_config, finalize_stopping_state, format_tui_exit_recap,
+    install_scoped_panic_restore_hook, render_ui, run_deferred_self_install,
+    run_with_worker_cleanup, ActiveWorker, DeferredSelfInstall, TerminalGuard, TerminalOps,
 };
 
 fn sample_config() -> Config {
@@ -818,6 +818,10 @@ fn format_tui_exit_recap_covers_setup_clean_removed_attention_failed_and_interru
 
     let plain_ascii = format_tui_exit_recap(&clean, false, false).expect("clean recap");
     assert!(
+        plain_ascii.is_ascii(),
+        "use_unicode=false must emit pure ASCII: {plain_ascii:?}"
+    );
+    assert!(
         !plain_ascii.contains("\x1b["),
         "no ANSI when use_color=false"
     );
@@ -914,6 +918,10 @@ fn format_tui_exit_recap_covers_setup_clean_removed_attention_failed_and_interru
         ro.apply_summary(&ro_summary);
         let ro_recap = format_tui_exit_recap(&ro, false, false).expect("readonly recap");
         assert!(
+            ro_recap.is_ascii(),
+            "use_unicode=false {mode:?} recap must be pure ASCII: {ro_recap:?}"
+        );
+        assert!(
             ro_recap.contains(
                 "sudo vm-init apply --config /opt/vm-init/config/vm-init.yml --user alice"
             ),
@@ -944,6 +952,78 @@ fn format_tui_exit_recap_covers_setup_clean_removed_attention_failed_and_interru
         stop_recap.contains("Log: /opt/vm-init/logs/vm-init-test.log"),
         "{stop_recap}"
     );
+}
+
+#[test]
+fn finalize_stopping_state_overrides_worker_summary_and_error_with_signal_exit_code() {
+    // 1. SIGTERM (143): even if cancelled worker returns summary with exit_code=1.
+    let mut sigterm_state = make_state(TuiMode::Apply);
+    let sigterm_cancel = Cancellation::new();
+    sigterm_cancel.cancel(143);
+    let fail_summary = dummy_summary(
+        RunMode::Apply,
+        vec![ModuleRunRecord {
+            module: ModuleId::Docker,
+            status: ModuleStatus::Failed,
+            detail: "interrupted".to_string(),
+            elapsed_ms: 500,
+            last_outcome: String::new(),
+        }],
+        1,
+    );
+    sigterm_state.apply_summary(&fail_summary);
+    assert_eq!(sigterm_state.phase, RunPhase::Failed);
+    assert_eq!(sigterm_state.exit_code, 1);
+    assert_eq!(
+        finalize_stopping_state(&mut sigterm_state, &sigterm_cancel),
+        143
+    );
+    let recap_143 = format_tui_exit_recap(&sigterm_state, false, false).expect("143 recap");
+    assert!(recap_143.is_ascii(), "{recap_143:?}");
+    assert!(recap_143.contains("interrupted (exit 143)"), "{recap_143}");
+    assert!(!recap_143.contains("failed"), "{recap_143}");
+    assert!(
+        recap_143.contains("Log: /opt/vm-init/logs/vm-init-test.log"),
+        "{recap_143}"
+    );
+
+    // 2. SIGHUP (129): even if worker error path overwrites phase=Failed and exit_code=1.
+    let mut sighup_state = make_state(TuiMode::Apply);
+    let sighup_cancel = Cancellation::new();
+    sighup_cancel.cancel(129);
+    sighup_state.phase = RunPhase::Failed;
+    sighup_state.exit_code = 1;
+    assert_eq!(
+        finalize_stopping_state(&mut sighup_state, &sighup_cancel),
+        129
+    );
+    let recap_129 = format_tui_exit_recap(&sighup_state, false, true).expect("129 recap");
+    assert!(recap_129.contains("interrupted (exit 129)"), "{recap_129}");
+
+    // 3. SIGINT (130): even if cancel fired before phase=Stopping and summary set Complete.
+    let mut sigint_state = make_state(TuiMode::Apply);
+    let sigint_cancel = Cancellation::new();
+    sigint_cancel.cancel(130);
+    let ok_summary = dummy_summary(
+        RunMode::Apply,
+        vec![ModuleRunRecord {
+            module: ModuleId::Apt,
+            status: ModuleStatus::Ok,
+            detail: "ok".to_string(),
+            elapsed_ms: 200,
+            last_outcome: String::new(),
+        }],
+        0,
+    );
+    sigint_state.apply_summary(&ok_summary);
+    assert_eq!(sigint_state.phase, RunPhase::Complete);
+    assert_eq!(
+        finalize_stopping_state(&mut sigint_state, &sigint_cancel),
+        130
+    );
+    let recap_130 = format_tui_exit_recap(&sigint_state, false, true).expect("130 recap");
+    assert!(recap_130.contains("interrupted (exit 130)"), "{recap_130}");
+    assert!(!recap_130.contains("complete"), "{recap_130}");
 }
 
 #[test]
