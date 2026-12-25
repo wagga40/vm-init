@@ -1001,3 +1001,58 @@ fn run_supervised_retries_transient_etxtbsy() {
     assert!(out.success());
     assert_eq!(out.stdout.trim(), "busy-recovered");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn write_user_file_as_works_when_exe_lives_under_untraversable_parent_dir() {
+    use std::os::unix::fs::MetadataExt;
+
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() != 0 } {
+        return;
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    // Make tempdir world-traversable so `nobody` can reach `user_home`, while `private_dir` is
+    // strictly 0700 root:root (reproducing 0750 /home/runner or 0700 /root).
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).expect("chmod dir");
+
+    let private_dir = dir.path().join("private-root-dir");
+    fs::create_dir(&private_dir).expect("mkdir private");
+    fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    let copied_bin = private_dir.join("vm-init");
+    fs::copy(assert_cmd::cargo::cargo_bin("vm-init"), &copied_bin).expect("copy vm-init");
+    fs::set_permissions(&copied_bin, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+
+    let user_home = dir.path().join("nobody-home");
+    fs::create_dir(&user_home).expect("mkdir user_home");
+    fs::set_permissions(&user_home, fs::Permissions::from_mode(0o777)).expect("chmod 0777");
+
+    let account = TargetAccount {
+        name: "nobody".to_string(),
+        uid: 65534,
+        gid: 65534,
+        home: user_home.clone(),
+        shell: "/bin/sh".to_string(),
+    };
+    let dest = user_home.join("nested/config.fish");
+    write_user_file_as_with_exe(&copied_bin, &account, &dest, b"set -gx FOO bar\n")
+        .expect("execveat fallback must write user file from 0700 parent dir");
+
+    assert_eq!(
+        fs::read_to_string(&dest).expect("read written file"),
+        "set -gx FOO bar\n"
+    );
+    let meta = fs::metadata(&dest).expect("stat written file");
+    assert_eq!(
+        meta.uid(),
+        65534,
+        "written file must be owned by target uid"
+    );
+    assert_eq!(
+        meta.gid(),
+        65534,
+        "written file must be owned by target gid"
+    );
+}

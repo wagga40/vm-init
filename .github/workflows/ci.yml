@@ -159,6 +159,8 @@ jobs:
           docker build --build-arg UBUNTU_VERSION=${{ matrix.ubuntu }} -t vm-init-services tests/services
 
       - name: Run live service checks
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           docker run -d --name vm-init-services --privileged --cgroupns=private \
@@ -167,6 +169,7 @@ jobs:
             -v "$PWD/dist/vm-init-linux-amd64:/usr/local/bin/vm-init:ro" \
             -e VM_INIT_SERVICE_TEST=1 \
             -e VM_INIT_BIN=/usr/local/bin/vm-init \
+            -e GH_TOKEN \
             vm-init-services
           for attempt in {1..30}; do
             if docker exec vm-init-services systemctl is-active --quiet dbus; then break; fi

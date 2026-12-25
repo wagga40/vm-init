@@ -1,9 +1,17 @@
+#[cfg(target_os = "linux")]
+use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
 use crossbeam_channel::Sender;
 use tempfile::NamedTempFile;
@@ -143,10 +151,35 @@ pub fn write_user_file_as_with_exe(
         .stderr(Stdio::piped());
     apply_user_context(&mut cmd, account);
 
-    let mut child = cmd.spawn().map_err(|source| RuntimeError::Io {
-        path: exe.to_path_buf(),
-        source,
-    })?;
+    let mut attempt = 0u32;
+    let spawn_res = loop {
+        match cmd.spawn() {
+            Ok(child) => break Ok(child),
+            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempt < 8 => {
+                attempt += 1;
+                thread::sleep(Duration::from_millis(10 * u64::from(attempt)));
+            }
+            Err(err) => break Err(err),
+        }
+    };
+
+    let mut child = match spawn_res {
+        Ok(child) => child,
+        Err(source) => {
+            // SAFETY: `geteuid` has no preconditions and cannot fail.
+            let is_root = unsafe { libc::geteuid() == 0 };
+            #[cfg(target_os = "linux")]
+            if is_root && account.uid != 0 && source.kind() == ErrorKind::PermissionDenied {
+                return write_user_file_via_execveat(exe, account, dest, content);
+            }
+            let _ = is_root;
+            return Err(RuntimeError::Io {
+                path: exe.to_path_buf(),
+                source,
+            });
+        }
+    };
+
     if let Some(mut stdin) = child.stdin.take() {
         let write_res = stdin.write_all(content);
         drop(stdin);
@@ -174,6 +207,234 @@ pub fn write_user_file_as_with_exe(
         });
     }
     Ok(())
+}
+
+/// On Linux, when root invokes a standalone `vm-init` residing under a non-traversable parent
+/// directory (e.g. `0750 /home/runner` or `0700 /root`), dropping privileges before `execve(path)`
+/// fails with `EACCES`. Opening `exe` read-only as root before `fork()` and executing via
+/// `execveat(fd, "", argv, envp, AT_EMPTY_PATH)` after dropping privileges avoids parent-directory
+/// traversal without copying the binary to `/tmp` (which may be mounted `noexec`).
+#[cfg(target_os = "linux")]
+fn write_user_file_via_execveat(
+    exe: &Path,
+    account: &TargetAccount,
+    dest: &Path,
+    content: &[u8],
+) -> Result<(), RuntimeError> {
+    let exe_file = File::open(exe).map_err(|source| RuntimeError::Io {
+        path: exe.to_path_buf(),
+        source,
+    })?;
+    let exe_fd = exe_file.as_raw_fd();
+
+    let (stdin_r, mut stdin_w) = create_cloexec_pipe(dest)?;
+    let (mut stderr_r, stderr_w) = create_cloexec_pipe(dest)?;
+    let (mut err_r, err_w) = create_cloexec_pipe(dest)?;
+
+    let c_prog =
+        CString::new("vm-init").map_err(|_| RuntimeError::ExpectedFile(exe.to_path_buf()))?;
+    let c_flag = CString::new("--internal-write-user-file")
+        .map_err(|_| RuntimeError::ExpectedFile(exe.to_path_buf()))?;
+    let c_dest = CString::new(dest.as_os_str().as_bytes())
+        .map_err(|_| RuntimeError::ExpectedFile(dest.to_path_buf()))?;
+    let argv: [*const libc::c_char; 4] = [
+        c_prog.as_ptr(),
+        c_flag.as_ptr(),
+        c_dest.as_ptr(),
+        std::ptr::null(),
+    ];
+
+    let mut env_cstrings: Vec<CString> = Vec::new();
+    for (k, v) in std::env::vars_os() {
+        let ks = k.to_string_lossy();
+        if XDG_ENV_VARS.contains(&ks.as_ref()) || matches!(ks.as_ref(), "HOME" | "USER" | "LOGNAME")
+        {
+            continue;
+        }
+        let mut entry = k.as_bytes().to_vec();
+        entry.push(b'=');
+        entry.extend_from_slice(v.as_bytes());
+        if let Ok(cs) = CString::new(entry) {
+            env_cstrings.push(cs);
+        }
+    }
+    for (k, v) in [
+        ("HOME", account.home.as_os_str().as_bytes()),
+        ("USER", account.name.as_bytes()),
+        ("LOGNAME", account.name.as_bytes()),
+    ] {
+        let mut entry = k.as_bytes().to_vec();
+        entry.push(b'=');
+        entry.extend_from_slice(v);
+        if let Ok(cs) = CString::new(entry) {
+            env_cstrings.push(cs);
+        }
+    }
+    let mut envp: Vec<*const libc::c_char> = env_cstrings.iter().map(|s| s.as_ptr()).collect();
+    envp.push(std::ptr::null());
+
+    let root_dir = c"/";
+    let dev_null = c"/dev/null";
+    let empty = c"";
+    let target_uid = account.uid;
+    let target_gid = account.gid;
+    let stdin_r_fd = stdin_r.as_raw_fd();
+    let stderr_w_fd = stderr_w.as_raw_fd();
+    let err_w_fd = err_w.as_raw_fd();
+
+    // SAFETY: In the child branch (`pid == 0`), only async-signal-safe POSIX/Linux syscalls are
+    // invoked using pre-allocated C strings and stack values, ending unconditionally in `execveat`
+    // or `_exit`.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(RuntimeError::Io {
+            path: exe.to_path_buf(),
+            source: io::Error::last_os_error(),
+        });
+    }
+
+    if pid == 0 {
+        // SAFETY: Child process after `fork()`; only async-signal-safe syscalls below.
+        unsafe {
+            let fail = |err_fd: RawFd| -> ! {
+                let code = io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO);
+                let bytes = code.to_ne_bytes();
+                let _ = libc::write(err_fd, bytes.as_ptr().cast(), bytes.len());
+                libc::_exit(126);
+            };
+            if stdin_r_fd != 0 && libc::dup2(stdin_r_fd, 0) < 0 {
+                fail(err_w_fd);
+            }
+            let null_fd = libc::open(dev_null.as_ptr(), libc::O_WRONLY);
+            if null_fd >= 0 && null_fd != 1 {
+                let _ = libc::dup2(null_fd, 1);
+                libc::close(null_fd);
+            }
+            if stderr_w_fd != 2 && libc::dup2(stderr_w_fd, 2) < 0 {
+                fail(err_w_fd);
+            }
+            if libc::chdir(root_dir.as_ptr()) != 0 {
+                fail(err_w_fd);
+            }
+            if libc::setgroups(0, std::ptr::null()) != 0 {
+                fail(err_w_fd);
+            }
+            if libc::setgid(target_gid) != 0 {
+                fail(err_w_fd);
+            }
+            if libc::setuid(target_uid) != 0 {
+                fail(err_w_fd);
+            }
+            libc::syscall(
+                libc::SYS_execveat,
+                exe_fd,
+                empty.as_ptr(),
+                argv.as_ptr(),
+                envp.as_ptr(),
+                libc::AT_EMPTY_PATH,
+            );
+            fail(err_w_fd);
+        }
+    }
+
+    drop(exe_file);
+    drop(stdin_r);
+    drop(stderr_w);
+    drop(err_w);
+
+    // Check whether child failed before/during execveat (EOF on err_r means execveat succeeded).
+    let mut err_buf = [0u8; 4];
+    let mut err_read = 0usize;
+    while err_read < err_buf.len() {
+        match err_r.read(&mut err_buf[err_read..]) {
+            Ok(0) => break,
+            Ok(n) => err_read += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    drop(err_r);
+
+    if err_read == 4 {
+        let errno = i32::from_ne_bytes(err_buf);
+        drop(stdin_w);
+        drop(stderr_r);
+        let _ = waitpid_retry(pid);
+        return Err(RuntimeError::Io {
+            path: exe.to_path_buf(),
+            source: io::Error::from_raw_os_error(errno),
+        });
+    }
+
+    let write_res = stdin_w.write_all(content);
+    drop(stdin_w);
+    if let Err(source) = write_res {
+        if source.kind() != ErrorKind::BrokenPipe {
+            drop(stderr_r);
+            let _ = waitpid_retry(pid);
+            return Err(RuntimeError::Io {
+                path: dest.to_path_buf(),
+                source,
+            });
+        }
+    }
+
+    let mut stderr_bytes = Vec::new();
+    let _ = stderr_r.read_to_end(&mut stderr_bytes);
+    drop(stderr_r);
+
+    let status = waitpid_retry(pid).map_err(|source| RuntimeError::Io {
+        path: dest.to_path_buf(),
+        source,
+    })?;
+    if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+        return Ok(());
+    }
+    let exit_code = if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        1
+    };
+    Err(RuntimeError::CommandFailed {
+        command: format!("--internal-write-user-file {}", dest.display()),
+        status: exit_code,
+        message: String::from_utf8_lossy(&stderr_bytes).trim().to_string(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn create_cloexec_pipe(context: &Path) -> Result<(File, File), RuntimeError> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element buffer for `pipe2`.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(RuntimeError::Io {
+            path: context.to_path_buf(),
+            source: io::Error::last_os_error(),
+        });
+    }
+    // SAFETY: Both descriptors are newly allocated and uniquely owned here.
+    unsafe { Ok((File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1]))) }
+}
+
+#[cfg(target_os = "linux")]
+fn waitpid_retry(pid: libc::pid_t) -> io::Result<libc::c_int> {
+    let mut status: libc::c_int = 0;
+    loop {
+        // SAFETY: `pid` is a child created by `fork()` above and `status` is valid stack memory.
+        let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if rc >= 0 {
+            return Ok(status);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

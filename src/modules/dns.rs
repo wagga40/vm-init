@@ -598,33 +598,61 @@ fn install_dnsproxy_binary(ctx: &ModuleCtx<'_>) -> Result<()> {
     };
 
     ctx.emit_step(Some(ModuleId::Dns), "Installing dnsproxy");
-    let release = forge
-        .latest_release_api("https://github.com", DNSPROXY_REPO)
-        .map_err(|err| ModuleError::DownloadFailed {
-            url: format!("https://api.github.com/repos/{DNSPROXY_REPO}/releases/latest"),
-            message: err.to_string(),
-        })?;
-    let asset = release
-        .assets
-        .iter()
-        .find(|a| pattern.is_match(&a.name))
-        .ok_or_else(|| {
-            ModuleError::VerificationFailed(format!("dnsproxy release asset not found for {arch}"))
-        })?;
-
     let tmp = tempdir().map_err(|source| ModuleError::Io {
         path: std::env::temp_dir(),
         source,
     })?;
     let tarball = tmp.path().join("dnsproxy.tar.gz");
-    forge
-        .download_to_file(&asset.browser_download_url, &tarball, "dnsproxy")
-        .map_err(|err| ModuleError::DownloadFailed {
-            url: asset.browser_download_url.clone(),
-            message: err.to_string(),
-        })?;
 
-    let sha_url = format!("{}.sha256", asset.browser_download_url);
+    // Prefer redirect-based latest tag discovery + direct release download (avoids GitHub
+    // REST API 60 req/hr unauthenticated rate limits); fall back to the release API only if
+    // redirect discovery or direct asset naming fails.
+    let mut download_url: Option<String> = None;
+    if let Ok(tag) = forge.latest_tag_via_redirect(
+        "https://github.com",
+        DNSPROXY_REPO,
+        forge.env().curl_max_time,
+    ) {
+        let candidate = format!(
+            "https://github.com/{DNSPROXY_REPO}/releases/download/{tag}/dnsproxy-linux-{arch}-{tag}.tar.gz"
+        );
+        if forge
+            .download_to_file(&candidate, &tarball, "dnsproxy")
+            .is_ok()
+        {
+            download_url = Some(candidate);
+        }
+    }
+
+    let asset_url = match download_url {
+        Some(url) => url,
+        None => {
+            let release = forge
+                .latest_release_api("https://github.com", DNSPROXY_REPO)
+                .map_err(|err| ModuleError::DownloadFailed {
+                    url: format!("https://api.github.com/repos/{DNSPROXY_REPO}/releases/latest"),
+                    message: err.to_string(),
+                })?;
+            let asset = release
+                .assets
+                .iter()
+                .find(|a| pattern.is_match(&a.name))
+                .ok_or_else(|| {
+                    ModuleError::VerificationFailed(format!(
+                        "dnsproxy release asset not found for {arch}"
+                    ))
+                })?;
+            forge
+                .download_to_file(&asset.browser_download_url, &tarball, "dnsproxy")
+                .map_err(|err| ModuleError::DownloadFailed {
+                    url: asset.browser_download_url.clone(),
+                    message: err.to_string(),
+                })?;
+            asset.browser_download_url.clone()
+        }
+    };
+
+    let sha_url = format!("{asset_url}.sha256");
     match forge.verify_sha256_from_url(&tarball, &sha_url) {
         Ok(ChecksumOutcome::Verified { .. } | ChecksumOutcome::Missing { .. }) => {}
         Err(err) => {
