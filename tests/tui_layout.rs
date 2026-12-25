@@ -3812,17 +3812,19 @@ fn mouse_setup_select_double_click_right_click_accounts_options_and_actions() {
     );
     assert!(state.config.docker.enabled);
 
-    // Right-click `yazi` rail row: selects and toggles `yazi.enabled` immediately.
+    // Right-click `yazi` rail row: clears filter input, selects, and toggles `yazi.enabled` immediately.
     let yazi_row = find_rect(
         &state,
         |t| *t == HitTarget::ModuleRow { index: yazi_idx },
         "yazi row",
     );
     let (yx, yy) = rect_center(yazi_row);
+    state.filter_input_active = true;
     assert_eq!(
         state.handle_mouse_at(right_click(yx, yy), t3),
         UserAction::None
     );
+    assert!(!state.filter_input_active);
     assert_eq!(state.selected_module_id(), ModuleId::Yazi);
     assert!(state.config.yazi.enabled);
     assert!(state.modules[yazi_idx].enabled);
@@ -4354,4 +4356,139 @@ fn mouse_readonly_finished_and_motion_safety() {
         UserAction::CancelRun
     );
     assert_eq!(running.phase, RunPhase::Stopping);
+}
+
+#[test]
+fn worker_error_marks_run_finished_renders_chrome_and_produces_exit_recap() {
+    let theme = Theme::midnight_cobalt();
+    let mut state = make_state(TuiMode::Apply);
+    state.active_only_override = Some(vec![ModuleId::Apt]);
+    state.active_module = Some(ModuleId::Apt);
+    state.progress = Some(vm_init::tui::state::ProgressState {
+        module: Some(ModuleId::Apt),
+        phase: Some("apt".to_string()),
+        label: "Installing".to_string(),
+        percent: Some(50),
+        bytes_done: None,
+        bytes_total: None,
+        bytes_per_sec: None,
+        eta_seconds: None,
+    });
+    state.activity_collapse = CollapseState::PinnedExpanded;
+
+    state.apply_worker_error("Worker exited unexpectedly");
+
+    assert!(state.is_finished());
+    assert_eq!(state.phase, RunPhase::Failed);
+    assert_eq!(state.exit_code, 1);
+    assert_eq!(state.finish_outcome(), FinishOutcome::Failed);
+    assert!(state.active_only_override.is_none());
+    assert!(state.active_module.is_none());
+    assert!(state.progress.is_none());
+    assert_eq!(
+        state.finish_anim.map(|a| a.outcome),
+        Some(FinishOutcome::Failed)
+    );
+    assert_eq!(state.banner.as_ref().map(|b| b.tone), Some(BannerTone::Err));
+    assert!(state
+        .activity_logs
+        .iter()
+        .any(|e| e.level == LogLevel::Fail && e.message.contains("Worker exited unexpectedly")));
+
+    // Second error does not re-trigger completed animation.
+    state.tick(Duration::from_millis(1600));
+    assert!(state.finish_anim.is_none());
+    state.apply_worker_error("Secondary error");
+    assert!(state.finish_anim.is_none());
+
+    let (screen, _buf) = render_with_buffer(&state, &theme, 130, 36);
+    assert!(
+        screen.contains("APPLY FAILED"),
+        "expected Finish Banner headline:\n{screen}"
+    );
+    assert!(
+        screen.contains("Run Log (finished)"),
+        "expected finished Activity Log title:\n{screen}"
+    );
+    assert!(
+        screen.contains("q Quit"),
+        "expected pinned q Quit button:\n{screen}"
+    );
+
+    let hm = state.hit_map.borrow();
+    let areas = hm.areas.clone().expect("areas");
+    assert!(
+        hm.rects_for(|t| *t == HitTarget::TriggerKey(KeyAction::Quit))
+            .into_iter()
+            .any(|r| r.y < areas.footer.y),
+        "expected pinned q Quit hit rect in Inspector Finish Banner"
+    );
+    drop(hm);
+
+    let recap = format_tui_exit_recap(&state, false, true).expect("worker error must emit recap");
+    assert!(recap.contains("failed"), "recap missing failed: {recap}");
+    assert!(
+        recap.contains("/opt/vm-init/logs/vm-init-test.log"),
+        "recap missing log path: {recap}"
+    );
+
+    // Worker error arriving while Stopping preserves Stopping phase and does not set has_finished_run.
+    let mut stopping = make_state(TuiMode::Apply);
+    stopping.phase = RunPhase::Stopping;
+    stopping.apply_worker_error("Late worker error");
+    assert_eq!(stopping.phase, RunPhase::Stopping);
+    assert!(!stopping.has_finished_run);
+    assert!(stopping.finish_anim.is_none());
+}
+
+#[test]
+fn activity_log_narrow_title_does_not_register_occluded_follow_hit_box() {
+    let theme = Theme::midnight_cobalt();
+    let mut state = make_state(TuiMode::Apply);
+    state.apply_worker_error("Worker exited unexpectedly");
+    state.tick(Duration::from_millis(1600));
+    state.activity_collapse = CollapseState::PinnedExpanded;
+
+    // Compact 40x12: left title (" ▾ Run Log (finished) ", 22 chars) + right title
+    // (" [FOLLOW] 1 · [l] collapse ", 27 chars) = 49 > border_inner_w (38).
+    let (_screen, buf) = render_with_buffer(&state, &theme, 40, 12);
+    let hm = state.hit_map.borrow();
+    let areas = hm.areas.clone().expect("compact areas");
+    let title_y = areas.activity_log.y;
+    let border_row = buffer_slice_text(&buf, Rect::new(areas.activity_log.x, title_y, 40, 1));
+    let needle = "Run Log (finished)";
+    let start_col = border_row
+        .find(needle)
+        .map(|byte_idx| border_row[..byte_idx].chars().count() as u16)
+        .unwrap_or_else(|| panic!("expected {needle:?} in border row {border_row:?}"));
+    let title_w = needle.chars().count() as u16;
+    for col in (areas.activity_log.x + start_col)..(areas.activity_log.x + start_col + title_w) {
+        assert_eq!(
+            hm.hit_test(col, title_y),
+            Some(&HitTarget::ToggleActivityCollapse),
+            "clicking visible {needle:?} at col {col} must collapse Activity Log, not toggle follow"
+        );
+    }
+    assert!(
+        hm.rects_for(|t| *t == HitTarget::ToggleActivityFollow)
+            .is_empty(),
+        "occluded [FOLLOW] badge must not register a hit box on Compact 40x12"
+    );
+    drop(hm);
+
+    // Wide 130x36: plenty of border width, so [FOLLOW] hit box IS registered and accurate.
+    let (_wide_screen, wide_buf) = render_with_buffer(&state, &theme, 130, 36);
+    let hm_wide = state.hit_map.borrow();
+    let follow_rects = hm_wide.rects_for(|t| *t == HitTarget::ToggleActivityFollow);
+    assert_eq!(
+        follow_rects.len(),
+        1,
+        "expected [FOLLOW] hit box on Wide 130x36"
+    );
+    assert_eq!(buffer_slice_text(&wide_buf, follow_rects[0]), "[FOLLOW]");
+    let (fx, fy) = rect_center(follow_rects[0]);
+    assert_eq!(
+        hm_wide.hit_test(fx, fy),
+        Some(&HitTarget::ToggleActivityFollow)
+    );
 }

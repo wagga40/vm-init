@@ -1684,6 +1684,25 @@ impl AppState {
         }
     }
 
+    /// Apply an unexpected worker error, transitioning the state to a finished failure
+    /// (unless stopping) so finished chrome, the one-shot animation, and the post-exit
+    /// shell recap all reflect the failure consistently.
+    pub fn apply_worker_error(&mut self, msg: &str) {
+        let was_stopping = self.phase == RunPhase::Stopping;
+        self.active_only_override = None;
+        self.partial_run_base_tally = None;
+        self.active_module = None;
+        self.progress = None;
+        self.exit_code = 1;
+        if !was_stopping {
+            self.phase = RunPhase::Failed;
+            self.has_finished_run = true;
+            self.trigger_finish_animation(false);
+        }
+        self.set_banner(BannerTone::Err, msg);
+        self.push_system_log(None, LogLevel::Fail, msg);
+    }
+
     fn trigger_finish_animation(&mut self, is_setup_plan: bool) {
         let outcome = self.finish_outcome();
         if let Some(ref mut anim) = self.finish_anim {
@@ -2022,6 +2041,10 @@ impl AppState {
             MouseEventKind::Down(MouseButton::Right) => {
                 self.last_module_click = None;
                 let target = self.hit_map.borrow().hit_test(ev.column, ev.row).cloned();
+                if self.filter_input_active && !matches!(target, Some(HitTarget::FocusFilterInput))
+                {
+                    self.filter_input_active = false;
+                }
                 if let Some(HitTarget::ModuleRow { index }) = target {
                     if index < self.modules.len() {
                         self.focus = FocusPane::Modules;
@@ -2037,7 +2060,7 @@ impl AppState {
     }
 
     fn is_setup_editable(&self) -> bool {
-        !self.is_running() && self.phase == RunPhase::Setup
+        !self.is_running() && !self.mode.is_readonly() && self.phase == RunPhase::Setup
     }
 
     fn toggle_inspector_collapse(&mut self) {

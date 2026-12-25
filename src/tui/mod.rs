@@ -830,13 +830,7 @@ fn run_tui_event_loop(
             let was_apply = last_worker_mode.take() == Some(RunMode::Apply);
             match result {
                 Ok(summary) => state.apply_summary(&summary),
-                Err(msg) => {
-                    state.active_only_override = None;
-                    state.exit_code = 1;
-                    state.phase = RunPhase::Failed;
-                    state.set_banner(BannerTone::Err, msg.clone());
-                    state.push_system_log(None, LogLevel::Fail, &msg);
-                }
+                Err(msg) => state.apply_worker_error(&msg),
             }
             if was_apply {
                 let state_store = StateStore::open(layout.state_file.clone());

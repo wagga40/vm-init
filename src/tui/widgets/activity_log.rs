@@ -46,6 +46,12 @@ pub fn render_activity_log(frame: &mut Frame<'_>, area: Rect, state: &AppState, 
     }
 
     let focused = state.focus == FocusPane::ActivityLog;
+    let left_title = if state.is_finished() {
+        " ▾ Run Log (finished) "
+    } else {
+        " ▾ Live Activity "
+    };
+    let left_w = left_title.chars().count() as u16;
     let follow_badge = if state.activity_follow {
         "[FOLLOW]"
     } else {
@@ -60,11 +66,7 @@ pub fn render_activity_log(frame: &mut Frame<'_>, area: Rect, state: &AppState, 
         .border_style(theme.border_style(focused))
         .style(theme.log_style())
         .title(Span::styled(
-            if state.is_finished() {
-                " ▾ Run Log (finished) "
-            } else {
-                " ▾ Live Activity "
-            },
+            left_title,
             if focused {
                 theme.accent_style().add_modifier(Modifier::BOLD)
             } else {
@@ -83,7 +85,7 @@ pub fn render_activity_log(frame: &mut Frame<'_>, area: Rect, state: &AppState, 
             HitTarget::ToggleActivityCollapse,
         );
         let border_inner_w = area.width.saturating_sub(2);
-        if border_inner_w >= right_w {
+        if left_w.saturating_add(right_w) <= border_inner_w {
             let badge_x = area
                 .x
                 .saturating_add(1)
