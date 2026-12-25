@@ -26,8 +26,10 @@ const DOCKER_KEY_URL: &str = "https://download.docker.com/linux/ubuntu/gpg";
 pub struct DockerModule;
 
 pub fn docker_group_key(account: &TargetAccount) -> String {
+    // Trailing `\n` matches v1 `modules/docker.sh` (`awk '{print $1 ":" $3 ":" $6}' | _sha256_stdin`)
+    // byte-for-byte for drop-in baseline compatibility (unlike `shell.account.*`, which omits `\n`).
     let identity = format!(
-        "{}:{}:{}",
+        "{}:{}:{}\n",
         account.name,
         account.uid,
         account.home.display()

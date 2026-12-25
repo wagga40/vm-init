@@ -781,10 +781,10 @@ fn docker_reconciles_repo_service_and_per_user_group_excluding_root() {
     );
     assert!(tmp.path().join("etc/apt/keyrings/docker.gpg").is_file());
 
-    // Verify exact baseline keys for alice and bob, and NO key for root.
-    let alice_key = format!("docker.group.{}", sha256_hex(b"alice:1000:/home/alice"));
-    let bob_key = format!("docker.group.{}", sha256_hex(b"bob:1001:/home/bob"));
-    let root_key = format!("docker.group.{}", sha256_hex(b"root:0:/root"));
+    // Verify exact v1-compatible baseline keys (with trailing `\n` from `awk`) for alice and bob, and NO key for root.
+    let alice_key = format!("docker.group.{}", sha256_hex(b"alice:1000:/home/alice\n"));
+    let bob_key = format!("docker.group.{}", sha256_hex(b"bob:1001:/home/bob\n"));
+    let root_key = format!("docker.group.{}", sha256_hex(b"root:0:/root\n"));
     assert!(reconciler
         .baseline_path(&alice_key)
         .expect("path")
