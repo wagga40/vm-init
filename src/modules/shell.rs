@@ -598,6 +598,7 @@ pub fn apply_with_fisher_url(ctx: &mut ModuleCtx<'_>, fisher_url: &str) -> Resul
 
             let actual_shell = lookup_passwd(ctx.runner, &account.name)?.shell;
             {
+                let existed_in_inventory = ctx.inventory.shell.accounts.contains_key(&account.name);
                 let entry = ctx
                     .inventory
                     .shell
@@ -607,7 +608,13 @@ pub fn apply_with_fisher_url(ctx: &mut ModuleCtx<'_>, fisher_url: &str) -> Resul
                 entry.uid = state.uid;
                 entry.home = state.home_dir.to_string_lossy().into_owned();
                 if entry.original_shell.is_none() {
-                    entry.original_shell = Some(actual_shell.clone());
+                    let matches_managed = existed_in_inventory
+                        && (actual_shell == shell_path
+                            || (!entry.managed_shell.is_empty()
+                                && actual_shell == logical_shell_path(&entry.managed_shell)));
+                    if !matches_managed {
+                        entry.original_shell = Some(actual_shell.clone());
+                    }
                 }
                 entry.managed_shell = default_shell.to_string();
                 entry
@@ -639,6 +646,7 @@ pub fn apply_with_fisher_url(ctx: &mut ModuleCtx<'_>, fisher_url: &str) -> Resul
             changed = true;
             changed_users.push(account.name.clone());
         } else {
+            let existed_in_inventory = ctx.inventory.shell.accounts.contains_key(&account.name);
             let entry = ctx
                 .inventory
                 .shell
@@ -648,7 +656,13 @@ pub fn apply_with_fisher_url(ctx: &mut ModuleCtx<'_>, fisher_url: &str) -> Resul
             entry.uid = state.uid;
             entry.home = state.home_dir.to_string_lossy().into_owned();
             if entry.original_shell.is_none() {
-                entry.original_shell = Some(state.actual_shell.clone());
+                let matches_managed = existed_in_inventory
+                    && (state.actual_shell == shell_path
+                        || (!entry.managed_shell.is_empty()
+                            && state.actual_shell == logical_shell_path(&entry.managed_shell)));
+                if !matches_managed {
+                    entry.original_shell = Some(state.actual_shell.clone());
+                }
             }
             entry.managed_shell = default_shell.to_string();
             entry

@@ -1146,6 +1146,24 @@ pub fn apt_remove_packages(
         candidates.push(pkg.clone());
     }
 
+    if candidates.is_empty() {
+        return Ok(report);
+    }
+
+    if ctx.apt_blocked || ctx.runner.is_apt_blocked() {
+        ctx.apt_blocked = true;
+        ctx.emit_log(
+            Some(module),
+            LogLevel::Fail,
+            "Skipping APT removal (package manager unavailable)",
+        );
+        return Err(ModuleError::CommandFailed {
+            command: "apt-get remove".to_string(),
+            message: "package manager unavailable (apt blocked)".to_string(),
+        }
+        .into());
+    }
+
     let purge = ctx.flags.purge;
     let safe_candidates = loop {
         if candidates.is_empty() {

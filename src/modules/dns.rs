@@ -30,6 +30,10 @@ const DNS_KEY: &str = "dns.configuration";
 const DNSPROXY_REPO: &str = "AdguardTeam/dnsproxy";
 const STUB_RESOLV_TARGET: &str = "/run/systemd/resolve/stub-resolv.conf";
 const RECOVERY_DROPIN_PATH: &str = "/etc/systemd/resolved.conf.d/00-recovery-dns.conf";
+const ROUTING_DROPIN_FILES: [&str; 2] = [
+    "/etc/systemd/system/systemd-resolved.service.d/10-vm-init-dnsproxy.conf",
+    "/etc/systemd/resolved.conf.d/99-vm-init-dnsproxy.conf",
+];
 
 pub(crate) const DNS_CONFIG_PATHS: [&str; 6] = [
     "/etc/resolv.conf",
@@ -931,12 +935,25 @@ fn module_is_legacy(ctx: &ModuleCtx<'_>, id: ModuleId) -> bool {
         .is_some_and(|status| status != "skipped" && status != "removed")
 }
 
+fn path_exists_or_symlink(path: &Path) -> bool {
+    path.exists() || fs::symlink_metadata(path).is_ok()
+}
+
+fn dns_service_absent_and_inactive(ctx: &ModuleCtx<'_>) -> bool {
+    !ctx.system_path("/etc/systemd/system/dnsproxy.service")
+        .is_file()
+        && !is_service_active(ctx.runner, "dnsproxy")
+}
+
+fn has_routing_dropins(ctx: &ModuleCtx<'_>) -> bool {
+    ROUTING_DROPIN_FILES
+        .iter()
+        .any(|suffix| path_exists_or_symlink(&ctx.system_path(suffix)))
+}
+
 fn is_already_recovered(ctx: &ModuleCtx<'_>) -> bool {
     ctx.system_path(RECOVERY_DROPIN_PATH).is_file()
-        || (!ctx
-            .system_path("/etc/systemd/system/dnsproxy.service")
-            .is_file()
-            && !is_service_active(ctx.runner, "dnsproxy"))
+        || (dns_service_absent_and_inactive(ctx) && !has_routing_dropins(ctx))
 }
 
 fn needs_dnsutils_remove(ctx: &ModuleCtx<'_>) -> Result<bool> {
@@ -985,13 +1002,27 @@ fn inspect_dns_remove(ctx: &mut ModuleCtx<'_>) -> Result<ReconcileAction> {
         Some(ref baseline) => dns_observe_spec(ctx, &baseline.desired)?,
         None => "present".to_string(),
     };
+    let broken_without_dnsproxy = dns_service_absent_and_inactive(ctx) && has_routing_dropins(ctx);
+    if saved.is_some() && broken_without_dnsproxy {
+        ctx.reconciler.report(
+            ModuleId::Dns,
+            DNS_KEY,
+            None,
+            ResourceState::Pending,
+            "absent",
+            &observed,
+            "routing drop-ins remain without dnsproxy.service; restoring DNS",
+            false,
+        );
+        return Ok(ReconcileAction::Apply);
+    }
     let action = ctx.reconciler.decide(
         ModuleId::Dns,
         DNS_KEY,
         None,
         "absent",
         &observed,
-        saved.is_none(),
+        saved.is_none() && !broken_without_dnsproxy,
     )?;
     Ok(action)
 }

@@ -2866,6 +2866,7 @@ dns:
     let mut inv_f = Inventory::default();
     inv_f.dns.managed = true;
     inv_f.dns.installed_dnsproxy = true;
+    inv_f.dns.installed_systemd_resolved = true;
     inv_f.save(&state_f).expect("save inv_f");
 
     let sys_f = FakeSystem::new(&["systemctl", "getent"]);
@@ -2894,6 +2895,8 @@ dns:
     assert!(!reloaded_f.dns.managed);
     assert!(reloaded_f.dns.recovered);
     assert!(!reloaded_f.dns.installed_dnsproxy);
+    assert!(!reloaded_f.dns.installed_systemd_resolved);
+    assert!(!reloaded_f.is_module_managed(ModuleId::Dns));
 
     // Case C4: legacy host without inventory.json removes <system_root>/usr/local/bin/dnsproxy
     // and marks module.dns.status=removed in state.
@@ -3034,12 +3037,15 @@ fn kernel_preserves_preexisting_mitigations_off_across_apply_and_remove() {
 
 #[test]
 fn dns_remove_cleans_leftover_files_when_dnsproxy_service_absent_without_recovery_dropin() {
+    let cfg_disabled = load_and_validate("dns: { enabled: false }\n").expect("cfg disabled");
+
+    // Case (a): dnsproxy.service and 00-recovery-dns.conf are absent while routing-critical
+    // drop-ins (10-vm-init-dnsproxy.conf, 99-vm-init-dnsproxy.conf) remain -> must run the
+    // full safe restoration path (revert links, daemon-reload, restart systemd-resolved,
+    // restore /etc/resolv.conf, and verify getent hosts example.com).
     let tmp = tempdir().expect("tempdir");
     let layout = test_layout(tmp.path());
     let state = StateStore::open(layout.state_file.clone());
-    let cfg_disabled = load_and_validate("dns: { enabled: false }\n").expect("cfg disabled");
-
-    // dnsproxy.service and 00-recovery-dns.conf are absent, while the other managed DNS files remain.
     let leftovers = [
         "etc/systemd/system/vm-init-dns-pin.service",
         "etc/systemd/system/systemd-resolved.service.d/10-vm-init-dnsproxy.conf",
@@ -3058,8 +3064,8 @@ fn dns_remove_cleans_leftover_files_when_dnsproxy_service_absent_without_recover
     let pin_active = Rc::new(RefCell::new(true));
     let pin_active_probe = pin_active.clone();
     let pin_stop = pin_active.clone();
-    let sys = FakeSystem::new(&["systemctl", "getent"]).with_probe(move |prog, args| {
-        match (prog, args) {
+    let sys = FakeSystem::new(&["systemctl", "getent", "resolvectl", "ip"]).with_probe(
+        move |prog, args| match (prog, args) {
             ("systemctl", ["is-active", "--quiet", "dnsproxy"]) => fail_out(3, "inactive"),
             ("systemctl", ["is-active", "--quiet", "vm-init-dns-pin"]) => {
                 if *pin_active_probe.borrow() {
@@ -3069,13 +3075,16 @@ fn dns_remove_cleans_leftover_files_when_dnsproxy_service_absent_without_recover
                 }
             }
             ("systemctl", ["is-enabled", "--quiet", "vm-init-dns-pin"]) => ok_out(""),
-            ("systemctl", ["disable", "--now", "vm-init-dns-pin"]) => {
+            ("systemctl", ["disable", "--now", "dnsproxy", "vm-init-dns-pin"]) => {
                 *pin_stop.borrow_mut() = false;
                 ok_out("")
             }
+            ("ip", ["-o", "link", "show"]) => {
+                ok_out("1: lo: <LOOPBACK>\n2: eth0: <BROADCAST> mtu 1500\n")
+            }
             _ => ok_out(""),
-        }
-    });
+        },
+    );
 
     let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
     let mut inv = Inventory::default();
@@ -3105,14 +3114,162 @@ fn dns_remove_cleans_leftover_files_when_dnsproxy_service_absent_without_recover
         assert!(!tmp.path().join(rel).exists(), "{rel} should be removed");
     }
     assert!(!dnsproxy_bin.exists());
+    assert_eq!(
+        fs::read_link(tmp.path().join("etc/resolv.conf")).expect("resolv link"),
+        PathBuf::from("/run/systemd/resolve/stub-resolv.conf")
+    );
     assert!(!inv.dns.managed);
-    assert!(inv.dns.recovered);
     assert!(!inv.dns.installed_dnsproxy);
     let recorded = sys.recorded();
     assert!(recorded
         .iter()
-        .any(|c| c.program == "systemctl" && c.args == ["disable", "--now", "vm-init-dns-pin"]));
+        .any(|c| c.program == "resolvectl" && c.args == ["revert", "eth0"]));
     assert!(recorded
         .iter()
         .any(|c| c.program == "systemctl" && c.args == ["daemon-reload"]));
+    assert!(recorded
+        .iter()
+        .any(|c| c.program == "systemctl" && c.args == ["enable", "--now", "systemd-resolved"]));
+    assert!(recorded
+        .iter()
+        .any(|c| c.program == "systemctl" && c.args == ["restart", "systemd-resolved"]));
+    assert!(recorded
+        .iter()
+        .any(|c| c.program == "getent" && c.args == ["hosts", "example.com"]));
+
+    // Case (b): dnsproxy.service, 00-recovery-dns.conf, AND both routing drop-ins are absent,
+    // leaving only vm-init-dns-pin artifacts -> recovery cleanup path disables pin and reloads.
+    let tmp_b = tempdir().expect("tempdir b");
+    let layout_b = test_layout(tmp_b.path());
+    let state_b = StateStore::open(layout_b.state_file.clone());
+    let pin_only = [
+        "etc/systemd/system/vm-init-dns-pin.service",
+        "usr/local/sbin/vm-init-dns-pin",
+    ];
+    for rel in pin_only {
+        let p = tmp_b.path().join(rel);
+        fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        fs::write(&p, "leftover\n").expect("write leftover");
+    }
+    let pin_b_active = Rc::new(RefCell::new(true));
+    let pin_b_probe = pin_b_active.clone();
+    let pin_b_stop = pin_b_active.clone();
+    let sys_b = FakeSystem::new(&["systemctl", "getent"]).with_probe(move |prog, args| {
+        match (prog, args) {
+            ("systemctl", ["is-active", "--quiet", "dnsproxy"]) => fail_out(3, "inactive"),
+            ("systemctl", ["is-active", "--quiet", "vm-init-dns-pin"]) => {
+                if *pin_b_probe.borrow() {
+                    ok_out("")
+                } else {
+                    fail_out(3, "inactive")
+                }
+            }
+            ("systemctl", ["is-enabled", "--quiet", "vm-init-dns-pin"]) => ok_out(""),
+            ("systemctl", ["disable", "--now", "vm-init-dns-pin"]) => {
+                *pin_b_stop.borrow_mut() = false;
+                ok_out("")
+            }
+            _ => ok_out(""),
+        }
+    });
+
+    let mut rec_b = Reconciler::new(layout_b.state_dir.clone(), ReconcileOptions::default());
+    let mut inv_b = Inventory::default();
+    inv_b.dns.managed = true;
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout_b,
+            &state_b,
+            &mut rec_b,
+            &mut inv_b,
+            &sys_b,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp_b.path().to_path_buf()),
+        );
+        assert_eq!(
+            DnsModule.remove(&mut ctx).expect("remove pin-only"),
+            ModuleOutcome::Ok
+        );
+        assert!(DnsModule
+            .verify_absent(&mut ctx)
+            .expect("verify_absent pin-only"));
+    }
+    for rel in pin_only {
+        assert!(!tmp_b.path().join(rel).exists(), "{rel} should be removed");
+    }
+    assert!(!inv_b.dns.managed);
+    assert!(inv_b.dns.recovered);
+    let recorded_b = sys_b.recorded();
+    assert!(recorded_b
+        .iter()
+        .any(|c| c.program == "systemctl" && c.args == ["disable", "--now", "vm-init-dns-pin"]));
+    assert!(recorded_b
+        .iter()
+        .any(|c| c.program == "systemctl" && c.args == ["daemon-reload"]));
+
+    // Case (c): stale baseline exists while dnsproxy.service and 00-recovery-dns.conf are absent
+    // and 99-vm-init-dnsproxy.conf still remains -> must restore DNS rather than returning Drift.
+    let tmp_c = tempdir().expect("tempdir c");
+    let layout_c = test_layout(tmp_c.path());
+    let state_c = StateStore::open(layout_c.state_file.clone());
+    let dropin_c = tmp_c
+        .path()
+        .join("etc/systemd/resolved.conf.d/99-vm-init-dnsproxy.conf");
+    fs::create_dir_all(dropin_c.parent().expect("parent")).expect("mkdir");
+    fs::write(&dropin_c, "[Resolve]\nDNS=127.0.0.1:5353\n").expect("write dropin");
+    let mut rec_c = Reconciler::new(layout_c.state_dir.clone(), ReconcileOptions::default());
+    rec_c
+        .accept(
+            ModuleId::Dns,
+            "dns.configuration",
+            None,
+            "{}",
+            "{\"old\":true}",
+            false,
+        )
+        .expect("seed stale dns baseline");
+    let sys_c = FakeSystem::new(&["systemctl", "getent", "resolvectl", "ip"]).with_probe(
+        |prog, args| match (prog, args) {
+            ("systemctl", ["is-active", "--quiet", "dnsproxy"]) => fail_out(3, "inactive"),
+            ("ip", ["-o", "link", "show"]) => {
+                ok_out("1: lo: <LOOPBACK>\n2: eth0: <BROADCAST> mtu 1500\n")
+            }
+            _ => ok_out(""),
+        },
+    );
+    let mut inv_c = Inventory::default();
+    inv_c.dns.managed = true;
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout_c,
+            &state_c,
+            &mut rec_c,
+            &mut inv_c,
+            &sys_c,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp_c.path().to_path_buf()),
+        );
+        assert_eq!(
+            DnsModule.remove(&mut ctx).expect("remove stale baseline"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(!dropin_c.exists());
+    assert!(!inv_c.dns.managed);
+    let recorded_c = sys_c.recorded();
+    assert!(recorded_c
+        .iter()
+        .any(|c| c.program == "resolvectl" && c.args == ["revert", "eth0"]));
+    assert!(recorded_c
+        .iter()
+        .any(|c| c.program == "systemctl" && c.args == ["restart", "systemd-resolved"]));
+    assert!(recorded_c
+        .iter()
+        .any(|c| c.program == "getent" && c.args == ["hosts", "example.com"]));
 }

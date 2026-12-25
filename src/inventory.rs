@@ -322,7 +322,7 @@ impl Inventory {
                         .apt
                         .installed_packages
                         .iter()
-                        .any(|pkg| !protected.contains(pkg))
+                        .any(|pkg| !crate::modules::is_pkg_protected(pkg, protected))
             }
             ModuleId::Shell => {
                 !self.shell.accounts.is_empty()
@@ -330,9 +330,51 @@ impl Inventory {
                         .shell
                         .installed_packages
                         .iter()
-                        .any(|pkg| !protected.contains(pkg))
+                        .any(|pkg| !crate::modules::is_pkg_protected(pkg, protected))
             }
-            _ => true,
+            ModuleId::Yazi => {
+                !(self.yazi.installed_package
+                    && crate::modules::is_pkg_protected("yazi", protected))
+            }
+            ModuleId::GithubTools => {
+                self.github_tools.act_managed
+                    || (self.github_tools.gh_managed
+                        && !(self.github_tools.gh_installed_package
+                            && crate::modules::is_pkg_protected("gh", protected)))
+            }
+            ModuleId::Docker => {
+                !(!self.docker.installed_packages.is_empty()
+                    && self
+                        .docker
+                        .installed_packages
+                        .iter()
+                        .any(|pkg| crate::modules::is_pkg_protected(pkg, protected)))
+            }
+            ModuleId::GithubReleases => self.github_releases.items.values().any(|item| match &item
+                .kind
+            {
+                ReleaseInstallKind::Binary { .. } => true,
+                ReleaseInstallKind::Deb { package } => {
+                    !crate::modules::is_pkg_protected(package, protected)
+                }
+            }),
+            ModuleId::Ufw => {
+                self.ufw.managed
+                    || (self.ufw.installed_package
+                        && !crate::modules::is_pkg_protected("ufw", protected))
+            }
+            ModuleId::Fail2ban => {
+                self.fail2ban.managed
+                    || (self.fail2ban.installed_package
+                        && !crate::modules::is_pkg_protected("fail2ban", protected))
+            }
+            ModuleId::Dns => {
+                self.dns.managed
+                    || self.dns.installed_dnsproxy
+                    || (self.dns.installed_dnsutils
+                        && !crate::modules::is_pkg_protected("dnsutils", protected))
+            }
+            ModuleId::Kernel | ModuleId::Python => true,
         }
     }
 

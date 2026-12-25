@@ -3831,3 +3831,121 @@ docker:
     assert!(inv.docker.service_managed);
     assert!(inv.docker.managed);
 }
+
+#[test]
+fn github_tools_act_no_upgrade_does_not_claim_preexisting_act() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let act_bin = tmp.path().join("usr/local/bin/act");
+    fs::create_dir_all(act_bin.parent().expect("bin")).expect("mkdir bin");
+    fs::write(&act_bin, b"preexisting-act").expect("write act");
+
+    let cfg_on = load_and_validate("github_tools:\n  enabled: true\n  gh: false\n  act: true\n")
+        .expect("cfg on");
+    let cfg_off = load_and_validate("github_tools:\n  enabled: false\n").expect("cfg off");
+
+    let sys = FakeSystem::new(&["bash", "act"]).with_probe(|prog, args| match (prog, args) {
+        ("act", ["--version"]) => ok_out("act version 0.2.68\n"),
+        _ => ok_out(""),
+    });
+
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
+    let gh_mod = module_by_id(ModuleId::GithubTools);
+
+    {
+        let mut ctx = make_ctx(
+            &cfg_on,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                no_upgrade: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(gh_mod.apply(&mut ctx).expect("apply"), ModuleOutcome::Ok);
+        assert_eq!(ctx.tally.current, 1);
+    }
+
+    assert!(!inv.github_tools.act_managed);
+    assert!(inv.github_tools.act_path.is_none());
+    assert!(!inv.github_tools.managed);
+
+    {
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(gh_mod.remove(&mut ctx).expect("remove"), ModuleOutcome::Ok);
+    }
+    assert!(
+        act_bin.is_file(),
+        "pre-existing /usr/local/bin/act must not be deleted when act was never owned"
+    );
+}
+
+#[test]
+fn apt_remove_packages_short_circuits_when_apt_blocked() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let cfg = load_and_validate("apt:\n  enabled: false\n").expect("cfg");
+    let sys = FakeSystem::new(&["apt-get", "dpkg-query"]).with_probe(|prog, _| match prog {
+        "dpkg-query" => ok_out("install ok installed\n"),
+        _ => ok_out(""),
+    });
+
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
+    let mut ctx = make_ctx(
+        &cfg,
+        &layout,
+        &state,
+        &mut rec,
+        &mut inv,
+        &sys,
+        &[],
+        ModuleFlags::default(),
+        None,
+        None,
+    );
+    ctx.apt_blocked = true;
+
+    // Empty candidate list stays a no-op even when apt_blocked is set.
+    let empty_report = apt_remove_packages(&mut ctx, ModuleId::Apt, &[], &BTreeSet::new())
+        .expect("empty removal must not fail");
+    assert!(empty_report.removed.is_empty());
+
+    // Installed unprotected candidate must error immediately without calling apt-get -s or run_apt.
+    let err = apt_remove_packages(
+        &mut ctx,
+        ModuleId::Apt,
+        &["ripgrep".to_string()],
+        &BTreeSet::new(),
+    )
+    .expect_err("blocked apt removal must return Err");
+    assert!(
+        err.to_string().contains("apt blocked"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !sys.recorded().iter().any(|c| c.program == "apt-get"),
+        "apt-get must not be invoked when apt_blocked is set: {:?}",
+        sys.recorded()
+    );
+}

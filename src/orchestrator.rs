@@ -16,7 +16,7 @@ use crate::config::accounts::{resolve_accounts, AccountSelection, TargetAccount}
 use crate::config::{default_yaml, validate_forge_url, Config, ConfigError, ModuleId};
 use crate::events::{AppEvent, LogLevel, NoteKind};
 use crate::forge::ForgeClient;
-use crate::inventory::{Inventory, InventoryLoadState};
+use crate::inventory::{Inventory, InventoryLoadState, ReleaseInstallKind};
 use crate::layout::{write_atomic_file, Layout, LayoutError, ManagedMeta, DEFAULT_REPO};
 use crate::modules::ufw::detect_ssh_connection;
 use crate::modules::{
@@ -1567,7 +1567,37 @@ fn held_packages_count(inventory: &Inventory, id: ModuleId, protected: &BTreeSet
             .iter()
             .filter(|p| is_pkg_protected(p, protected))
             .count(),
-        _ => 0,
+        ModuleId::Yazi => {
+            usize::from(inventory.yazi.installed_package && is_pkg_protected("yazi", protected))
+        }
+        ModuleId::GithubTools => usize::from(
+            inventory.github_tools.gh_installed_package && is_pkg_protected("gh", protected),
+        ),
+        ModuleId::Docker => inventory
+            .docker
+            .installed_packages
+            .iter()
+            .filter(|p| is_pkg_protected(p, protected))
+            .count(),
+        ModuleId::GithubReleases => inventory
+            .github_releases
+            .items
+            .values()
+            .filter(|item| match &item.kind {
+                ReleaseInstallKind::Binary { .. } => false,
+                ReleaseInstallKind::Deb { package } => is_pkg_protected(package, protected),
+            })
+            .count(),
+        ModuleId::Ufw => {
+            usize::from(inventory.ufw.installed_package && is_pkg_protected("ufw", protected))
+        }
+        ModuleId::Fail2ban => usize::from(
+            inventory.fail2ban.installed_package && is_pkg_protected("fail2ban", protected),
+        ),
+        ModuleId::Dns => {
+            usize::from(inventory.dns.installed_dnsutils && is_pkg_protected("dnsutils", protected))
+        }
+        ModuleId::Kernel | ModuleId::Python => 0,
     }
 }
 

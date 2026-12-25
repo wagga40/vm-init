@@ -2426,3 +2426,99 @@ fn plain_sink_counts_distinct_modules_with_needs_action_and_removed_action_note(
         "expected distinct union count of 2 modules, got:\n{rendered}"
     );
 }
+
+#[test]
+fn orchestrator_reports_held_packages_count_for_disabled_protected_modules() {
+    let temp = TempDir::new().expect("tempdir");
+    let layout = make_layout(&temp);
+    let runner = MockSystem::new(&[]);
+
+    let mut inv = Inventory::default();
+    inv.yazi.managed = true;
+    inv.yazi.installed_package = true;
+    inv.yazi.repo_managed = true;
+    inv.github_tools.managed = true;
+    inv.github_tools.gh_managed = true;
+    inv.github_tools.gh_installed_package = true;
+    inv.docker.managed = true;
+    inv.docker
+        .installed_packages
+        .insert("docker-ce".to_string());
+    inv.docker.repo_managed = true;
+    inv.docker.service_managed = true;
+    inv.github_releases.managed = true;
+    inv.github_releases.items.insert(
+        "somo".to_string(),
+        vm_init::inventory::ManagedReleaseItem {
+            kind: vm_init::inventory::ReleaseInstallKind::Deb {
+                package: "somo".to_string(),
+            },
+            source: "custom:somo".to_string(),
+        },
+    );
+
+    let mut cfg = Config::default();
+    cfg.apt.enabled = true;
+    cfg.apt.packages.insert(
+        "tools".to_string(),
+        vec![
+            "yazi".to_string(),
+            "gh".to_string(),
+            "docker-ce".to_string(),
+            "somo".to_string(),
+        ],
+    );
+    cfg.shell.enabled = false;
+    cfg.yazi.enabled = false;
+    cfg.github_tools.enabled = false;
+    cfg.docker.enabled = false;
+    cfg.github_releases.enabled = false;
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut orch = Orchestrator::new(
+        &runner,
+        None,
+        layout,
+        cfg,
+        sample_accounts(),
+        ModuleFlags::default(),
+        vec![],
+        vec![],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("20261225T185500Z-held-pkgs")
+    .with_inventory(InventoryLoadState::Loaded(inv))
+    .with_modules(vec![
+        Box::new(RemovalStubModule::new(ModuleId::Apt, Arc::clone(&events))),
+        Box::new(RemovalStubModule::new(ModuleId::Yazi, Arc::clone(&events))),
+        Box::new(RemovalStubModule::new(
+            ModuleId::GithubTools,
+            Arc::clone(&events),
+        )),
+        Box::new(RemovalStubModule::new(
+            ModuleId::Docker,
+            Arc::clone(&events),
+        )),
+        Box::new(RemovalStubModule::new(ModuleId::GithubReleases, events)),
+    ]);
+
+    let summary = orch.run_plan().expect("run_plan");
+    for id in [
+        ModuleId::Yazi,
+        ModuleId::GithubTools,
+        ModuleId::Docker,
+        ModuleId::GithubReleases,
+    ] {
+        let rec = summary
+            .modules
+            .iter()
+            .find(|m| m.module == id)
+            .expect("module record");
+        assert_eq!(rec.status, ModuleStatus::Skipped, "{id:?} should skip");
+        assert_eq!(
+            rec.detail, "disabled; 1 pkg(s) held by enabled modules",
+            "{id:?} detail mismatch"
+        );
+    }
+}

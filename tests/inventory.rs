@@ -445,6 +445,142 @@ fn actionable_removal_returns_false_when_only_protected_apt_packages_remain() {
 }
 
 #[test]
+fn actionable_removal_respects_protected_packages_across_all_modules() {
+    let mut cfg = Config::default();
+    cfg.apt.enabled = false;
+    cfg.shell.enabled = false;
+    cfg.yazi.enabled = false;
+    cfg.github_tools.enabled = false;
+    cfg.docker.enabled = false;
+    cfg.github_releases.enabled = false;
+    cfg.ufw.enabled = false;
+    cfg.fail2ban.enabled = false;
+    cfg.dns.enabled = false;
+
+    let mut inv = Inventory {
+        apt: AptInventory {
+            managed: true,
+            installed_packages: BTreeSet::from(["fish:amd64".to_string()]),
+            legacy_untracked: false,
+        },
+        shell: ShellInventory {
+            managed: true,
+            installed_packages: BTreeSet::from(["fish:amd64".to_string()]),
+            accounts: BTreeMap::new(),
+        },
+        yazi: YaziInventory {
+            managed: true,
+            installed_package: true,
+            repo_managed: true,
+        },
+        github_tools: GithubToolsInventory {
+            managed: true,
+            gh_managed: true,
+            gh_installed_package: true,
+            act_managed: false,
+            act_path: None,
+        },
+        docker: DockerInventory {
+            managed: true,
+            installed_packages: BTreeSet::from([
+                "docker-ce".to_string(),
+                "docker-ce-cli".to_string(),
+            ]),
+            repo_managed: true,
+            service_managed: true,
+            group_users: BTreeSet::from(["alice".to_string()]),
+        },
+        github_releases: GithubReleasesInventory {
+            managed: true,
+            items: BTreeMap::from([(
+                "somo".to_string(),
+                ManagedReleaseItem {
+                    kind: ReleaseInstallKind::Deb {
+                        package: "somo".to_string(),
+                    },
+                    source: "custom:somo".to_string(),
+                },
+            )]),
+        },
+        ufw: UfwInventory {
+            managed: false,
+            installed_package: true,
+        },
+        fail2ban: Fail2banInventory {
+            managed: false,
+            installed_package: true,
+        },
+        dns: DnsInventory {
+            managed: false,
+            installed_dnsproxy: false,
+            installed_dnsutils: false,
+            installed_systemd_resolved: true,
+            recovered: true,
+        },
+        ..Default::default()
+    };
+
+    let protected = BTreeSet::from([
+        "fish".to_string(),
+        "yazi".to_string(),
+        "gh".to_string(),
+        "docker-ce".to_string(),
+        "somo".to_string(),
+        "ufw".to_string(),
+        "fail2ban".to_string(),
+        "dnsutils".to_string(),
+    ]);
+
+    for id in [
+        ModuleId::Apt,
+        ModuleId::Shell,
+        ModuleId::Yazi,
+        ModuleId::GithubTools,
+        ModuleId::Docker,
+        ModuleId::GithubReleases,
+        ModuleId::Ufw,
+        ModuleId::Fail2ban,
+        ModuleId::Dns,
+    ] {
+        assert!(
+            !inv.has_actionable_removal(id, &cfg, &protected),
+            "{id:?} should not have actionable removal when only protected items remain"
+        );
+    }
+
+    // Dns with only installed_systemd_resolved=true is non-actionable even with empty protected set.
+    assert!(!inv.has_actionable_removal(ModuleId::Dns, &cfg, &BTreeSet::new()));
+    inv.dns.installed_dnsutils = true;
+    assert!(!inv.has_actionable_removal(ModuleId::Dns, &cfg, &protected));
+    assert!(inv.has_actionable_removal(ModuleId::Dns, &cfg, &BTreeSet::new()));
+    inv.dns.installed_dnsutils = false;
+    inv.dns.installed_dnsproxy = true;
+    assert!(inv.has_actionable_removal(ModuleId::Dns, &cfg, &protected));
+
+    // Actionable again when unprotected or non-package resources remain.
+    assert!(inv.has_actionable_removal(ModuleId::Apt, &cfg, &BTreeSet::new()));
+    assert!(inv.has_actionable_removal(ModuleId::Shell, &cfg, &BTreeSet::new()));
+    assert!(inv.has_actionable_removal(ModuleId::Yazi, &cfg, &BTreeSet::new()));
+    assert!(inv.has_actionable_removal(ModuleId::Docker, &cfg, &BTreeSet::new()));
+    inv.github_tools.act_managed = true;
+    assert!(inv.has_actionable_removal(ModuleId::GithubTools, &cfg, &protected));
+    inv.github_releases.items.insert(
+        "bat".to_string(),
+        ManagedReleaseItem {
+            kind: ReleaseInstallKind::Binary {
+                path: "/usr/local/bin/bat".to_string(),
+            },
+            source: "custom:bat".to_string(),
+        },
+    );
+    assert!(inv.has_actionable_removal(ModuleId::GithubReleases, &cfg, &protected));
+    inv.ufw.managed = true;
+    assert!(inv.has_actionable_removal(ModuleId::Ufw, &cfg, &protected));
+    inv.fail2ban.managed = true;
+    assert!(inv.has_actionable_removal(ModuleId::Fail2ban, &cfg, &protected));
+}
+
+#[test]
 fn state_store_remove_and_entries_with_prefix() {
     let tmp = tempdir().unwrap();
     let state_path = tmp.path().join("state/state");

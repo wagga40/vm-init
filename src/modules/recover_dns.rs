@@ -227,6 +227,7 @@ fn cleanup_after_recovery(
                 inv.dns.managed = false;
                 inv.dns.recovered = true;
                 inv.dns.installed_dnsproxy = false;
+                inv.dns.installed_systemd_resolved = false;
                 inv.save(state_dir).map_err(|err| {
                     ModuleError::VerificationFailed(format!("Failed to update inventory: {err}"))
                 })?;

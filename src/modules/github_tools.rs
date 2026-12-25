@@ -518,9 +518,10 @@ fn install_act(ctx: &mut ModuleCtx<'_>) -> Result<()> {
         pre = act_version(ctx);
         if !ctx.flags.should_force() && !ctx.flags.should_upgrade() {
             let ver = format!("v{}", pre.as_deref().unwrap_or("unknown"));
-            ctx.inventory.github_tools.act_managed = true;
-            ctx.inventory.github_tools.act_path = Some(format!("{ACT_BIN_DIR}/act"));
-            ctx.inventory.github_tools.managed = true;
+            if ctx.inventory.github_tools.act_managed {
+                ctx.inventory.github_tools.act_path = Some(format!("{ACT_BIN_DIR}/act"));
+                ctx.inventory.github_tools.managed = true;
+            }
             ctx.record_current(ModuleId::GithubTools, "act", Some(&ver));
             return Ok(());
         }

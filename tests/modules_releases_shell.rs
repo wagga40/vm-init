@@ -3419,3 +3419,183 @@ fn shell_remove_strips_bashrc_preserving_mode_and_decoys_without_bak_and_keeps_p
     assert!(inv_c.shell.installed_packages.contains("zoxide"));
     assert!(!drift_runner.recorded().iter().any(|c| c.kind == "run_apt"));
 }
+
+#[test]
+fn shell_legacy_account_preserves_none_original_shell_across_apply_and_restores_bash_on_remove() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let sys_root = tmp.path().join("sys");
+
+    for rel in ["usr/bin/fish", "bin/bash"] {
+        let p = sys_root.join(rel);
+        fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        fs::write(&p, b"#!/bin/sh\n").expect("write shell stub");
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).expect("chmod shell stub");
+    }
+
+    let alice_home = tmp.path().join("home/alice");
+    let bob_home = tmp.path().join("home/bob");
+    let alice_file = alice_home.join(".config/fish/conf.d/90-vm-init.fish");
+    fs::create_dir_all(alice_file.parent().expect("alice fish dir")).expect("mkdir alice");
+    fs::create_dir_all(&bob_home).expect("mkdir bob");
+
+    let cfg_on = load_and_validate(
+        r#"
+shell:
+  enabled: true
+  default_shell: fish
+  fisher: false
+  tide: false
+"#,
+    )
+    .expect("cfg on");
+    let cfg_off = load_and_validate("shell: { enabled: false }\n").expect("cfg off");
+
+    let alice_home_s = alice_home.to_string_lossy().into_owned();
+    let bob_home_s = bob_home.to_string_lossy().into_owned();
+    let alice_home_p = alice_home_s.clone();
+    let bob_home_p = bob_home_s.clone();
+    let runner = FakeSystem::new(&["chsh", "getent", "fish", "dpkg-query"])
+        .with_disk_user_writes()
+        .with_probe(move |prog, args| match (prog, args) {
+            ("getent", ["passwd", "alice"]) => ok_out(&format!(
+                "alice:x:1000:1000::{alice_home_p}:/usr/bin/fish\n"
+            )),
+            ("getent", ["passwd", "bob"]) => {
+                ok_out(&format!("bob:x:1001:1001::{bob_home_p}:/usr/bin/fish\n"))
+            }
+            ("dpkg-query", _) => ok_out("install ok installed"),
+            _ => ok_out(""),
+        });
+
+    let alice_acct = TargetAccount {
+        name: "alice".to_string(),
+        uid: 1000,
+        gid: 1000,
+        home: alice_home.clone(),
+        shell: "/usr/bin/fish".to_string(),
+    };
+    let bob_acct = TargetAccount {
+        name: "bob".to_string(),
+        uid: 1001,
+        gid: 1001,
+        home: bob_home.clone(),
+        shell: "/usr/bin/fish".to_string(),
+    };
+
+    let mut inv = Inventory::default();
+    inv.shell.managed = true;
+    inv.shell.accounts.insert(
+        "alice".to_string(),
+        vm_init::inventory::ManagedShellAccount {
+            uid: 1000,
+            home: alice_home_s,
+            original_shell: None,
+            managed_shell: "fish".to_string(),
+            managed_files: std::collections::BTreeSet::from([alice_file
+                .to_string_lossy()
+                .into_owned()]),
+            bashrc_hook: None,
+            fisher_installed: false,
+            tide_installed: false,
+        },
+    );
+
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+
+    let target_users = [alice_acct, bob_acct];
+
+    // First apply (Apply branch): alice (legacy, original_shell=None) keeps None;
+    // bob (genuinely new account already on fish) records Some("/usr/bin/fish").
+    {
+        let mut ctx = make_ctx(
+            &cfg_on,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &runner,
+            None,
+            &target_users,
+            ModuleFlags::default(),
+            None,
+            Some(sys_root.clone()),
+        );
+        assert_eq!(
+            ShellModule.apply(&mut ctx).expect("first apply"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(
+        inv.shell.accounts["alice"].original_shell.is_none(),
+        "Apply branch must preserve original_shell=None for legacy account"
+    );
+    assert_eq!(
+        inv.shell.accounts["bob"].original_shell.as_deref(),
+        Some("/usr/bin/fish"),
+        "new account already on fish must preserve Some(\"/usr/bin/fish\")"
+    );
+
+    // Second apply (Unchanged branch): alice still keeps original_shell=None.
+    {
+        let mut ctx = make_ctx(
+            &cfg_on,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &runner,
+            None,
+            &target_users,
+            ModuleFlags::default(),
+            None,
+            Some(sys_root.clone()),
+        );
+        assert_eq!(
+            ShellModule.apply(&mut ctx).expect("second apply"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(
+        inv.shell.accounts["alice"].original_shell.is_none(),
+        "Unchanged branch must preserve original_shell=None for legacy account"
+    );
+
+    // Remove: alice falls back to /bin/bash while bob keeps /usr/bin/fish.
+    let before_remove = runner.recorded().len();
+    {
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &runner,
+            None,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(sys_root),
+        );
+        assert_eq!(
+            ShellModule.remove(&mut ctx).expect("remove"),
+            ModuleOutcome::Ok
+        );
+    }
+    let chsh_calls: Vec<_> = runner.recorded()[before_remove..]
+        .iter()
+        .filter(|c| c.program == "chsh")
+        .cloned()
+        .collect();
+    assert!(
+        chsh_calls
+            .iter()
+            .any(|c| c.args == ["-s", "/bin/bash", "alice"]),
+        "expected chsh -s /bin/bash alice, got: {chsh_calls:?}"
+    );
+    assert!(
+        !chsh_calls.iter().any(|c| c.args.iter().any(|a| a == "bob")),
+        "new account bob whose original shell was fish must not be chsh'd: {chsh_calls:?}"
+    );
+}
