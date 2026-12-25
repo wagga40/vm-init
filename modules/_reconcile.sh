@@ -141,10 +141,10 @@ reconcile_account_legacy() {
 
 inspect_service() {
   local module="$1" service="$2" legacy=0 actual
-  actual=$(systemctl is-enabled "$service" 2>/dev/null) || { [[ -n "$actual" ]] || actual=absent; }
+  actual=$(vm_probe systemctl is-enabled "$service" 2>/dev/null) || { [[ -n "$actual" ]] || actual=absent; }
   if reconcile_legacy "$module"; then legacy=1; fi
   reconcile_decide "$module.service.$service" enabled "$actual" "$legacy" || return 1
-  if ! systemctl is-active --quiet "$service"; then
+  if ! vm_probe systemctl is-active --quiet "$service"; then
     reconcile_report "$module.service.$service.runtime" pending active stopped 'service needs starting'
   fi
 }
@@ -184,7 +184,7 @@ reconcile_file() {
 
 reconcile_service() {
   local module="$1" service="$2" legacy="${3:-0}" actual key="$1.service.$2"
-  actual=$(systemctl is-enabled "$service" 2>/dev/null) || { [[ -n "$actual" ]] || return 1; }
+  actual=$(vm_probe systemctl is-enabled "$service" 2>/dev/null) || { [[ -n "$actual" ]] || return 1; }
   reconcile_decide "$key" enabled "$actual" "$legacy" || return 1
   [[ "$RECONCILE_ACTION" != drift ]] || return 2
   if [[ "$RECONCILE_ACTION" == apply ]]; then
@@ -193,23 +193,23 @@ reconcile_service() {
       if [[ "$actual" == masked ]]; then
         run_quiet systemctl unmask "$service" || return 1
         local unmasked
-        unmasked=$(systemctl is-enabled "$service" 2>/dev/null) || { [[ -n "$unmasked" ]] || return 1; }
+        unmasked=$(vm_probe systemctl is-enabled "$service" 2>/dev/null) || { [[ -n "$unmasked" ]] || return 1; }
         reconcile_checkpoint "$key" "$unmasked" || return 1
       fi
       run_quiet systemctl enable "$service" || return 1
-      systemctl is-enabled --quiet "$service" || return 1
+      vm_probe systemctl is-enabled --quiet "$service" || return 1
       reconcile_accept "$key" enabled enabled true || return 1
     fi
   else
     reconcile_accept "$key" enabled enabled || return 1
   fi
-  if ! systemctl is-active --quiet "$service"; then
+  if ! vm_probe systemctl is-active --quiet "$service"; then
     if reconcile_readonly; then
       reconcile_report "$key.runtime" pending active stopped 'service needs starting'
       [[ "${VM_INIT_VERIFY:-0}" != 1 ]] || return 1
     else
       run_quiet systemctl start "$service" || return 1
-      systemctl is-active --quiet "$service" || return 1
+      vm_probe systemctl is-active --quiet "$service" || return 1
       reconcile_report "$key.runtime" in_sync active active 'service started' true
     fi
   fi
@@ -259,7 +259,7 @@ reconcile_key_valid() (
   local key_home
   key_home=$(mktemp -d) || return 1
   trap 'rm -rf "$key_home"' EXIT
-  gpg --homedir "$key_home" --batch --no-options --show-keys "$1" >/dev/null 2>&1
+  vm_probe gpg --homedir "$key_home" --batch --no-options --show-keys "$1" >/dev/null 2>&1
 )
 
 # Apt sources and keys form one resource. Existing keys are accepted only when
@@ -298,7 +298,7 @@ reconcile_repository() (
     reconcile_key_valid "$stage/download" || { log_fail "$module: invalid repository signing key"; return 1; }
     if head -n 1 "$stage/download" | grep -q '^-----BEGIN PGP'; then
       mkdir "$stage/gnupg"; chmod 700 "$stage/gnupg"
-      gpg --homedir "$stage/gnupg" --batch --dearmor --output "$stage/key" "$stage/download" || return 1
+      vm_probe gpg --homedir "$stage/gnupg" --batch --dearmor --output "$stage/key" "$stage/download" || return 1
     else cp "$stage/download" "$stage/key" || return 1; fi
     wanted_key=$(reconcile_file_value "$stage/key") || return 1
     desired=$(jq -cnS --arg source "$source_line" --arg key "$wanted_key" '{source:$source,key:$key}') || return 1

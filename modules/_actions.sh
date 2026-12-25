@@ -31,9 +31,64 @@ load_failed_run() {
   VM_INIT_NO_UPGRADE=$(state_get last.no_upgrade 2>/dev/null || echo 0)
 }
 
+wizard_read() {
+  local prompt="$1" rc=0
+  if [[ ${VM_INIT_DISPLAY:-0} == 1 ]]; then printf '\035%s\n' "$prompt"; else printf '%s' "$prompt"; fi
+  IFS= read -r -t "${VM_INIT_PROMPT_TIMEOUT:-600}" answer || rc=$?
+  if (( rc > 128 )); then
+    log_warn 'Setup timed out. No configuration saved or modules applied.'
+    return 124
+  elif (( rc != 0 )); then
+    log_info 'Input closed. No configuration saved or modules applied.'
+    return 1
+  fi
+}
+
+wizard_choices() {
+  local choices=() choice selected='' answer
+  printf 'Set up this machine\n\n'
+  log_info "Enter accepts defaults. Type :back to go back or :quit to cancel. Timeout ${VM_INIT_PROMPT_TIMEOUT:-600}s per prompt."
+  while :; do
+    wizard_read "Accounts (comma-separated) [$account]: " || return $?
+    case "$answer" in
+      :quit) return 2 ;;
+      :back) log_info 'This is the first step. Type :quit to cancel.'; continue ;;
+    esac
+    VM_INIT_USER_OPTION="${answer:-$account}" VM_INIT_ALL_USERS=0
+    resolve_target_users || continue
+    account="${VM_INIT_TARGET_USERS// /,}"
+    printf '\n  1  Shell     Fish and shell utilities\n  2  Docker    Engine, Compose and account access\n  3  Python    Shared pipx tools\n  4  Tools     GitHub release binaries\n\n'
+    while :; do
+      wizard_read "Features by number or name, or none [${features:-none}]: " || return $?
+      case "$answer" in
+        :back) break ;;
+        :quit) return 2 ;;
+        '') return 0 ;;
+        none) features=''; return 0 ;;
+      esac
+      answer=${answer// /}
+      if [[ ",$answer," == *,,* ]]; then log_fail 'Choose one or more features, or none'; continue; fi
+      IFS=, read -ra choices <<< "$answer"
+      selected=''
+      for choice in "${choices[@]}"; do
+        case "$choice" in
+          1|shell) choice=shell ;;
+          2|docker) choice=docker ;;
+          3|python) choice=python ;;
+          4|tools) choice=tools ;;
+          *) log_fail "Unknown feature '$choice'. Choose 1–4, a feature name or none."; continue 2 ;;
+        esac
+        if [[ ",$selected," != *",$choice,"* ]]; then selected+="${selected:+,}$choice"; fi
+      done
+      features="$selected"
+      return 0
+    done
+  done
+}
+
 setup_wizard() {
   check_config_tools || return 1
-  local account features="${VM_INIT_FEATURES:-}" answer json users original="$CONFIG" feature template=false
+  local account features="${VM_INIT_FEATURES:-}" json users original="$CONFIG" feature template=false
   local choices=()
   case "$VM_INIT_CONFIG_ORIGIN" in 'shipped default'|'embedded default') template=true ;; esac
   VM_INIT_SETUP_DEST="$VM_INIT_CONFIG_DIR/vm-init.yml"
@@ -56,12 +111,7 @@ setup_wizard() {
       if .github_releases.enabled then "tools" else empty end] | join(",")' <<< "$json") || return 1
   fi
   if [[ "${VM_INIT_YES:-0}" != 1 && "${VM_INIT_DRY_RUN:-0}" != 1 ]]; then
-    printf 'Set up this machine\n\nAccounts (comma-separated) [%s]: ' "$account"
-    read -r answer || return 1
-    account="${answer:-$account}"
-    printf 'Features: shell, docker, python, tools (or none)\nChoose a comma-separated list [%s]: ' "${features:-none}"
-    read -r answer || return 1
-    features="${answer:-$features}"
+    wizard_choices || return $?
   fi
   [[ "$features" != none ]] || features=''
   if [[ -n "$features" ]]; then
@@ -93,10 +143,13 @@ setup_wizard() {
 # discover newer candidates; a plan never claims an unfetched version is exact.
 plan_apt_packages() {
   command -v dpkg-query >/dev/null && command -v apt-cache >/dev/null || return 0
+  (( $# )) || return 0
   local package installed candidate action
+  local -A candidates=()
+  apt_candidates candidates "$@" || log_info 'Local package versions unavailable. Candidates shown as unknown.'
   for package in "$@"; do
     installed=$(apt_installed_version "$package")
-    candidate=$(apt-cache policy "$package" 2>/dev/null | awk '/Candidate:/ { print $2; exit }' || true)
+    candidate="${candidates[$package]:-}"
     action=install
     if [[ -n "$installed" ]]; then
       if should_force; then action=reinstall
@@ -122,9 +175,15 @@ confirm_setup_plan() {
   done
   printf '\nSave configuration to: %s\n' "$VM_INIT_SETUP_DEST"
   if [[ "${VM_INIT_YES:-0}" != 1 ]]; then
-    printf 'Apply these changes? [y/N]: '
-    read -r answer || return 1
-    case "$answer" in y|Y|yes) ;; *) log_info 'Setup cancelled; no configuration saved or modules applied'; return 2 ;; esac
+    while :; do
+      wizard_read 'Apply these changes? [y/N] (:back to edit): ' || return $?
+      case "$answer" in
+        y|Y|yes|YES) break ;;
+        :back) return 3 ;;
+        ''|n|N|no|NO|:quit) log_info 'Setup cancelled. No configuration saved or modules applied.'; return 2 ;;
+        *) log_fail 'Choose yes, no or :back.' ;;
+      esac
+    done
   fi
   # The configuration is only persisted after the user has reviewed the plan.
   if [[ -f "$VM_INIT_SETUP_DEST" ]]; then

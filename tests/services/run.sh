@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Real firewall and resolver tests, restricted to a disposable container.
+# Real package, firewall and resolver tests, restricted to a disposable container.
 set -euo pipefail
 service_test_failure() {
   local line="$1" failed_command="$2" log
@@ -19,6 +19,51 @@ mkdir -p /work
 cp /src/vm-init.sh /src/VERSION /work/
 cp -a /src/modules /work/
 cd /work
+
+# Exercise apt and dpkg without making a network request. APT must not
+# detach maintainer scripts from the job group when the operator cancels.
+(
+  umask 022
+  mkdir -p package-test/pkg/DEBIAN
+  cp -R modules vm-init.sh VERSION package-test/
+  cd package-test
+  cat > pkg/DEBIAN/control <<'EOF'
+Package: vm-init-interrupt-test
+Version: 1.0
+Maintainer: Test <test@example.invalid>
+Description: Local cancellation test
+Architecture: all
+EOF
+  cat > pkg/DEBIAN/postinst <<'EOF'
+#!/bin/sh
+touch /tmp/vm-init-started
+sleep 2
+touch /tmp/vm-init-done
+EOF
+  chmod +x pkg/DEBIAN/postinst
+  dpkg-deb --build pkg /tmp/vm-init-test.deb
+  echo 'apt: {enabled: true, packages: {}}' > test.yml
+  echo 'install_apt() { run_quiet apt_get install -y /tmp/vm-init-test.deb; }' > modules/apt.sh
+  export VM_INIT_PREFIX=/work/package-test/installation VM_INIT_STOP_GRACE=.5 VM_INIT_PROGRESS_INTERVAL=.2
+  python3 - <<'PY'
+import os, signal, subprocess, time
+p = subprocess.Popen(['./vm-init.sh', 'apply', '--config', 'test.yml', '--no-log'],
+                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+for _ in range(600):
+    if os.path.exists('/tmp/vm-init-started') or p.poll() is not None:
+        break
+    time.sleep(.05)
+p.send_signal(signal.SIGINT)
+out = p.communicate(timeout=10)[0].decode()
+print(out)
+assert p.returncode == 130 and out.count('dpkg --audit') == 1 and 'repair failed' in out
+time.sleep(2)
+assert not os.path.exists('/tmp/vm-init-done'), 'orphan package script'
+PY
+  dpkg --configure vm-init-interrupt-test
+  test -f /tmp/vm-init-done
+  dpkg --purge vm-init-interrupt-test
+)
 
 # Docker bind-mounts resolv.conf. Give this container its own replaceable file.
 cp /etc/resolv.conf /tmp/container-resolv.conf
@@ -51,7 +96,7 @@ ufw --force enable
 ufw status verbose
 ./vm-init.sh apply --config service-test.yml --only ufw --no-log
 ./vm-init.sh status --config service-test.yml --only ufw
-ufw status | grep -q '195.178.110.30'
+grep -q '195.178.110.30' <<< "$(ufw status)"
 
 # Exercise confirmation and the real systemd rollback timer.
 SSH_CONNECTION='198.51.100.1 4000 192.0.2.1 22' \
@@ -70,8 +115,8 @@ for _ in {1..20}; do
   sleep 1
 done
 [[ ! -f /opt/vm-init/state/firewall-pending ]]
-if ufw status | grep -q '8080/tcp'; then echo 'Firewall timer did not restore previous rules' >&2; exit 1; fi
-ufw status | grep -q '195.178.110.30'
+if grep -q '8080/tcp' <<< "$(ufw status)"; then echo 'Firewall timer did not restore previous rules' >&2; exit 1; fi
+grep -q '195.178.110.30' <<< "$(ufw status)"
 
 # Reconcile the temporary SSH-preservation rule from the simulated session.
 ./vm-init.sh apply --config service-test.yml --only ufw --no-log

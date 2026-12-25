@@ -21,12 +21,12 @@
 run_fish_as() {
   local user="$1" fish_cmd="$2" runner=run_quiet
   # A probe prints its own concise mismatch; do not dump generated Fish code.
-  if [[ "${3:-}" == probe ]]; then runner=run_maybe_timeout; fi
+  if [[ "${3:-}" == probe ]]; then runner=vm_probe; fi
   # shellcheck disable=SC2016  # "$1" is sh's positional arg, not ours
   if [[ "$user" == "root" ]]; then
     "$runner" sh -c 'unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME XDG_RUNTIME_DIR; cd / && exec fish -c "$1"' _ "$fish_cmd" < /dev/null
   else
-    "$runner" sudo -u "$user" -H sh -c 'unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME XDG_RUNTIME_DIR; cd / && exec fish -c "$1"' _ "$fish_cmd" < /dev/null
+    "$runner" sudo -n -u "$user" -H sh -c 'unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME XDG_RUNTIME_DIR; cd / && exec fish -c "$1"' _ "$fish_cmd" < /dev/null
   fi
 }
 
@@ -197,9 +197,9 @@ run_as_user() {
   shift
   # shellcheck disable=SC2016 # positional arguments belong to the child shell
   if [[ "$user" == root ]]; then
-    sh -c 'cd / && exec "$@"' _ "$@"
+    run_maybe_timeout sh -c 'cd / && exec "$@"' _ "$@"
   else
-    sudo -u "$user" -H sh -c 'cd / && exec "$@"' _ "$@"
+    run_maybe_timeout sudo -n -u "$user" -H sh -c 'cd / && exec "$@"' _ "$@"
   fi
 }
 
@@ -237,7 +237,7 @@ bash_aliases_match_for() {
 
 shell_observe_spec() {
   local user="$1" spec="$2" actual file hash hook wanted_hook
-  actual=$(getent passwd "$user" | awk -F: '{print $7}') || return 1
+  actual=$(vm_probe getent passwd "$user" | awk -F: '{print $7}') || return 1
   [[ -n "$actual" ]] || return 1
   file=$(jq -r '.file' <<< "$spec")
   hash=$(reconcile_file_value "$file") || return 1
@@ -255,7 +255,7 @@ inspect_shell_account() {
   local VM_INIT_RESOURCE_LABEL="shell configuration for $user ($managed)"
   export VM_INIT_RESOURCE_LABEL
   if [[ "$shell" == bash ]]; then hook="source $(shell_command "$managed") # vm-init"; fi
-  identity=$(getent passwd "$user" | awk -F: '{print $1 ":" $3 ":" $6}') || return 1
+  identity=$(vm_probe getent passwd "$user" | awk -F: '{print $1 ":" $3 ":" $6}') || return 1
   SHELL_KEY="shell.account.$(printf '%s' "$identity" | _sha256_stdin)"
   SHELL_DESIRED=$(jq -cnS --arg shell "$shell_path" --arg file "$managed" --arg content "$(reconcile_file_value "$expected")" \
     --arg home "$home_dir" --arg hook "$hook" '{shell:$shell,file:$file,content:$content,home:$home,hook:$hook}') || return 1
@@ -358,7 +358,7 @@ install_shell() {
         run_as_user "$user" sh -c 'grep -qxF "$1" "$2" 2>/dev/null || printf "\n%s\n" "$1" >> "$2"' _ "$hook" "$home_dir/.bashrc" || { rm -f "$temp"; return 1; }
         reconcile_checkpoint "$SHELL_KEY" "$(shell_observe_spec "$user" "$SHELL_DESIRED")" || { rm -f "$temp"; return 1; }
       fi
-      if [[ "$(getent passwd "$user" | awk -F: '{print $7}')" != "$shell_path" ]]; then
+      if [[ "$(vm_probe getent passwd "$user" | awk -F: '{print $7}')" != "$shell_path" ]]; then
         if ! chsh -s "$shell_path" "$user"; then rm -f "$temp"; log_fail "Failed to change shell for $user"; return 1; fi
       fi
       changed=true
@@ -404,7 +404,7 @@ verify_shell() {
   if ! render_shell_config "$default_shell" > "$expected"; then rm -f "$expected"; return 1; fi
   while IFS=: read -r user home_dir; do
     [[ -n "$user" ]] || continue
-    actual=$(getent passwd "$user" | awk -F: '{print $7}')
+    actual=$(vm_probe getent passwd "$user" | awk -F: '{print $7}')
     if [[ "$actual" != "$shell_path" ]]; then log_fail "${user}: login shell is ${actual}, expected ${shell_path}"; rc=1; fi
     managed=$(shell_managed_path "$default_shell" "$home_dir")
     if ! cmp -s "$expected" "$managed"; then

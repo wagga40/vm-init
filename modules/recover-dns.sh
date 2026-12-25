@@ -9,4 +9,6 @@ source "$RECOVERY_DIR/_common.sh"
 source "$RECOVERY_DIR/_safety.sh"
 # shellcheck source=modules/_recovery.sh
 source "$RECOVERY_DIR/_recovery.sh"
+vm_display_start "$@"
+validate_runtime || exit 1
 recover_dns_main "$@"

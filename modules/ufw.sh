@@ -61,17 +61,17 @@ inspect_ufw() {
   elif [[ "$saved" != null ]] && old=$(jq -r '.desired' <<< "$saved") && ufw_config_matches "$old"; then
     UFW_OBSERVED=$(jq -r '.observed' <<< "$saved")
   else
-    UFW_OBSERVED=$(LC_ALL=C ufw status verbose) || return 1
+    UFW_OBSERVED=$(LC_ALL=C vm_probe ufw status verbose) || return 1
     UFW_OBSERVED+=$'\n'"IPV6=$(sed -n 's/^IPV6=//p' "${VM_INIT_UFW_ROOT:-}/etc/default/ufw")"
   fi
-  if reconcile_legacy ufw || [[ -n "$(LC_ALL=C ufw show added 2>/dev/null | grep 'vm-init' || true)" ]]; then legacy=1; fi
+  if reconcile_legacy ufw || [[ -n "$(LC_ALL=C vm_probe ufw show added 2>/dev/null | grep 'vm-init' || true)" ]]; then legacy=1; fi
   reconcile_decide ufw.configuration "$UFW_DESIRED" "$UFW_OBSERVED" "$legacy"
 }
 
 ufw_canonical_rule() {
   local rule="${1%% (*}" ports
   if [[ "$rule" =~ ^[0-9,:]+(/(tcp|udp))?$ ]]; then printf '%s\n' "$rule"; return 0; fi
-  ports=$(LC_ALL=C ufw app info "$rule" 2>/dev/null | awk '
+  ports=$(LC_ALL=C vm_probe ufw app info "$rule" 2>/dev/null | awk '
     /^Ports?:/ { collecting=1; next }
     collecting { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); if(length) print }
   ') || ports=''
@@ -159,8 +159,8 @@ ufw_stale_rule_numbers() {
 ufw_rollback() {
   local snapshot="$1"
   restore_paths "$snapshot" || return 1
-  if [[ "$(cat "$snapshot/active")" == 1 ]]; then ufw --force enable && ufw reload
-  else ufw --force disable; fi
+  if [[ "$(cat "$snapshot/active")" == 1 ]]; then vm_probe ufw --force enable && vm_probe ufw reload
+  else vm_probe ufw --force disable; fi
 }
 
 ufw_lock() {
@@ -179,22 +179,23 @@ ufw_schedule_rollback() {
   [[ -z "$root" ]] || return 0
   {
     printf '#!/usr/bin/env bash\nset -euo pipefail\n'
-    declare -f restore_paths ufw_rollback
-    printf 'exec 9>%q\nflock 9\n' "$VM_INIT_STATE_DIR/firewall.lock"
+    declare -f restore_paths ufw_rollback _timeout_bin run_maybe_timeout vm_probe
+    printf 'exec 9>%q\nflock -w 60 9\n' "$VM_INIT_STATE_DIR/firewall.lock"
     printf '[[ -f %q ]] || exit 0\n' "$VM_INIT_STATE_DIR/firewall-pending"
     # shellcheck disable=SC2016 # expanded by the rollback process
     printf '[[ "$(head -n 1 %q)" == %q ]] || exit 0\n' "$VM_INIT_STATE_DIR/firewall-pending" "$snapshot"
     printf 'touch %q\n' "$snapshot/rollback-started"
     printf 'ufw_rollback %q\n' "$snapshot"
     printf 'printf "%%s rolled_back\\n" %q > %q\n' "${VM_INIT_RUN_ID:-unknown}" "$VM_INIT_STATE_DIR/firewall-result"
-    printf 'rm -f %q\n' "$VM_INIT_STATE_DIR/firewall-pending"
+    printf 'rm -f %q %q\n' "$VM_INIT_STATE_DIR/firewall-pending" "$VM_INIT_STATE_DIR/firewall-deadline"
     printf 'rm -rf %q\n' "$snapshot"
   } > "$script"
   chmod 700 "$script"
-  without_run_lock systemd-run --quiet --collect --unit=vm-init-firewall-rollback \
+  without_run_lock timeout --kill-after=5 30 systemd-run --quiet --collect --unit=vm-init-firewall-rollback \
     --timer-property=AccuracySec=1s \
     --on-active="${VM_INIT_FIREWALL_CONFIRM_SECONDS:-120}s" /bin/bash "$script" || return 1
   printf '%s\n%s\n%s\n' "$snapshot" "${SSH_CONNECTION:-}" "${VM_INIT_RUN_ID:-unknown}" > "$VM_INIT_STATE_DIR/firewall-pending"
+  printf '%s\n' "$(( $(date +%s) + ${VM_INIT_FIREWALL_CONFIRM_SECONDS:-120} ))" > "$VM_INIT_STATE_DIR/firewall-deadline"
   printf '%s pending\n' "${VM_INIT_RUN_ID:-unknown}" > "$VM_INIT_STATE_DIR/firewall-result"
 }
 
@@ -214,7 +215,7 @@ confirm_firewall() (
     log_fail "Rollback started but did not complete. Inspect ufw status; backup retained at $snapshot"
     return 1
   fi
-  systemctl stop vm-init-firewall-rollback.timer || return 1
+  vm_probe systemctl stop vm-init-firewall-rollback.timer || return 1
   # The rollback shares firewall.lock and rechecks this file before acting.
   if [[ ! -f "$pending" ]]; then
     log_fail 'The rollback already started; check firewall status before applying again'
@@ -224,7 +225,7 @@ confirm_firewall() (
     reconcile_save "$(reconcile_path ufw.configuration)" "$(cat "$snapshot/baseline.json")" || return 1
     rm -f "$(reconcile_path ufw.configuration).pending"
   fi
-  rm -f "$pending"
+  rm -f "$pending" "$VM_INIT_STATE_DIR/firewall-deadline"
   printf '%s confirmed\n' "${run_id:-unknown}" > "$VM_INIT_STATE_DIR/firewall-result"
   rm -rf "$snapshot"
   log_done 'Firewall changes kept.'
@@ -260,12 +261,12 @@ install_ufw() (
   mkdir -p "$VM_INIT_STATE_DIR"
   snapshot=$(mktemp -d "$VM_INIT_STATE_DIR/firewall.XXXXXX")
   snapshot_paths "$snapshot" "$root/etc/ufw" "$root/etc/default/ufw"
-  if ufw status | grep -q '^Status: active'; then echo 1; else echo 0; fi > "$snapshot/active"
+  if vm_probe ufw status | grep -q '^Status: active'; then echo 1; else echo 0; fi > "$snapshot/active"
   trap '
     rc=$?
     if [[ "$committed" != 1 ]]; then
-      systemctl stop vm-init-firewall-rollback.timer >/dev/null 2>&1 || true
-      rm -f "$VM_INIT_STATE_DIR/firewall-pending"
+      vm_probe systemctl stop vm-init-firewall-rollback.timer >/dev/null 2>&1 || true
+      rm -f "$VM_INIT_STATE_DIR/firewall-pending" "$VM_INIT_STATE_DIR/firewall-deadline"
       log_warn "Firewall setup failed; restoring the previous rules"
       if ufw_rollback "$snapshot"; then
         log_ok "Previous firewall rules restored; no confirmation is needed"
@@ -286,10 +287,10 @@ install_ufw() (
   sed -i "s/^IPV6=.*/IPV6=${ipv6}/" "$root/etc/default/ufw"
   # Add rules before tightening policies, and never take ownership of a rule
   # that another administrator already created.
-  status=$(LC_ALL=C ufw status verbose)
-  added=$(LC_ALL=C ufw show added)
+  status=$(LC_ALL=C vm_probe ufw status verbose)
+  added=$(LC_ALL=C vm_probe ufw show added)
   local have_stale=0
-  if [[ -n "$(ufw_stale_rule_numbers "$desired" "$(LC_ALL=C ufw status numbered)")" ]]; then have_stale=1; fi
+  if [[ -n "$(ufw_stale_rule_numbers "$desired" "$(LC_ALL=C vm_probe ufw status numbered)")" ]]; then have_stale=1; fi
   while IFS= read -r rule; do
     [[ -n "$rule" ]] || continue
     if [[ "$have_stale" == 0 ]] && ufw_rule_present "$rule" "$status" 4 && { [[ "$ipv6" == no ]] || ufw_rule_present "$rule" "$status" 6; }; then
@@ -300,7 +301,7 @@ install_ufw() (
       run_quiet ufw allow "$rule"
     fi
   done <<< "$desired"
-  numbered=$(LC_ALL=C ufw status numbered)
+  numbered=$(LC_ALL=C vm_probe ufw status numbered)
   while read -r number; do
     [[ -n "$number" ]] || continue
     run_quiet ufw --force delete "$number"
@@ -331,7 +332,7 @@ install_ufw() (
 verify_ufw() {
   require_commands ufw || return 1
   local status rules rule incoming outgoing ipv6 actual rc=0
-  status=$(LC_ALL=C ufw status verbose) || return 1
+  status=$(LC_ALL=C vm_probe ufw status verbose) || return 1
   if ! grep -q '^Status: active' <<< "$status"; then
     log_fail 'ufw is installed but not active'; return 1
   fi
@@ -355,7 +356,7 @@ verify_ufw() {
       log_fail "IPv6 allow rule missing: $rule"; rc=1
     fi
   done <<< "$rules"
-  if [[ -n "$(ufw_stale_rule_numbers "$rules" "$(LC_ALL=C ufw status numbered)")" ]]; then
+  if [[ -n "$(ufw_stale_rule_numbers "$rules" "$(LC_ALL=C vm_probe ufw status numbered)")" ]]; then
     log_fail 'Obsolete vm-init firewall rules remain active'; rc=1
   fi
   if (( rc == 0 )); then log_ok 'Firewall active; requested policies and allow rules match'; fi

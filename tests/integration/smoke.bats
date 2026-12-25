@@ -39,26 +39,28 @@ teardown() {
   [[ "$output" == *"Examples:"* ]]
 }
 
-@test "--update in local checkout mode invokes the local git update flow" {
-  run "$VM_INIT_SH" --update
-  # Either the fast-forward path runs ("Updating local checkout at …") or the
-  # script reports a well-formed environment error (no git repo / safe.directory
-  # in CI containers, dirty tree, no upstream, detached HEAD). Both are valid
-  # local-checkout-mode behavior; we just verify the dispatch was correct.
-  [[ "$output" == *"Updating local checkout at"* ]] \
-    || [[ "$output" == *"Not a git repository"* ]] \
-    || [[ "$output" == *"uncommitted changes"* ]] \
-    || [[ "$output" == *"upstream"* ]] \
-    || [[ "$output" == *"Detached HEAD"* ]]
-}
-
-@test "-u is an alias for --update" {
-  run "$VM_INIT_SH" -u
-  [[ "$output" == *"Updating local checkout at"* ]] \
-    || [[ "$output" == *"Not a git repository"* ]] \
-    || [[ "$output" == *"uncommitted changes"* ]] \
-    || [[ "$output" == *"upstream"* ]] \
-    || [[ "$output" == *"Detached HEAD"* ]]
+@test "checkout checks and fast-forwards only an isolated tracking branch" {
+  local repo="$TEST_TMPDIR/checkout"
+  mkdir -p "$repo"
+  cp -R "$VM_INIT_REPO_ROOT"/{vm-init.sh,modules,VERSION} "$repo/"
+  git -C "$repo" init -q
+  git -C "$repo" add .
+  git -C "$repo" -c user.name=test -c user.email=test@example.com commit -qm initial
+  git clone -q --bare "$repo" "$TEST_TMPDIR/upstream"
+  git clone -q "$TEST_TMPDIR/upstream" "$TEST_TMPDIR/client"
+  local client="$TEST_TMPDIR/client/vm-init.sh"
+  echo new > "$repo/new"
+  git -C "$repo" add .
+  git -C "$repo" -c user.name=test -c user.email=test@example.com commit -qm next
+  git -C "$repo" push -q "$TEST_TMPDIR/upstream" HEAD
+  "$client" update --check
+  [ ! -e "$TEST_TMPDIR/client/new" ]
+  "$client" -u
+  [ -f "$TEST_TMPDIR/client/new" ]
+  touch "$TEST_TMPDIR/client/local"
+  run "$client" --update
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'uncommitted changes'* ]]
 }
 
 @test "--update in installed mode passes a v-prefixed tag to installer" {

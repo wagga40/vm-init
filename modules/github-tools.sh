@@ -18,7 +18,7 @@ install_gh() {
 # their UI instead of printing a version (see the NOTE there). act is a plain
 # CLI, so probing it is safe.
 _act_version() {
-  act --version 2>/dev/null | awk 'NR == 1 { print $NF }'
+  vm_probe act --version 2>/dev/null | awk 'NR == 1 { print $NF }'
 }
 
 install_act() {
@@ -93,7 +93,7 @@ verify_github_tools() {
   act_enabled=$(yq_get '.github_tools.act' true "$CONFIG")
 
   if [[ "$gh_enabled" == "true" ]]; then
-    if is_installed gh && gh --version >/dev/null 2>&1; then
+    if is_installed gh && vm_probe gh --version >/dev/null 2>&1; then
       log_ok "gh $(gh --version 2>/dev/null | awk 'NR == 1 { print $3 }')"
     else
       log_fail "gh is enabled but not installed"

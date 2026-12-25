@@ -183,3 +183,99 @@ YAML
     [ "$status" -eq 0 ]
   done
 }
+
+@test "interruption stops the command group, releases locks and keeps unfinished modules retriable" {
+  export VM_INIT_STOP_GRACE=.2
+  echo 'apt: {enabled: true, packages: {}}' > "$fixture/vm-init.yml"
+  echo 'kernel: {enabled: true}' >> "$fixture/vm-init.yml"
+  cat > "$fixture/modules/apt.sh" <<'SH'
+install_apt() {
+  run_quiet bash -c 'trap "" TERM; echo $$ > "$TEST_TMPDIR/started"; sleep 30'
+}
+SH
+  echo 'install_kernel() { touch "$TEST_TMPDIR/later"; }' > "$fixture/modules/kernel.sh"
+  python3 - "$fixture/vm-init.sh" <<'PY'
+import os, signal, subprocess, sys, time
+from pathlib import Path
+directory = Path(os.environ["TEST_TMPDIR"])
+for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    started = directory/'started'
+    started.unlink(missing_ok=True)
+    job = subprocess.Popen([sys.argv[1],'--yes','--no-log'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
+    for _ in range(500):
+        if started.exists() and started.stat().st_size: break
+        if job.poll() is not None: raise AssertionError(job.communicate())
+        time.sleep(.05)
+    assert started.exists()
+    os.kill(job.pid,sig)
+    out = job.communicate(timeout=6)[0]
+    assert job.returncode==128+sig,(job.returncode,out)
+    assert b'repair failed' in out,out
+    assert not (directory/'later').exists()
+    assert 'last.failed=apt,kernel' in (directory/'state/state').read_text()
+    subprocess.run(['flock','-n',str(directory/'state/run.lock'),'true'],check=True)
+    state=Path('/proc')/started.read_text().strip()/'stat'
+    assert not state.exists() or state.read_text().split()[2]=='Z'
+PY
+}
+
+@test "unavailable package manager blocks dependent operations but independent work continues" {
+  cat > "$fixture/vm-init.yml" <<'YAML'
+apt: {enabled: true, packages: {}}
+kernel: {enabled: true}
+docker: {enabled: true}
+YAML
+  echo 'install_apt() { touch "$VM_INIT_SESSION/apt-blocked"; return 1; }' > "$fixture/modules/apt.sh"
+  echo 'install_kernel() { touch "$TEST_TMPDIR/independent"; }' > "$fixture/modules/kernel.sh"
+  echo 'install_docker() { touch "$TEST_TMPDIR/blocked"; }' > "$fixture/modules/docker.sh"
+  run "$fixture/vm-init.sh" --yes --no-log
+  [ "$status" -eq 1 ]
+  [ -f "$TEST_TMPDIR/independent" ]
+  [ ! -e "$TEST_TMPDIR/blocked" ]
+  grep -qx 'last.failed=apt,docker' "$VM_INIT_STATE_FILE"
+  [[ "$output" == *'blocked'* && "$output" == *'repair failed'* ]]
+}
+
+@test "wizard editing and inactivity leave the saved configuration untouched" {
+  mkdir -p "$VM_INIT_PREFIX/config"
+  echo '{}' > "$VM_INIT_PREFIX/config/vm-init.yml"
+  export VM_INIT_PROMPT_TIMEOUT=.3
+  echo previous > "$TEST_TMPDIR/previous.log"
+  run bash -c 'printf "\n\n:back\n\n\nn\n" | script -qec "$1 setup --log-file $TEST_TMPDIR/previous.log" /dev/null' _ "$fixture/vm-init.sh"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Preview changes"*"Preview changes"* ]]
+  [ "$(cat "$TEST_TMPDIR/previous.log")" = previous ]
+  run bash -c 'sleep 2 | script -qec "$1 setup --no-log" /dev/null' _ "$fixture/vm-init.sh"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'timed out'* ]]
+  [ "$(cat "$VM_INIT_PREFIX/config/vm-init.yml")" = '{}' ]
+  [ ! -d "$VM_INIT_STATE_DIR/runs" ]
+}
+
+@test "live progress stays out of the log and retry paths stay literal" {
+  echo 'apt: {enabled: true, packages: {}}' > "$fixture/vm-init.yml"
+  cat > "$fixture/modules/apt.sh" <<'SH'
+install_apt() {
+  run_quiet sleep .9
+  log_info 'config\name\tools'
+}
+SH
+  export TERM=xterm-256color VM_INIT_FORCE_COLOR=1 NO_COLOR='' VM_INIT_NO_COLOR=0
+  run script -qec "$fixture/vm-init.sh --yes --log-file $TEST_TMPDIR/output.log" /dev/null
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'\033[2K'* && "$output" == *'sleep'* ]]
+  grep -qF 'Setup complete.' "$TEST_TMPDIR/output.log"
+  grep -qF 'config\name\tools' "$TEST_TMPDIR/output.log"
+  ! grep -Eq $'[\033\035\036\r]|sleep' "$TEST_TMPDIR/output.log"
+}
+
+@test "log files cannot stall on a FIFO or overwrite configuration" {
+  echo '{}' > settings.yml
+  mkfifo blocked.log
+  for dest in blocked.log settings.yml; do
+    run timeout 10 "$fixture/vm-init.sh" apply --config settings.yml --log-file "$dest"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Continuing without a log"* ]]
+    [ "$(cat settings.yml)" = '{}' ]
+  done
+}

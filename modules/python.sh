@@ -19,7 +19,7 @@ install_python() {
 
   declare -A pre_versions=()
   local pipx_pre tool ver
-  pipx_pre=$(pipx list --short 2>/dev/null || true)
+  pipx_pre=$(vm_probe pipx list --short 2>/dev/null || true)
   while IFS=' ' read -r tool ver _; do
     [[ -n "$tool" ]] && pre_versions[$tool]="$ver"
   done <<< "$pipx_pre"
@@ -42,7 +42,7 @@ install_python() {
 
   declare -A post_versions=()
   local pipx_post
-  pipx_post=$(pipx list --short 2>/dev/null || true)
+  pipx_post=$(vm_probe pipx list --short 2>/dev/null || true)
   while IFS=' ' read -r tool ver _; do
     [[ -n "$tool" ]] && post_versions[$tool]="$ver"
   done <<< "$pipx_post"

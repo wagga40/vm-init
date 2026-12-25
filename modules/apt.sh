@@ -24,10 +24,14 @@ install_apt() {
   # one name absent from this release would fail the whole batch and leave
   # nothing installed. Partition against the freshly updated index instead, and
   # say plainly what got dropped.
-  local available="" unavailable="" pkg
+  local available="" unavailable="" pkg names=()
+  local -A candidates=()
+  mapfile -t names <<< "$packages"
+  log_step "Checking ${#names[@]} package candidates"
+  apt_candidates candidates "${names[@]}" || { log_fail 'Cannot read the APT cache. Check apt-cache policy.'; return 1; }
   while IFS= read -r pkg; do
     [[ -z "$pkg" ]] && continue
-    if apt_available "$pkg"; then
+    if apt_available "$pkg" "${candidates[$pkg]:-}"; then
       available+="${pkg}"$'\n'
     else
       unavailable+="${pkg} "
@@ -106,11 +110,15 @@ verify_apt() {
     return 0
   fi
 
+  local -A candidates=()
+  local names=()
+  mapfile -t names <<< "$packages"
+  apt_candidates candidates "${names[@]}" || { log_fail 'Cannot read the APT cache. Check apt-cache policy.'; return 1; }
   while IFS= read -r pkg; do
     [[ -z "$pkg" ]] && continue
     if dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q '^install ok installed$'; then
       present=$((present + 1))
-    elif ! apt_available "$pkg"; then
+    elif ! apt_available "$pkg" "${candidates[$pkg]:-}"; then
       unavailable+=("$pkg")
     else
       missing+=("$pkg")

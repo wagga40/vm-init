@@ -29,20 +29,20 @@ _vm_init_detect_ui() {
   esac
 
   if (( use_color )); then
-    _C_RESET="\033[0m"
-    _C_BOLD="\033[1m"
-    _C_DIM="\033[2m"
-    _C_UNDER="\033[4m"
-    _C_GREEN="\033[32m"
-    _C_CYAN="\033[36m"
-    _C_YELLOW="\033[33m"
-    _C_RED="\033[31m"
-    _C_MAGENTA="\033[35m"
-    _C_BLUE="\033[34m"
-    _C_BRIGHT_GREEN="\033[92m"
-    _C_BRIGHT_CYAN="\033[96m"
-    _C_BRIGHT_YELLOW="\033[93m"
-    _C_BRIGHT_RED="\033[91m"
+    _C_RESET=$'\033[0m'
+    _C_BOLD=$'\033[1m'
+    _C_DIM=$'\033[2m'
+    _C_UNDER=$'\033[4m'
+    _C_GREEN=$'\033[32m'
+    _C_CYAN=$'\033[36m'
+    _C_YELLOW=$'\033[33m'
+    _C_RED=$'\033[31m'
+    _C_MAGENTA=$'\033[35m'
+    _C_BLUE=$'\033[34m'
+    _C_BRIGHT_GREEN=$'\033[92m'
+    _C_BRIGHT_CYAN=$'\033[96m'
+    _C_BRIGHT_YELLOW=$'\033[93m'
+    _C_BRIGHT_RED=$'\033[91m'
   else
     _C_RESET="" _C_BOLD="" _C_DIM="" _C_UNDER=""
     _C_GREEN="" _C_CYAN="" _C_YELLOW="" _C_RED=""
@@ -60,6 +60,7 @@ _vm_init_detect_ui() {
     _SYM_INFO="ℹ"
     _SYM_BULLET="•"
     _SYM_RULE="─"
+    _SYM_SECTION="━━━"
     _SYM_UPGRADE="↑"
     _SYM_CURRENT="○"
   else
@@ -71,6 +72,7 @@ _vm_init_detect_ui() {
     _SYM_INFO="[ii]"
     _SYM_BULLET="-"
     _SYM_RULE="-"
+    _SYM_SECTION="---"
     _SYM_UPGRADE="[^^]"
     _SYM_CURRENT="[==]"
   fi
@@ -143,16 +145,15 @@ PY
       return 124
     fi
     if (( ! announced )); then
-      # Bypass run_quiet's capture so the user sees we're waiting instead of
-      # an opaque silence; fall back to stderr if no controlling tty exists.
-      local _msg="  ${_C_BLUE}${_SYM_INFO}${_C_RESET} Waiting for another apt/dpkg process to finish (likely unattended-upgrades on first boot)…"
-      if [[ -w /dev/tty ]]; then
-        printf '%b\n' "$_msg" > /dev/tty
+      if [[ -n "${VM_INIT_JOB_DIR:-}" ]]; then
+        printf '%s\n' 'Waiting for the APT lock' > "$VM_INIT_JOB_DIR/phase"
       else
-        printf '%b\n' "$_msg" >&2
+        log_info 'Waiting for another apt/dpkg process to finish'
       fi
       announced=1
     fi
+    if [[ -n "${VM_INIT_SESSION:-}" && -e "$VM_INIT_SESSION/cancel" ]]; then return 130; fi
+    if (( timeout-elapsed < interval )); then interval=$((timeout-elapsed)); fi
     sleep "$interval"
     elapsed=$((elapsed + interval))
   done
@@ -169,13 +170,38 @@ PY
 # Also pins conffile prompts to "keep old" so a future config-modifying upgrade
 # doesn't surprise us with a debconf dialog.
 apt_get() {
-  # shellcheck disable=SC2119 # default system lock paths
-  wait_apt_lock || return $?
-  run_maybe_timeout apt-get \
+  if [[ -z "${VM_INIT_JOB_DIR:-}" ]]; then
+    # shellcheck disable=SC2119 # default system lock paths
+    wait_apt_lock || return $?
+  fi
+  local options=()
+  if [[ -n "${VM_INIT_JOB_DIR:-}" ]]; then
+    rm -f "$VM_INIT_JOB_DIR/phase"
+    exec {apt_fd}>"$VM_INIT_JOB_DIR/apt"
+    # APT's private terminal puts dpkg and maintainer scripts in a new
+    # session outside our cancellation group. No terminal is needed here.
+    options+=(-o "APT::Status-Fd=$apt_fd" -o Dpkg::Use-Pty=0)
+  fi
+  apt-get "${options[@]}" \
     -o "DPkg::Lock::Timeout=${VM_INIT_APT_LOCK_TIMEOUT:-1800}" \
     -o Dpkg::Options::=--force-confdef \
     -o Dpkg::Options::=--force-confold \
     "$@"
+}
+
+# apt-cache rebuilds the policy map on each invocation. Batch the normal
+# case and reserve showpkg queries for packages without a direct candidate.
+apt_candidates() {
+  local -n result="$1"
+  shift
+  (( $# )) || return 0
+  local policy package version
+  policy=$(LC_ALL=C vm_probe apt-cache policy -- "$@" 2>/dev/null) || return 1
+  while read -r package version; do
+    # shellcheck disable=SC2034 # assigned through a nameref to the caller
+    [[ -z "$package" ]] || result["$package"]="$version"
+  done < <(awk '/^[^[:space:]]+:$/ {pkg=$1; sub(/:$/, "", pkg)}
+               /Candidate:/ && pkg!="" {print pkg, $2}' <<< "$policy")
 }
 
 # True when <pkg> has an installable candidate in the current apt index.
@@ -188,14 +214,16 @@ apt_get() {
 # Reads the cached index — callers that need fresh data run `apt_get update`
 # themselves beforehand.
 apt_available() {
-  local pkg="$1" candidate
-  candidate=$(apt-cache policy -- "$pkg" 2>/dev/null \
-    | awk -F': *' '/^ *Candidate:/ {print $2; exit}')
+  local pkg="$1" candidate="${2:-}"
+  if (( $# == 1 )); then
+    candidate=$(LC_ALL=C vm_probe apt-cache policy -- "$pkg" 2>/dev/null \
+      | awk -F': *' '/^ *Candidate:/ {print $2; exit}')
+  fi
   [[ -n "$candidate" && "$candidate" != "(none)" ]] && return 0
 
   # Purely virtual packages carry no candidate of their own but install fine
   # when a real package provides them.
-  apt-cache showpkg -- "$pkg" 2>/dev/null \
+  LC_ALL=C vm_probe apt-cache showpkg -- "$pkg" 2>/dev/null \
     | awk '
         /^Reverse Provides:/ { found = 1; next }
         found && NF         { provider = 1; exit }
@@ -205,17 +233,22 @@ apt_available() {
 
 # ---------- Logging ----------
 
-log_step()  { echo -e "${_C_CYAN}${_C_BOLD}${_SYM_ARROW}${_C_RESET} ${_C_BOLD}$1${_C_RESET}"; }
-log_ok()    { echo -e "  ${_C_GREEN}${_SYM_OK}${_C_RESET} $1"; }
-log_skip()  { echo -e "  ${_C_DIM}${_SYM_SKIP} $1${_C_RESET}"; }
-log_warn()  {
+# Only style tokens may contain escapes. Paths, diagnostics and copyable
+# commands must pass through printf literally.
+vm_message() {
+  printf '%b%s%b%s%b\n' "$1" "$2" "$_C_RESET" "$3" "$_C_RESET"
+}
+log_step() { vm_message "${_C_CYAN}${_C_BOLD}" "$_SYM_ARROW" " $1"; }
+log_ok()   { vm_message "  ${_C_GREEN}" "$_SYM_OK" " $1"; }
+log_skip() { vm_message "  ${_C_DIM}" "$_SYM_SKIP" " $1"; }
+log_warn() {
   VM_INIT_WARN_COUNT=$((VM_INIT_WARN_COUNT + 1))
   vm_init_note "$1" warning
-  echo -e "  ${_C_YELLOW}${_SYM_WARN}${_C_RESET} $1"
+  vm_message "  ${_C_YELLOW}" "$_SYM_WARN" " $1"
 }
-log_fail()  { echo -e "  ${_C_RED}${_SYM_FAIL}${_C_RESET} $1" >&2; }
-log_info()  { echo -e "  ${_C_BLUE}${_SYM_INFO}${_C_RESET} $1"; }
-log_done()  { echo -e "${_C_BRIGHT_GREEN}${_C_BOLD}${_SYM_OK}${_C_RESET} ${_C_BOLD}$1${_C_RESET}"; }
+log_fail() { vm_message "  ${_C_RED}" "$_SYM_FAIL" " $1" >&2; }
+log_info() { vm_message "  ${_C_BLUE}" "$_SYM_INFO" " $1"; }
+log_done() { vm_message "${_C_BRIGHT_GREEN}${_C_BOLD}" "$_SYM_OK" " $1"; }
 
 # Tool-level outcome logging used by upgrade-aware modules. Each emits a
 # distinct symbol/color and increments a tally (read by the orchestrator's
@@ -259,9 +292,9 @@ vm_init_notes() {
 log_installed() {
   local tool="$1" ver="${2:-}"
   if [[ -n "$ver" ]]; then
-    echo -e "  ${_C_BRIGHT_GREEN}${_SYM_OK}${_C_RESET} ${tool} installed ${_C_BOLD}${ver}${_C_RESET}"
+    echo "  ${_C_BRIGHT_GREEN}${_SYM_OK}${_C_RESET} ${tool} installed ${_C_BOLD}${ver}${_C_RESET}"
   else
-    echo -e "  ${_C_BRIGHT_GREEN}${_SYM_OK}${_C_RESET} ${tool} installed"
+    echo "  ${_C_BRIGHT_GREEN}${_SYM_OK}${_C_RESET} ${tool} installed"
   fi
   _tally installed
 }
@@ -269,9 +302,9 @@ log_installed() {
 log_upgraded() {
   local tool="$1" old="${2:-}" new="${3:-}"
   if [[ -n "$old" && -n "$new" ]]; then
-    echo -e "  ${_C_BRIGHT_CYAN}${_SYM_UPGRADE}${_C_RESET} ${tool} upgraded ${_C_DIM}${old}${_C_RESET} → ${_C_BOLD}${new}${_C_RESET}"
+    echo "  ${_C_BRIGHT_CYAN}${_SYM_UPGRADE}${_C_RESET} ${tool} upgraded ${_C_DIM}${old}${_C_RESET} → ${_C_BOLD}${new}${_C_RESET}"
   else
-    echo -e "  ${_C_BRIGHT_CYAN}${_SYM_UPGRADE}${_C_RESET} ${tool} upgraded"
+    echo "  ${_C_BRIGHT_CYAN}${_SYM_UPGRADE}${_C_RESET} ${tool} upgraded"
   fi
   _tally upgraded
 }
@@ -279,9 +312,9 @@ log_upgraded() {
 log_current() {
   local tool="$1" ver="${2:-}"
   if [[ -n "$ver" ]]; then
-    echo -e "  ${_C_GREEN}${_SYM_CURRENT}${_C_RESET} ${tool} ${_C_DIM}up to date (${ver})${_C_RESET}"
+    echo "  ${_C_GREEN}${_SYM_CURRENT}${_C_RESET} ${tool} ${_C_DIM}up to date (${ver})${_C_RESET}"
   else
-    echo -e "  ${_C_GREEN}${_SYM_CURRENT}${_C_RESET} ${tool} ${_C_DIM}up to date${_C_RESET}"
+    echo "  ${_C_GREEN}${_SYM_CURRENT}${_C_RESET} ${tool} ${_C_DIM}up to date${_C_RESET}"
   fi
   _tally current
 }
@@ -293,9 +326,9 @@ log_section() {
   local title="$1" progress="${2:-}"
   echo ""
   if [[ -n "$progress" ]]; then
-    echo -e "${_C_MAGENTA}${_C_BOLD}━━━ ${title}${_C_RESET}  ${_C_DIM}${progress}${_C_RESET}  ${_C_MAGENTA}${_C_BOLD}━━━${_C_RESET}"
+    echo "${_C_MAGENTA}${_C_BOLD}${_SYM_SECTION} ${title}${_C_RESET}  ${_C_DIM}${progress}${_C_RESET}  ${_C_MAGENTA}${_C_BOLD}${_SYM_SECTION}${_C_RESET}"
   else
-    echo -e "${_C_MAGENTA}${_C_BOLD}━━━ ${title} ━━━${_C_RESET}"
+    echo "${_C_MAGENTA}${_C_BOLD}${_SYM_SECTION} ${title} ${_SYM_SECTION}${_C_RESET}"
   fi
 }
 
@@ -307,7 +340,7 @@ log_section() {
 print_rule() {
   local width="${1:-60}" i out=""
   for ((i = 0; i < width; i++)); do out+="${_SYM_RULE}"; done
-  echo -e "${_C_DIM}${out}${_C_RESET}"
+  echo "${_C_DIM}${out}${_C_RESET}"
 }
 
 # Print a left-aligned label followed by a value. Label is dim, value plain.
@@ -315,7 +348,7 @@ print_rule() {
 # Optional third arg overrides label column width (default: 14).
 print_kv() {
   local label="$1" value="${2:-}" width="${3:-14}"
-  printf "  ${_C_DIM}%-${width}s${_C_RESET} %b\n" "${label}" "${value}"
+  printf "  ${_C_DIM}%-${width}s${_C_RESET} %s\n" "${label}" "${value}"
 }
 
 # Print a small, consistent help-text section header. Used by all CLI
@@ -324,7 +357,7 @@ print_kv() {
 #   print_help_section "Options"
 print_help_section() {
   echo ""
-  echo -e "${_C_BOLD}${_C_MAGENTA}$1${_C_RESET}"
+  echo "${_C_BOLD}${_C_MAGENTA}$1${_C_RESET}"
 }
 
 # Print a short status legend mapping symbol → status → meaning. Used in
@@ -358,67 +391,14 @@ format_duration() {
   fi
 }
 
-# ---------- Quiet runner ----------
-# Runs a command silently unless VM_INIT_VERBOSE=1.
-# On failure the captured output is printed regardless.
-_timeout_bin() {
-  command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null
-}
-
-run_maybe_timeout() {
-  local cmd="$1"
-  local timeout_bin=""
-  local timeout_args=(--preserve-status)
-
-  if [[ "${VM_INIT_CMD_TIMEOUT:-0}" != "0" ]] \
-      && ! declare -F "$cmd" >/dev/null 2>&1; then
-    timeout_bin=$(_timeout_bin || true)
-  fi
-
-  if [[ -n "$timeout_bin" ]]; then
-    # A separate process group can stop APT with SIGTTIN/SIGTTOU when it
-    # accesses the terminal, even with noninteractive package settings.
-    # Keep process-group timeouts for commands without terminal streams.
-    if [[ -t 0 || -t 1 || -t 2 ]]; then timeout_args+=(--foreground); fi
-    "$timeout_bin" "${timeout_args[@]}" "$VM_INIT_CMD_TIMEOUT" "$@"
-  else
-    "$@"
-  fi
-}
-
-run_quiet() (
-  if [[ "${VM_INIT_VERBOSE:-0}" == 1 ]]; then run_maybe_timeout "$@"; return $?; fi
-  local capture child result_fd rc start_ts interval="${VM_INIT_PROGRESS_INTERVAL:-15}"
-  start_ts=$(date +%s)
-  capture=$(mktemp -d) || return 1
-  mkfifo "$capture/result" || return 1
-  exec {result_fd}<>"$capture/result"
-  trap 'if [[ -n "${child:-}" ]]; then kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi; rm -rf "$capture"' EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-  (
-    rc=0
-    run_maybe_timeout "$@" > "$capture/output" 2>&1 || rc=$?
-    printf '.' >&"$result_fd"
-    exit "$rc"
-  ) &
-  child=$!
-  while ! read -r -N 1 -t "$interval" <&"$result_fd"; do
-    if ! kill -0 "$child" 2>/dev/null; then break; fi
-    log_info "Still working ($(format_duration "$(( $(date +%s) - start_ts ))"))"
-  done
-  # The pipe only wakes the progress loop. wait is the source of truth for
-  # status, so a timed-out/partial read cannot lose the child's exit code.
-  rc=0
-  wait "$child" || rc=$?
-  child=""
-  exec {result_fd}>&-
-  if [[ "$rc" != 0 ]]; then
-    log_fail "Command failed (exit ${rc}): $*"
-    cat "$capture/output" >&2
-  fi
-  return "$rc"
-)
+if ! declare -F vm_render >/dev/null; then
+  # shellcheck source=modules/_display.sh
+  source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_display.sh"
+fi
+if ! declare -F run_quiet >/dev/null; then
+  # shellcheck source=modules/_runtime.sh
+  source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_runtime.sh"
+fi
 
 # Run a module entry point with errexit active inside the wrapped function while
 # still letting the orchestrator capture its exit code and print a summary.
@@ -469,22 +449,15 @@ is_installed() {
 # config and are ready to start it ourselves.
 #
 # Usage: apt_no_service_start apt_get install -y -q fail2ban
-apt_no_service_start() {
-  local policy=/usr/sbin/policy-rc.d existed=0 rc=0
-  if [[ -e "$policy" ]]; then
-    existed=1
-  else
-    printf '#!/bin/sh\nexit 101\n' > "$policy"
-    chmod +x "$policy"
+apt_no_service_start() (
+  local policy=/usr/sbin/policy-rc.d
+  if [[ ! -e "$policy" && ! -L "$policy" ]]; then
+    (set -C; printf '#!/bin/sh\n# vm-init temporary policy\nexit 101\n' > "$policy") || return 1
+    trap 'if grep -qx "# vm-init temporary policy" "$policy"; then rm -f "$policy"; fi' EXIT
+    chmod +x "$policy" || return 1
   fi
-
-  "$@" || rc=$?
-
-  if (( ! existed )); then
-    rm -f "$policy"
-  fi
-  return "$rc"
-}
+  "$@"
+)
 
 require_commands() {
   local missing=()
@@ -527,19 +500,19 @@ release_skip_installed() {
 target_users() {
   local user
   for user in ${VM_INIT_TARGET_USERS:-}; do
-    getent passwd "$user" | awk -F: '{ print $1 ":" $6 }'
+    vm_probe getent passwd "$user" | awk -F: '{ print $1 ":" $6 }'
   done
 }
 
 shell_command() {
-  local arg
-  for arg in "$@"; do printf '%q ' "$arg"; done
+  local arg sep=''
+  for arg in "$@"; do printf '%s%q' "$sep" "$arg"; sep=' '; done
 }
 
 ensure_apt_packages() {
   local package needed=()
   for package in "$@"; do
-    if should_force || should_upgrade || ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed'; then
+    if should_force || should_upgrade || [[ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null)" != 'install ok installed' ]]; then
       needed+=("$package")
     fi
   done
@@ -572,7 +545,7 @@ yq_get() {
 # shell is not nologin/false). More robust than iterating over /home/*.
 # Callers can parse with: `while IFS=: read -r user home; do ...; done < <(human_users)`
 human_users() {
-  getent passwd \
+  vm_probe getent passwd \
     | awk -F: -v min="${VM_INIT_UID_MIN:-1000}" -v max="${VM_INIT_UID_MAX:-60000}" '
         $3 >= min && $3 <= max && $7 !~ /(nologin|false)$/ { print $1 ":" $6 }
       '
@@ -589,27 +562,61 @@ with_retries() {
   for (( attempt = 1; attempt <= max; attempt++ )); do
     rc=0
     "$@" && return 0 || rc=$?
+    if (( rc == 130 || rc == 143 || rc == 124 )); then return "$rc"; fi
+    # A refused request can mean a missing release or exhausted API quota.
+    if [[ "$1" == curl && "$rc" == 22 ]]; then return "$rc"; fi
     if (( attempt < max )); then
+      if [[ -n "${VM_INIT_JOB_DIR:-}" ]]; then
+        printf 'Retry %s/%s in %ss\n' "$((attempt+1))" "$max" "$delay" > "$VM_INIT_JOB_DIR/phase"
+      else
+        log_info "Retry $((attempt+1))/$max in ${delay}s" >&2
+      fi
       sleep "$delay"
+      if [[ -n "${VM_INIT_JOB_DIR:-}" ]]; then rm -f "$VM_INIT_JOB_DIR/phase"; fi
       delay=$((delay * 2))
     fi
   done
   return "$rc"
 }
 
-# Plain curl with transient-error retries at the HTTP layer (handles 5xx/408/429)
-# and with_retries wrapping for hard network failures. Fails on any HTTP error.
-curl_retry() {
-  with_retries curl -fsSL \
-    --retry 3 --retry-delay 2 --retry-connrefused \
-    --connect-timeout 15 --max-time 300 \
-    "$@"
-}
+# Bound the whole retry sequence and publish only a complete response.
+curl_retry() (
+  if [[ -z "${VM_INIT_JOB_DIR:-}" ]]; then
+    local response url="${!#}" rc=0
+    response=$(mktemp -d) || return 1
+    trap 'rm -rf "$response"' EXIT
+    if [[ "$url" == https://api.github.com/* && -n "${VM_INIT_SESSION:-}" ]]; then
+      if [[ -e "$VM_INIT_SESSION/github-limited" ]]; then
+        log_fail 'GitHub API rate limit reached. Retry after the limit resets.'
+        return 22
+      fi
+      set -- -D "$response/headers" "$@"
+    fi
+    run_quiet curl_retry "$@" -o "$response/data" >&2 || rc=$?
+    if (( rc )); then
+      if [[ "$rc" == 22 && -f "$response/headers" ]] &&
+          grep -Eqi '^(HTTP/[^ ]+ 429|x-ratelimit-remaining: *0|retry-after:)' "$response/headers"; then
+        touch "$VM_INIT_SESSION/github-limited"
+        log_fail 'GitHub API rate limit reached. Further API requests are paused for this run.'
+      fi
+      return "$rc"
+    fi
+    cat "$response/data"
+    return
+  fi
+  with_retries curl -fsSL --connect-timeout "${VM_INIT_CURL_CONNECT_TIMEOUT:-15}" \
+    --max-time "${VM_INIT_CURL_MAX_TIME:-300}" "$@"
+)
 
 download_file() {
   local url="$1" dest="$2"
   shift 2
-  curl_retry "$@" -o "$dest" "$url"
+  if [[ -z "${VM_INIT_JOB_DIR:-}" ]]; then
+    run_quiet download_file "$url" "$dest" "$@" >&2
+    return $?
+  fi
+  printf '%s\n' "$dest" > "$VM_INIT_JOB_DIR/file"
+  curl_retry "$@" -D "$VM_INIT_JOB_DIR/headers" -o "$dest" "$url"
 }
 
 # Build the curl auth arguments for GitHub API if GH_TOKEN/GITHUB_TOKEN are set.
@@ -656,7 +663,7 @@ verify_sha256() {
     sha_url="$3"
     local sha_tmp
     sha_tmp=$(mktemp)
-    if ! curl_retry -o "$sha_tmp" "$sha_url" 2>/dev/null; then
+    if ! download_file "$sha_url" "$sha_tmp" 2>/dev/null; then
       rm -f "$sha_tmp"
       return 2
     fi
@@ -704,18 +711,14 @@ try_verify_github_asset() {
 
 # ---------- GitHub helpers ----------
 
-# Cache latest-version lookups for the duration of a run so each module doesn't
-# re-hit the GitHub API rate limit.
-declare -A _VM_INIT_VERSION_CACHE=()
-
-# Fetch the latest release tag for <owner>/<repo>.
-# Honors GH_TOKEN / GITHUB_TOKEN for authenticated requests (5000/hr vs 60/hr).
+# Module entry points and command substitutions run in subshells. A file in
+# the private run directory shares each successful lookup across those shells.
 github_latest_version() {
-  local repo="$1"
+  local repo="$1" cache=''
   require_commands jq || return 1
-  if [[ -n "${_VM_INIT_VERSION_CACHE[$repo]:-}" ]]; then
-    echo "${_VM_INIT_VERSION_CACHE[$repo]}"
-    return 0
+  if [[ -n "${VM_INIT_SESSION:-}" && "$repo" =~ ^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$ ]]; then
+    cache="$VM_INIT_SESSION/tag-${repo/\//!}"
+    if [[ -s "$cache" ]]; then cat "$cache"; return 0; fi
   fi
   local auth_args=() tag
   mapfile -t auth_args < <(_github_auth_args)
@@ -731,7 +734,7 @@ github_latest_version() {
     log_fail "No latest release found for ${repo}"
     return 1
   fi
-  _VM_INIT_VERSION_CACHE[$repo]="$tag"
+  if [[ -n "$cache" ]]; then printf '%s\n' "$tag" > "$cache"; fi
   echo "$tag"
 }
 
@@ -751,17 +754,28 @@ state_get() {
   echo "$value"
 }
 
-state_set() {
-  local key="$1" value="$2" tmp
-  mkdir -p "${VM_INIT_STATE_DIR}" 2>/dev/null || return 1
-  tmp=$(mktemp "${VM_INIT_STATE_DIR}/.state.XXXXXX") || return 1
-  if [[ -f "${VM_INIT_STATE_FILE}" ]]; then
-    awk -v key="$key" 'index($0, key "=") != 1' "${VM_INIT_STATE_FILE}" > "$tmp" || { rm -f "$tmp"; return 1; }
+state_set() { state_set_many "$1" "$2"; }
+
+# Publish the complete retry context with a single rename on the same
+# filesystem. Never expose a new config with another run's pending modules.
+state_set_many() (
+  local tmp key value keys=' '
+  local values=("$@")
+  mkdir -p "$VM_INIT_STATE_DIR" || return 1
+  tmp=$(mktemp "${VM_INIT_STATE_FILE}.XXXXXX") || return 1
+  trap 'rm -f "$tmp"' EXIT
+  while (( $# )); do
+    key=$1 value=$2
+    [[ "$key" != *' '* && "$value" != *$'\n'* ]] || return 1
+    keys+="$key "
+    shift 2
+  done
+  if [[ -f "$VM_INIT_STATE_FILE" ]]; then
+    awk -F= -v keys="$keys" '!index(keys," " $1 " ")' "$VM_INIT_STATE_FILE" > "$tmp" || return 1
   fi
-  printf '%s=%s\n' "$key" "$value" >> "$tmp"
-  mv "$tmp" "${VM_INIT_STATE_FILE}" || return 1
-  chmod 0644 "${VM_INIT_STATE_FILE}" 2>/dev/null || true
-}
+  printf '%s=%s\n' "${values[@]}" >> "$tmp" || return 1
+  mv -f "$tmp" "$VM_INIT_STATE_FILE"
+)
 
 # ---------- Version helpers ----------
 

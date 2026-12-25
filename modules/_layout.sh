@@ -197,10 +197,90 @@ preserve_staged_upgrade_config() {
   install -m 0600 "$SCRIPT_DIR/VERSION" "$saved/VERSION"
 }
 
+# Probe only our own verified distribution, in a clean version environment.
+release_version() {
+  local actual
+  actual=$(VM_INIT_CMD_TIMEOUT=10 run_maybe_timeout env -u VM_INIT_BUNDLED -u VM_INIT_BUNDLED_VERSION \
+    -u VM_INIT_VERSION VM_INIT_UPDATE_CHECK=0 "$1" --version) || return 1
+  [[ "$actual" =~ ^vm-init\ [0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  printf '%s\n' "${actual#vm-init }"
+}
+
+validate_release() {
+  local entry="$1" expected="$2" found script root
+  root=$(dirname "$entry")
+  if [[ "$entry" == */vm-init.sh ]]; then
+    for script in apt dns docker fail2ban github-releases github-tools kernel python recover-dns shell ufw yazi; do
+      [[ -s "$root/modules/$script.sh" ]] || { log_fail "Missing release module $script"; return 1; }
+    done
+    for script in "$root"/modules/*.sh "$root"/scripts/*.sh; do
+      bash -n "$script" || return 1
+    done
+    [[ -s "$root/vm-init.yml" && -f "$root/scripts/install.sh" ]] || { log_fail 'Release archive is incomplete'; return 1; }
+  fi
+  if ! bash -n "$entry" || ! found=$(release_version "$entry") || [[ "$found" != "$expected" ]] ||
+      ! VM_INIT_CMD_TIMEOUT=10 run_maybe_timeout env -u VM_INIT_BUNDLED -u VM_INIT_BUNDLED_VERSION \
+        -u VM_INIT_VERSION VM_INIT_UPDATE_CHECK=0 "$entry" --help >/dev/null; then
+    log_fail "Validation failed for vm-init $expected at $entry"
+    return 1
+  fi
+  if [[ -n "${VM_INIT_SESSION:-}" && -e "$VM_INIT_SESSION/cancel" ]]; then return 1; fi
+}
+
+rollback_app() (
+  local previous="$VM_INIT_PREFIX/.app-previous" stage version
+  [[ -f "$previous/.vm-init-managed" && -f "$previous/VERSION" ]] ||
+    { log_fail 'No previous managed release available'; return 1; }
+  version=$(<"$previous/VERSION")
+  stage=$(mktemp -d "$VM_INIT_PREFIX/.app-stage.XXXXXX") || return 1
+  trap 'rm -rf "$stage"' EXIT
+  cp -a "$previous/." "$stage/" || return 1
+  install_app "$stage" vm-init.sh "$version" rollback || return 1
+  log_done "Restored vm-init $version"
+)
+
+# Call with the installation lock held. An uncommitted swap can survive
+# a power loss between the two renames, even when the command is missing.
+recover_app_swap() {
+  local pending="$VM_INIT_PREFIX/.app-pending" app="$VM_INIT_PREFIX/app" entry=vm-init.sh failed
+  [[ -e "$pending" || -L "$pending" ]] || return 0
+  if [[ -L "$pending" || ! -f "$pending/.vm-init-managed" || -L "$app" ||
+        ( -e "$app" && ! -f "$app/.vm-init-managed" ) ]]; then
+    log_fail "Cannot recover an unmanaged application. Inspect $pending and $app."
+    return 1
+  fi
+  if [[ ! -x "$pending/$entry" ]]; then entry=vm-init; fi
+  [[ -x "$pending/$entry" ]] || { log_fail "Missing recovery executable in $pending"; return 1; }
+  if [[ -d "$app" ]]; then
+    failed=$(mktemp -d "$VM_INIT_PREFIX/.interrupted.XXXXXX") || return 1
+    mv "$app" "$failed/app" || return 1
+  fi
+  mv "$pending" "$app" || return 1
+  mkdir -p "$VM_INIT_PREFIX/bin" && ln -sfn "../app/$entry" "$VM_INIT_PREFIX/bin/vm-init" || return 1
+  if [[ -n "${failed:-}" ]]; then rm -rf "$failed"; fi
+  log_warn 'Restored the previous installation after an interrupted update.'
+}
+
 # Commit already validated code. Persistent data is never part of this swap.
 install_app() (
   local stage="$1" entry="$2" backup='' committed=0 link old_target='' old_command='' command_path old_entry=''
+  local expected="${3:-}" mode="${4:-install}" previous="$VM_INIT_PREFIX/.app-previous"
   command_path="$VM_INIT_BIN_DIR/vm-init"
+  # The 1.11 installer sources this helper from the incoming release and
+  # passes only the stage and entry point. Keep rollback on that first upgrade.
+  if [[ -z "$expected" && "$entry" == vm-init.sh && ${stage##*/} == .app-stage.* ]]; then
+    [[ -s "$stage/VERSION" ]] || { log_fail 'Missing release version'; return 1; }
+    expected=$(<"$stage/VERSION")
+    if [[ ${VM_INIT_VERSION:-} == v[0-9]* ]]; then expected="${VM_INIT_VERSION#v}"; fi
+    [[ -n "$expected" ]] || { log_fail 'Empty release version'; return 1; }
+  fi
+  if [[ -n "$expected" ]]; then
+    validate_release "$stage/$entry" "$expected" || return 1
+    if [[ -L "$previous" || ( -e "$previous" && ! -f "$previous/.vm-init-managed" ) ]]; then
+      log_fail "Refusing to overwrite an unmanaged backup at $previous"; return 1
+    fi
+  fi
+  recover_app_swap || return 1
   if [[ -L "$VM_INIT_PREFIX/bin/vm-init" ]]; then old_entry=$(readlink "$VM_INIT_PREFIX/bin/vm-init"); fi
   if [[ -e "$VM_INIT_PREFIX/app" && ! -f "$VM_INIT_PREFIX/app/.vm-init-managed" ]]; then
     log_fail "Refusing to replace an unmanaged application directory: $VM_INIT_PREFIX/app"; return 1
@@ -216,7 +296,8 @@ install_app() (
   # shellcheck disable=SC2317,SC2329 # called by the EXIT trap
   cleanup_install_app() {
     local rc=$?
-    if (( rc != 0 && committed )); then
+    if (( rc != 0 )) && { [[ -n "$backup" && -d "$backup" ]] || [[ -z "$backup" && "$committed" == 1 ]]; }; then
+      log_warn 'Activation failed. Restoring previous installation.'
       rm -rf "$VM_INIT_PREFIX/app"
       [[ -z "$backup" ]] || mv "$backup" "$VM_INIT_PREFIX/app"
       if [[ -n "$old_entry" ]]; then ln -sfn "$old_entry" "$VM_INIT_PREFIX/bin/vm-init"
@@ -231,13 +312,15 @@ install_app() (
     return "$rc"
   }
   trap cleanup_install_app EXIT
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
+  trap 'exit 129' HUP
   printf '%s\n%s\n' "$VM_INIT_BIN_DIR" "$VM_INIT_NO_SYMLINK" > "$stage/.vm-init-managed"
   chmod 0755 "$stage" "$stage/$entry" || return 1
   chown -R root:root "$stage" || return 1
   mkdir -p "$VM_INIT_PREFIX/bin" || return 1
   if [[ -d "$VM_INIT_PREFIX/app" ]]; then
-    backup=$(mktemp -d "$VM_INIT_PREFIX/.app-backup.XXXXXX") || return 1
-    rmdir "$backup"
+    backup="$VM_INIT_PREFIX/.app-pending"
     mv "$VM_INIT_PREFIX/app" "$backup" || return 1
   fi
   committed=1
@@ -249,7 +332,21 @@ install_app() (
     mkdir -p "$VM_INIT_BIN_DIR" || return 1
     ln -sfn "$VM_INIT_PREFIX/bin/vm-init" "$command_path" || return 1
   fi
-  [[ -z "$backup" ]] || rm -rf "$backup"
+  if [[ -n "$expected" ]]; then
+    validate_release "$VM_INIT_PREFIX/app/$entry" "$expected" || return 1
+    [[ "$VM_INIT_PREFIX/bin/vm-init" -ef "$VM_INIT_PREFIX/app/$entry" ]] || return 1
+    log_ok "Verified installed vm-init $expected"
+  fi
+  if [[ -n "$backup" && -n "$expected" && "$mode" != rollback ]]; then
+    if [[ -e "$previous" ]]; then rm -rf "$previous" || return 1; fi
+    mv "$backup" "$previous" || return 1
+    committed=0
+  else
+    committed=0
+    [[ -z "$backup" ]] || rm -rf "$backup"
+    if [[ "$mode" == rollback ]]; then rm -rf "$previous"; fi
+  fi
+  return 0
 )
 
 install_running_bundle() {

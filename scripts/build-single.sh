@@ -35,6 +35,7 @@ ORCHESTRATOR="${REPO_ROOT}/vm-init.sh"
 DEFAULT_YML="${REPO_ROOT}/vm-init.yml"
 MODULES=(
   "${REPO_ROOT}/modules/_cli.sh"
+  "${REPO_ROOT}/modules/_update.sh"
   "${REPO_ROOT}/modules/_config.sh"
   "${REPO_ROOT}/modules/_safety.sh"
   "${REPO_ROOT}/modules/_reconcile.sh"
@@ -106,6 +107,12 @@ HEADER
 
   section_header "modules/_layout.sh"
   strip_shebang "${REPO_ROOT}/modules/_layout.sh"
+
+  section_header "modules/_display.sh"
+  strip_shebang "${REPO_ROOT}/modules/_display.sh"
+
+  section_header "modules/_runtime.sh"
+  strip_shebang "${REPO_ROOT}/modules/_runtime.sh"
 
   section_header "modules/_common.sh"
   strip_shebang "$COMMON_SH"

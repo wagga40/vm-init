@@ -11,11 +11,13 @@ setup() {
   mkdir -p "$TEST_TMPDIR/release/modules" "$TEST_TMPDIR/downloads" "$TEST_TMPDIR/bin"
   cp "$VM_INIT_SH" "$VM_INIT_REPO_ROOT/VERSION" "$VM_INIT_REPO_ROOT/vm-init.yml" "$TEST_TMPDIR/release/"
   cp -R "$VM_INIT_REPO_ROOT/modules/." "$TEST_TMPDIR/release/modules/"
+  cp -R "$VM_INIT_REPO_ROOT/scripts" "$TEST_TMPDIR/release/"
   tar czf "$TEST_TMPDIR/downloads/vm-init.tar.gz" -C "$TEST_TMPDIR" release
   (cd "$TEST_TMPDIR/downloads" && sha256sum vm-init.tar.gz > vm-init.tar.gz.sha256)
   cat > "$TEST_TMPDIR/bin/curl" <<'SH'
 #!/usr/bin/env bash
 for arg in "$@"; do
+  if [[ "$arg" == */releases/latest ]]; then echo "https://github.com/wagga40/vm-init/releases/tag/v$(cat "$TEST_TMPDIR/release/VERSION")"; exit 0; fi
   if [[ "$arg" == https://* ]]; then source_file="${arg##*/}"; fi
 done
 while [[ "$1" != -o ]]; do shift; done
@@ -67,7 +69,7 @@ teardown() { cleanup_test_tmpdir; }
 #!/usr/bin/env bash
 printf '%s\n' "$@" "$VM_INIT_BIN_DIR" "$VM_INIT_NO_SYMLINK" > "$TEST_TMPDIR/update-arguments"
 SH
-  run "$VM_INIT_PREFIX/vm-init.sh" update
+  VM_INIT_UPDATE_LATEST_OVERRIDE=v9.9.9 run "$VM_INIT_PREFIX/vm-init.sh" update
   [ "$status" -eq 0 ]
   grep -qxF -- "$VM_INIT_PREFIX" "$TEST_TMPDIR/update-arguments"
   grep -qxF -- "$VM_INIT_BIN_DIR" "$TEST_TMPDIR/update-arguments"
@@ -156,4 +158,75 @@ SH
   [ ! -L "$VM_INIT_LEGACY_ROOT/var/lib/vm-init" ]
   [ ! -e "$VM_INIT_PREFIX/config" ]
   [ "$(cat "$VM_INIT_LEGACY_ROOT/var/lib/vm-init/snapshot")" = snapshot ]
+}
+
+@test "a managed update retains one offline rollback and leaves persistent files alone" {
+  bash "$VM_INIT_REPO_ROOT/scripts/install.sh"
+  original=$(cat "$VM_INIT_PREFIX/app/VERSION")
+  mkdir -p "$VM_INIT_PREFIX/config"
+  echo custom > "$VM_INIT_PREFIX/config/vm-init.yml"
+  echo 9.9.9 > "$TEST_TMPDIR/release/VERSION"
+  tar czf "$TEST_TMPDIR/downloads/vm-init.tar.gz" -C "$TEST_TMPDIR" release
+  (cd "$TEST_TMPDIR/downloads" && sha256sum vm-init.tar.gz > vm-init.tar.gz.sha256)
+  VM_INIT_UPDATE_LATEST_OVERRIDE=v9.9.9 "$VM_INIT_BIN_DIR/vm-init" update
+  [ "$("$VM_INIT_BIN_DIR/vm-init" version)" = 'vm-init 9.9.9' ]
+  stub_bin curl 1
+  "$VM_INIT_BIN_DIR/vm-init" update --rollback
+  [ "$("$VM_INIT_BIN_DIR/vm-init" version)" = "vm-init $original" ]
+  [ "$(cat "$VM_INIT_PREFIX/config/vm-init.yml")" = custom ]
+}
+
+@test "a checksum for an unrelated file cannot authorize the release archive" {
+  sha256sum /dev/null > "$TEST_TMPDIR/downloads/vm-init.tar.gz.sha256"
+  run bash "$VM_INIT_REPO_ROOT/scripts/install.sh"
+  [ "$status" -ne 0 ]
+  [ ! -e "$VM_INIT_PREFIX/app" ]
+}
+
+@test "a missing module fails validation before the active installation changes" {
+  bash "$VM_INIT_REPO_ROOT/scripts/install.sh"
+  rm "$TEST_TMPDIR/release/modules/docker.sh"
+  tar czf "$TEST_TMPDIR/downloads/vm-init.tar.gz" -C "$TEST_TMPDIR" release
+  (cd "$TEST_TMPDIR/downloads" && sha256sum vm-init.tar.gz > vm-init.tar.gz.sha256)
+  run bash "$VM_INIT_REPO_ROOT/scripts/install.sh"
+  [ "$status" -ne 0 ]
+  [ -f "$VM_INIT_PREFIX/app/modules/docker.sh" ]
+  [ ! -e "$VM_INIT_PREFIX/.app-previous" ]
+}
+
+@test "a new install recovers a managed tree interrupted between renames" {
+  bash "$VM_INIT_REPO_ROOT/scripts/install.sh"
+  mv "$VM_INIT_PREFIX/app" "$VM_INIT_PREFIX/.app-pending"
+  bash "$VM_INIT_REPO_ROOT/scripts/install.sh"
+  [ -x "$VM_INIT_PREFIX/bin/vm-init" ]
+  [ -f "$VM_INIT_PREFIX/.app-previous/vm-init.sh" ]
+  [ ! -e "$VM_INIT_PREFIX/.app-pending" ]
+}
+
+@test "a stalled managed update has a deadline and leaves the old command usable" {
+  bash "$VM_INIT_REPO_ROOT/scripts/install.sh"
+  cat > "$TEST_TMPDIR/bin/curl" <<'SH'
+#!/usr/bin/env bash
+sleep 2
+exit 1
+SH
+  VM_INIT_UPDATE_LATEST_OVERRIDE=v9.9.9 VM_INIT_CMD_TIMEOUT=.25 VM_INIT_STOP_GRACE=.1 \
+    run "$VM_INIT_BIN_DIR/vm-init" update
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'timed out'* ]]
+  [ "$("$VM_INIT_BIN_DIR/vm-init" version)" = "vm-init $(cat "$VM_INIT_REPO_ROOT/VERSION")" ]
+  [ ! -e "$VM_INIT_PREFIX/.app-pending" ]
+}
+
+@test "the two-argument installer from 1.11 retains a rollback on upgrade" {
+  bash "$VM_INIT_REPO_ROOT/scripts/install.sh"
+  original=$(cat "$VM_INIT_PREFIX/app/VERSION")
+  echo 9.9.9 > "$TEST_TMPDIR/release/VERSION"
+  tar czf "$TEST_TMPDIR/downloads/vm-init.tar.gz" -C "$TEST_TMPDIR" release
+  (cd "$TEST_TMPDIR/downloads" && sha256sum vm-init.tar.gz > vm-init.tar.gz.sha256)
+  sed 's/ vm-init.sh "${VM_INIT_VERSION#v}"/ vm-init.sh/' "$VM_INIT_REPO_ROOT/scripts/install.sh" > "$TEST_TMPDIR/old-install.sh"
+  bash "$TEST_TMPDIR/old-install.sh" --version v9.9.9
+  [ "$(cat "$VM_INIT_PREFIX/.app-previous/VERSION")" = "$original" ]
+  "$VM_INIT_BIN_DIR/vm-init" update --rollback
+  [ "$("$VM_INIT_BIN_DIR/vm-init" version)" = "vm-init $original" ]
 }

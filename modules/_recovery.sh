@@ -20,18 +20,18 @@ dns_save_state() {
   : > "$snapshot/services"
   for service in dnsproxy vm-init-dns-pin systemd-resolved; do
     local enabled=0 active=0
-    if systemctl is-enabled --quiet "$service" 2>/dev/null; then enabled=1; fi
-    if systemctl is-active --quiet "$service" 2>/dev/null; then active=1; fi
+    if vm_probe systemctl is-enabled --quiet "$service" 2>/dev/null; then enabled=1; fi
+    if vm_probe systemctl is-active --quiet "$service" 2>/dev/null; then active=1; fi
     printf '%s %s %s\n' "$service" "$enabled" "$active" >> "$snapshot/services"
   done
   : > "$snapshot/links"
   local kind
   # A minimal image may not have resolved or resolvectl until this install.
   # An active resolver must be inspected successfully before it is changed.
-  if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+  if vm_probe systemctl is-active --quiet systemd-resolved 2>/dev/null; then
     require_commands resolvectl || return 1
     for kind in dns domain default-route; do
-      resolvectl "$kind" 2>/dev/null | awk -v kind="$kind" '
+      vm_probe resolvectl "$kind" 2>/dev/null | awk -v kind="$kind" '
         /^Link [0-9]+ \(/ {
           iface=$0; sub(/^.*\(/,"",iface); sub(/\):.*/,"",iface)
           value=$0; sub(/^.*\):[ ]*/,"",value)
@@ -43,27 +43,27 @@ dns_save_state() {
 
 dns_restore_state() {
   local snapshot="$1" service enabled active kind iface value rc=0 args=()
-  systemctl stop dnsproxy vm-init-dns-pin >/dev/null 2>&1 || true
+  vm_probe systemctl stop dnsproxy vm-init-dns-pin >/dev/null 2>&1 || true
   restore_paths "$snapshot" || rc=1
-  systemctl daemon-reload || rc=1
+  vm_probe systemctl daemon-reload || rc=1
   while read -r service enabled active; do
     if [[ "$enabled" == 1 ]]; then
-      systemctl enable "$service" >/dev/null 2>&1 || rc=1
+      vm_probe systemctl enable "$service" >/dev/null 2>&1 || rc=1
     else
-      systemctl disable "$service" >/dev/null 2>&1 || true
+      vm_probe systemctl disable "$service" >/dev/null 2>&1 || true
     fi
     if [[ "$active" == 1 ]]; then
-      systemctl restart "$service" >/dev/null 2>&1 || rc=1
+      vm_probe systemctl restart "$service" >/dev/null 2>&1 || rc=1
     else
-      systemctl stop "$service" >/dev/null 2>&1 || true
+      vm_probe systemctl stop "$service" >/dev/null 2>&1 || true
     fi
   done < "$snapshot/services"
   while read -r kind iface value; do
     [[ -n "$iface" ]] || continue
-    if [[ "$kind" == dns ]]; then resolvectl revert "$iface" >/dev/null 2>&1 || rc=1; fi
+    if [[ "$kind" == dns ]]; then vm_probe resolvectl revert "$iface" >/dev/null 2>&1 || rc=1; fi
     [[ -n "$value" ]] || continue
     read -ra args <<< "$value"
-    resolvectl "$kind" "$iface" "${args[@]}" >/dev/null 2>&1 || rc=1
+    vm_probe resolvectl "$kind" "$iface" "${args[@]}" >/dev/null 2>&1 || rc=1
   done < "$snapshot/links"
   return "$rc"
 }
@@ -100,7 +100,7 @@ recover_dns_main() {
   acquire_run_lock || return 1
   if [[ -d "$VM_INIT_STATE_DIR/dns-original" ]]; then
     log_step 'Restoring the DNS configuration from before vm-init'
-    if dns_restore_state "$VM_INIT_STATE_DIR/dns-original" && getent hosts example.com >/dev/null; then
+    if dns_restore_state "$VM_INIT_STATE_DIR/dns-original" && vm_probe getent hosts example.com >/dev/null; then
       log_done 'DNS recovery complete.'
       log_info 'Set dns.enabled: false before applying this configuration again.'
       return 0
@@ -115,16 +115,16 @@ recover_dns_main() {
     log_fail 'Fallback DNS must contain IP addresses'; return 1
   fi
   log_step 'Removing vm-init DNS overrides'
-  systemctl disable --now dnsproxy vm-init-dns-pin >/dev/null 2>&1 || true
+  vm_probe systemctl disable --now dnsproxy vm-init-dns-pin >/dev/null 2>&1 || true
   rm -f "$root/etc/systemd/system/dnsproxy.service" "$root/etc/systemd/system/vm-init-dns-pin.service" \
     "$root/etc/systemd/system/systemd-resolved.service.d/10-vm-init-dnsproxy.conf" \
     "$root/etc/systemd/resolved.conf.d/99-vm-init-dnsproxy.conf" "$root/usr/local/sbin/vm-init-dns-pin"
   if [[ -n "$iface" ]]; then
-    resolvectl revert "$iface" || return 1
+    vm_probe resolvectl revert "$iface" || return 1
   else
     while read -r link; do
       [[ -n "$link" && "$link" != lo ]] || continue
-      resolvectl revert "$link" || return 1
+      vm_probe resolvectl revert "$link" || return 1
     done < <(ip -o link show | awk -F': ' '{ sub(/@.*/,"",$2); print $2 }')
   fi
   if [[ "$fallback" == 1 ]]; then
@@ -132,9 +132,9 @@ recover_dns_main() {
     mkdir -p "$root/etc/systemd/resolved.conf.d"
     printf '[Resolve]\nDNS=%s\nFallbackDNS=\n' "$servers" > "$root/etc/systemd/resolved.conf.d/00-recovery-dns.conf"
   fi
-  systemctl daemon-reload || return 1
-  systemctl enable --now systemd-resolved || return 1
-  systemctl restart systemd-resolved || return 1
+  vm_probe systemctl daemon-reload || return 1
+  vm_probe systemctl enable --now systemd-resolved || return 1
+  vm_probe systemctl restart systemd-resolved || return 1
   ln -sfn /run/systemd/resolve/stub-resolv.conf "$root/etc/resolv.conf" || return 1
   if ! getent hosts example.com >/dev/null; then log_fail 'Name resolution is still failing'; return 1; fi
   log_done 'DNS recovery complete.'

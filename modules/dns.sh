@@ -84,8 +84,8 @@ dns_upstream_from_config() {
 }
 
 ensure_systemd_resolved() {
-  if ! systemctl list-unit-files systemd-resolved.service >/dev/null 2>&1 \
-      || ! systemctl cat systemd-resolved.service >/dev/null 2>&1; then
+  if ! vm_probe systemctl list-unit-files systemd-resolved.service >/dev/null 2>&1 \
+      || ! vm_probe systemctl cat systemd-resolved.service >/dev/null 2>&1; then
     log_step "Installing systemd-resolved"
     if ! run_quiet apt_get install -y -q systemd-resolved; then
       log_fail "Failed to install systemd-resolved package"
@@ -93,17 +93,17 @@ ensure_systemd_resolved() {
     fi
   fi
 
-  if ! systemctl is-enabled --quiet systemd-resolved 2>/dev/null; then
-    if systemctl is-enabled systemd-resolved 2>/dev/null | grep -qx masked; then
-      systemctl unmask systemd-resolved || return 1
+  if ! vm_probe systemctl is-enabled --quiet systemd-resolved 2>/dev/null; then
+    if vm_probe systemctl is-enabled systemd-resolved 2>/dev/null | grep -qx masked; then
+      vm_probe systemctl unmask systemd-resolved || return 1
     fi
-    systemctl enable systemd-resolved >/dev/null 2>&1 || true
+    vm_probe systemctl enable systemd-resolved >/dev/null 2>&1 || true
   fi
-  if ! systemctl is-active --quiet systemd-resolved 2>/dev/null; then
-    systemctl start systemd-resolved >/dev/null 2>&1 || true
+  if ! vm_probe systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+    vm_probe systemctl start systemd-resolved >/dev/null 2>&1 || true
   fi
 
-  if ! systemctl is-active --quiet systemd-resolved; then
+  if ! vm_probe systemctl is-active --quiet systemd-resolved; then
     log_fail "systemd-resolved is not active; cannot configure DoH"
     return 1
   fi
@@ -159,7 +159,7 @@ dnsproxy_listening_on() {
 wait_for_dnsproxy() {
   local addr="$1" port="$2"
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    if systemctl is-active --quiet dnsproxy \
+    if vm_probe systemctl is-active --quiet dnsproxy \
         && dnsproxy_listening_on "$addr" "$port"; then
       return 0
     fi
@@ -326,18 +326,18 @@ _configure_dns() {
     rm -f "${VM_INIT_DNS_ROOT:-}/etc/systemd/resolved.conf.d/00-recovery-dns.conf"
     changed_resolved=1
   fi
-  if (( changed_units )) && ! systemctl daemon-reload >/dev/null 2>&1; then
+  if (( changed_units )) && ! vm_probe systemctl daemon-reload >/dev/null 2>&1; then
     log_warn "systemd daemon-reload failed after writing DNS units"
     return 1
   fi
   local service
   for service in dnsproxy vm-init-dns-pin; do
-    if ! systemctl is-enabled --quiet "$service"; then
-      if systemctl is-enabled "$service" 2>/dev/null | grep -qx masked; then systemctl unmask "$service" || return 1; fi
-      systemctl enable "$service" || return 1
+    if ! vm_probe systemctl is-enabled --quiet "$service"; then
+      if vm_probe systemctl is-enabled "$service" 2>/dev/null | grep -qx masked; then vm_probe systemctl unmask "$service" || return 1; fi
+      vm_probe systemctl enable "$service" || return 1
     fi
   done
-  if { (( changed_proxy )) || ! systemctl is-active --quiet dnsproxy; } && ! systemctl restart dnsproxy >/dev/null 2>&1; then
+  if { (( changed_proxy )) || ! vm_probe systemctl is-active --quiet dnsproxy; } && ! vm_probe systemctl restart dnsproxy >/dev/null 2>&1; then
     log_warn "dnsproxy failed to start"
     log_info "Debug: journalctl -u dnsproxy -n 30 --no-pager"
     return 1
@@ -352,7 +352,7 @@ _configure_dns() {
     return 1
   fi
 
-  if (( changed_resolved )) && ! systemctl restart systemd-resolved >/dev/null 2>&1; then
+  if (( changed_resolved )) && ! vm_probe systemctl restart systemd-resolved >/dev/null 2>&1; then
     log_warn "systemd-resolved failed to restart"
     log_info "Debug: systemctl status systemd-resolved --no-pager"
     return 1
@@ -360,7 +360,7 @@ _configure_dns() {
   # Apply the boot-time pinning right now too (and surface failures via the
   # oneshot's exit status); fall back to invoking the helper directly.
   if { (( changed_pin || changed_resolved || changed_proxy )) || [[ "$DNS_OBSERVED" != "$DNS_DESIRED" ]]; } \
-      && ! systemctl restart vm-init-dns-pin >/dev/null 2>&1 \
+      && ! vm_probe systemctl restart vm-init-dns-pin >/dev/null 2>&1 \
       && ! /usr/local/sbin/vm-init-dns-pin "$resolved_dns_target" >/dev/null 2>&1; then
     log_warn "Failed to apply per-link DNS pinning"
     log_info "Debug: systemctl status vm-init-dns-pin --no-pager"
@@ -394,7 +394,7 @@ verify_dns() {
     return 1
   fi
 
-  if systemctl is-active --quiet dnsproxy; then
+  if vm_probe systemctl is-active --quiet dnsproxy; then
     log_ok "dnsproxy service active"
   else
     log_fail "dnsproxy service is not active"
@@ -433,19 +433,19 @@ dns_target() {
 dns_verify_routing() {
   local addr="$1" port="$2" upstream="$3" target unit dns domains rc=0
   target=$(dns_target "$addr" "$port")
-  unit=$(systemctl show dnsproxy --property=ExecStart --value) || return 1
+  unit=$(vm_probe systemctl show dnsproxy --property=ExecStart --value) || return 1
   if [[ "$unit" != *"--upstream=${upstream} "* || "$unit" != *"--listen=${addr} "* || "$unit" != *"--port=${port} "* ]]; then
     log_fail 'Running dnsproxy service configuration differs from the requested upstream or listener'
     rc=1
   fi
-  if ! systemctl is-active --quiet systemd-resolved; then
+  if ! vm_probe systemctl is-active --quiet systemd-resolved; then
     log_fail 'systemd-resolved is not active'; rc=1
   fi
   if [[ "$(readlink "${VM_INIT_DNS_ROOT:-}/etc/resolv.conf")" != /run/systemd/resolve/stub-resolv.conf ]]; then
     log_fail 'resolv.conf does not use the systemd-resolved stub'; rc=1
   fi
-  dns=$(LC_ALL=C resolvectl dns) || return 1
-  domains=$(LC_ALL=C resolvectl domain) || return 1
+  dns=$(LC_ALL=C vm_probe resolvectl dns) || return 1
+  domains=$(LC_ALL=C vm_probe resolvectl domain) || return 1
   # resolved may list the same endpoint more than once. Every reported
   # endpoint must match; duplicate entries are not a different DNS route.
   if ! awk -v target="$target" '$1 == "Global:" { for(i=2;i<=NF;i++) { found=1; if($i != target) different=1 } } END { exit (!found || different) }' <<< "$dns"; then
@@ -485,16 +485,16 @@ dns_observe_spec() {
   local spec="$1" files services='{}' service value effective=true
   files=$(dns_file_manifest "${VM_INIT_DNS_ROOT:-}") || return 1
   for service in dnsproxy systemd-resolved vm-init-dns-pin; do
-    value=$(systemctl is-enabled "$service" 2>/dev/null) || { [[ -n "$value" ]] || value=absent; }
+    value=$(vm_probe systemctl is-enabled "$service" 2>/dev/null) || { [[ -n "$value" ]] || value=absent; }
     services=$(jq -cS --arg service "$service" --arg value "$value" '. + {($service):$value}' <<< "$services") || return 1
   done
   # A stopped enabled service can be started without rewriting its files.
   # Effective routing is checked when both providers are running, then checked
   # again after activation. Network reachability is a health check, not drift.
-  if systemctl is-active --quiet dnsproxy && systemctl is-active --quiet systemd-resolved; then
+  if vm_probe systemctl is-active --quiet dnsproxy && vm_probe systemctl is-active --quiet systemd-resolved; then
     if ! dns_verify_routing "$(jq -r '.listen' <<< "$spec")" "$(jq -r '.port' <<< "$spec")" "$(jq -r '.upstream' <<< "$spec")" >/dev/null 2>&1; then effective=false; fi
     local unit bootstrap
-    unit=$(systemctl show dnsproxy --property=ExecStart --value) || return 1
+    unit=$(vm_probe systemctl show dnsproxy --property=ExecStart --value) || return 1
     while read -r bootstrap; do
       [[ "$unit" == *"--bootstrap $bootstrap "* ]] || effective=false
     done < <(jq -r '.bootstrap[]' <<< "$spec")
@@ -540,7 +540,7 @@ install_dns() (
   if [[ "$RECONCILE_ACTION" == unchanged ]] && ! should_force; then
     local service
     for service in dnsproxy systemd-resolved vm-init-dns-pin; do
-      if ! systemctl is-active --quiet "$service"; then
+      if ! vm_probe systemctl is-active --quiet "$service"; then
         run_quiet systemctl start "$service" || { rm -rf "$DNS_STAGE"; return 1; }
         reconcile_report "dns.runtime.$service" in_sync active active 'service started' true
       fi

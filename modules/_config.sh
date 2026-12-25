@@ -17,8 +17,8 @@ bootstrap_config_tools() {
     fi
     log_step "Preparing configuration tools: ${missing[*]}"
     # Native APT waiting handles the initial bootstrap before Python exists.
-    run_maybe_timeout apt-get -o "DPkg::Lock::Timeout=${VM_INIT_APT_LOCK_TIMEOUT:-1800}" update -q || return 1
-    run_maybe_timeout apt-get -o "DPkg::Lock::Timeout=${VM_INIT_APT_LOCK_TIMEOUT:-1800}" install -y -q "${missing[@]}" || return 1
+    run_quiet apt_get update -q || return 1
+    run_quiet apt_get install -y -q "${missing[@]}" || return 1
   fi
   if (( needs_yq )); then install_config_yq || return 1; fi
   check_config_tools
@@ -157,7 +157,7 @@ resolve_target_users() {
       return 1
     fi
     if command -v getent >/dev/null 2>&1; then
-      if ! getent passwd "$user" >/dev/null; then
+      if ! vm_probe getent passwd "$user" >/dev/null; then
         log_fail "Account does not exist: ${user}"
         return 1
       fi
@@ -177,13 +177,14 @@ save_run_context() {
   VM_INIT_PREVIOUS_CONFIG=$(state_get last.config 2>/dev/null || true)
   export VM_INIT_PREVIOUS_CONFIG
   mkdir -p "$run_dir" || return 1
-  chmod 700 "$VM_INIT_STATE_DIR/runs" "$run_dir"
+  chmod 700 "$VM_INIT_STATE_DIR/runs" "$run_dir" || return 1
   users=$(printf '%s\n' "${VM_INIT_TARGET_USERS:-}" | jq -R 'split(" ") | map(select(length > 0))')
-  jq --argjson users "$users" '. + {users: $users}' <<< "$VM_INIT_CONFIG_JSON" > "$run_dir/config.json"
-  chmod 600 "$run_dir/config.json"
+  jq --argjson users "$users" '. + {users: $users}' <<< "$VM_INIT_CONFIG_JSON" > "$run_dir/config.json" || return 1
+  chmod 600 "$run_dir/config.json" || return 1
   VM_INIT_RETRY_CONFIG="$run_dir/config.json"
   export VM_INIT_CONFIG_FINGERPRINT
-  VM_INIT_CONFIG_FINGERPRINT=$(_sha256_of "$VM_INIT_RETRY_CONFIG")
-  state_set last.run "$VM_INIT_RUN_ID"
-  state_set last.config "$VM_INIT_RETRY_CONFIG"
+  VM_INIT_CONFIG_FINGERPRINT=$(_sha256_of "$VM_INIT_RETRY_CONFIG") || return 1
+  state_set_many last.run "$VM_INIT_RUN_ID" last.config "$VM_INIT_RETRY_CONFIG" \
+    last.failed "${VM_INIT_PENDING_MODULES:-}" last.force "${VM_INIT_FORCE:-0}" \
+    last.restore_config "${VM_INIT_RESTORE_CONFIG:-0}" last.no_upgrade "${VM_INIT_NO_UPGRADE:-0}"
 }

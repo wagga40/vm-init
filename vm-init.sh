@@ -83,7 +83,6 @@ export VM_INIT_VERSION
 
 : "${VM_INIT_UPDATE_REPO:=wagga40/vm-init}"
 : "${VM_INIT_UPDATE_CHECK:=1}"
-VM_INIT_UPDATE_API_URL="https://api.github.com/repos/${VM_INIT_UPDATE_REPO}/releases/latest"
 VM_INIT_UPDATE_DOWNLOAD_URL="https://github.com/${VM_INIT_UPDATE_REPO}/releases/latest/download/vm-init"
 
 detect_run_mode() {
@@ -100,8 +99,7 @@ detect_run_mode() {
 
 normalize_semver() {
   local raw="${1#v}"
-  raw="${raw%%-*}"
-  if [[ "$raw" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  if [[ "$raw" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]]; then
     echo "$raw"
     return 0
   fi
@@ -138,14 +136,15 @@ latest_release_version() {
     return 0
   fi
 
-  [[ "${VM_INIT_UPDATE_CHECK}" == "1" ]] || return 1
   command -v curl >/dev/null 2>&1 || return 1
 
-  response="$(curl -fsSL --max-time 4 "$VM_INIT_UPDATE_API_URL" 2>/dev/null || true)"
+  # Follow the public release redirect without consuming API quota.
+  response=$(curl -fsSLI --max-time 4 -o /dev/null -w '%{url_effective}' \
+    "https://github.com/$VM_INIT_UPDATE_REPO/releases/latest" 2>/dev/null) || return 1
   [[ -n "$response" ]] || return 1
 
-  tag="$(printf '%s' "$response" | tr -d '\n' | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p')"
-  [[ -n "$tag" ]] || return 1
+  tag="${response##*/}"
+  [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
   echo "$tag"
 }
 
@@ -159,203 +158,19 @@ print_update_notice_if_needed() {
 
   echo ""
   log_info "New vm-init version available."
-  echo -e "  ${_C_DIM}Current:${_C_RESET} ${_C_BOLD}${VM_INIT_VERSION}${_C_RESET}"
-  echo -e "  ${_C_DIM}Latest:${_C_RESET}  ${_C_BOLD}${latest#v}${_C_RESET}"
-  echo -e "  ${_C_DIM}Download:${_C_RESET} ${_C_CYAN}${VM_INIT_UPDATE_DOWNLOAD_URL}${_C_RESET}"
+  echo "  ${_C_DIM}Current:${_C_RESET} ${_C_BOLD}${VM_INIT_VERSION}${_C_RESET}"
+  echo "  ${_C_DIM}Latest:${_C_RESET}  ${_C_BOLD}${latest#v}${_C_RESET}"
+  echo "  ${_C_DIM}Download:${_C_RESET} ${_C_CYAN}${VM_INIT_UPDATE_DOWNLOAD_URL}${_C_RESET}"
 
-  echo -e "  ${_C_DIM}Tip:${_C_RESET} run ${_C_CYAN}sudo ${SCRIPT_NAME} --update${_C_RESET} to upgrade in place."
+  echo "  To update, run"
+  echo "    ${_C_CYAN}$(shell_command sudo "$VM_INIT_EXECUTABLE" update)${_C_RESET}"
 }
 
-# In-place upgrade of a single-file bundle. Downloads the latest release
-# asset, verifies its sha256 sidecar, and replaces the running binary on the
-# same filesystem so the swap is atomic.
-update_bundled_single_file() {
-  local latest="${1:-}"
-  local target target_dir tmpdir tmpbin bin_url sha_url rc=0
-
-  target="$VM_INIT_RESOLVED_EXECUTABLE"
-  if [[ ! -f "$target" ]]; then
-    log_fail "Cannot locate current bundle at ${target}"
-    return 1
-  fi
-  target_dir="$(dirname "$target")"
-
-  if [[ $EUID -ne 0 && ! -w "$target_dir" ]]; then
-    log_fail "Update requires root to write ${target_dir}. Re-run with: sudo ${SCRIPT_NAME} --update"
-    return 1
-  fi
-
-  if ! command -v curl >/dev/null 2>&1; then
-    log_fail "curl is required for in-place updates"
-    return 1
-  fi
-
-  log_step "Updating vm-init bundle at ${target}"
-  if [[ -n "$latest" ]]; then
-    if ! is_version_newer "$latest" "$VM_INIT_VERSION"; then
-      log_ok "Already at the latest version (${VM_INIT_VERSION})"
-      return 0
-    fi
-    log_info "Upgrading ${VM_INIT_VERSION} → ${latest#v}"
-  fi
-
-  bin_url="${VM_INIT_UPDATE_DOWNLOAD_URL}"
-  sha_url="${bin_url}.sha256"
-
-  tmpdir=$(mktemp -d)
-  tmpbin="${tmpdir}/vm-init"
-
-  if ! run_quiet download_file "$bin_url" "$tmpbin"; then
-    log_fail "Failed to download ${bin_url}"
-    rm -rf "$tmpdir"
-    return 1
-  fi
-
-  log_step "Verifying checksum"
-  set +e
-  verify_sha256 "$tmpbin" --from "$sha_url"
-  rc=$?
-  set -e
-  case "$rc" in
-    0) log_ok "Checksum matches" ;;
-    1) log_fail "Checksum mismatch — refusing to install"; rm -rf "$tmpdir"; return 1 ;;
-    2) log_fail "Could not download checksum from ${sha_url}"; rm -rf "$tmpdir"; return 1 ;;
-    *) log_fail "Could not verify checksum (rc=${rc})"; rm -rf "$tmpdir"; return 1 ;;
-  esac
-
-  if ! bash -n "$tmpbin"; then
-    log_fail "Downloaded bundle failed bash syntax check — refusing to install"
-    rm -rf "$tmpdir"
-    return 1
-  fi
-
-  chmod +x "$tmpbin"
-  # Stage inside the target directory so the rename is atomic on the same fs.
-  local staged
-  staged="$(mktemp "${target_dir}/.vm-init.XXXXXX" 2>/dev/null || true)"
-  if [[ -z "$staged" ]]; then
-    log_fail "Cannot create staging file in ${target_dir}"
-    rm -rf "$tmpdir"
-    return 1
-  fi
-  if ! cp "$tmpbin" "$staged"; then
-    log_fail "Failed to stage new bundle in ${target_dir}"
-    rm -f "$staged"; rm -rf "$tmpdir"
-    return 1
-  fi
-  # Preserve the existing binary's mode (falls back to 0755 if stat is unusable).
-  local mode=""
-  mode=$(stat -c '%a' "$target" 2>/dev/null || stat -f '%Lp' "$target" 2>/dev/null || echo "")
-  [[ -n "$mode" ]] || mode="755"
-  chmod "$mode" "$staged" 2>/dev/null || chmod 755 "$staged"
-  if ! mv -f "$staged" "$target"; then
-    log_fail "Failed to replace ${target}"
-    rm -f "$staged"; rm -rf "$tmpdir"
-    return 1
-  fi
-
-  rm -rf "$tmpdir"
-  log_done "vm-init updated at ${target}"
-  return 0
-}
-
-# Update a local git checkout by fast-forwarding the current branch to its
-# upstream. Aborts (without touching the tree) when there are local changes,
-# the branch is detached, or no upstream is configured.
-update_local_checkout() {
-  local repo="$SCRIPT_DIR" branch upstream before after
-
-  if ! command -v git >/dev/null 2>&1; then
-    log_fail "git is required to update a local checkout"
-    return 1
-  fi
-  if ! git -C "$repo" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    log_fail "Not a git repository: ${repo}"
-    return 1
-  fi
-
-  log_step "Updating local checkout at ${repo}"
-
-  if ! git -C "$repo" diff-index --quiet HEAD -- 2>/dev/null \
-     || [[ -n "$(git -C "$repo" ls-files --others --exclude-standard)" ]]; then
-    log_fail "Working tree has uncommitted changes — commit or stash, then re-run"
-    return 1
-  fi
-  branch="$(git -C "$repo" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-  if [[ -z "$branch" || "$branch" == "HEAD" ]]; then
-    log_fail "Detached HEAD — checkout a branch and re-run"
-    return 1
-  fi
-  upstream="$(git -C "$repo" rev-parse --abbrev-ref "${branch}@{upstream}" 2>/dev/null || true)"
-  if [[ -z "$upstream" ]]; then
-    log_fail "Branch ${branch} has no upstream tracking branch (set one with 'git branch --set-upstream-to=...')"
-    return 1
-  fi
-
-  before="$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)"
-
-  if ! run_quiet git -C "$repo" fetch --tags --quiet; then
-    log_fail "git fetch failed"
-    return 1
-  fi
-  if ! run_quiet git -C "$repo" merge --ff-only --quiet "$upstream"; then
-    log_fail "Cannot fast-forward ${branch} to ${upstream} — diverged history; resolve manually"
-    return 1
-  fi
-
-  after="$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)"
-  if [[ "$before" == "$after" ]]; then
-    log_ok "Already up to date (${before:0:7})"
-  else
-    log_done "Local checkout updated: ${before:0:7} → ${after:0:7}"
-  fi
-  return 0
-}
-
-run_update_cmd() {
-  local latest installer managed_bin="$VM_INIT_BIN_DIR" managed_no_symlink="$VM_INIT_NO_SYMLINK"
-  latest="$(latest_release_version || true)"
-
-  case "${VM_INIT_RUN_MODE}" in
-    installed_tarball)
-      installer="${SCRIPT_DIR}/scripts/install.sh"
-      if [[ ! -f "$installer" ]]; then
-        log_fail "Installer not found: ${installer}"
-        return 1
-      fi
-      if [[ $EUID -ne 0 ]]; then
-        log_fail "Update in install mode requires root. Re-run with: sudo ${SCRIPT_NAME} --update"
-        return 1
-      fi
-      if [[ -f "$SCRIPT_DIR/.vm-init-managed" ]]; then
-        { read -r managed_bin; read -r managed_no_symlink; } < "$SCRIPT_DIR/.vm-init-managed" || return 1
-      fi
-      log_step "Updating vm-init installation under ${SCRIPT_DIR}"
-      if [[ -n "$latest" ]]; then
-        log_info "Latest available release: ${latest#v}"
-        # Avoid leaking vm-init's own VM_INIT_VERSION (e.g., "1.1.0") into
-        # install.sh, and pin the exact release tag (e.g., "v1.1.0").
-        env -u VM_INIT_VERSION VM_INIT_BIN_DIR="$managed_bin" VM_INIT_NO_SYMLINK="$managed_no_symlink" \
-          bash "$installer" --prefix "$VM_INIT_PREFIX" --version "$latest"
-      else
-        # Fallback to installer default ("latest"), without inheriting local
-        # VM_INIT_VERSION that is not a release tag.
-        env -u VM_INIT_VERSION VM_INIT_BIN_DIR="$managed_bin" VM_INIT_NO_SYMLINK="$managed_no_symlink" \
-          bash "$installer" --prefix "$VM_INIT_PREFIX"
-      fi
-      return $?
-      ;;
-    bundled_single_file)
-      update_bundled_single_file "$latest"
-      return $?
-      ;;
-    local_checkout|*)
-      update_local_checkout
-      return $?
-      ;;
-  esac
-}
-
+if ! declare -F run_update_cmd >/dev/null; then
+  # shellcheck source=modules/_update.sh
+  source "${MODULES_DIR}/_update.sh"
+fi
+VM_INIT_UPDATE_ACTION=''
 VM_INIT_RUN_MODE="$(detect_run_mode)"
 
 export VM_INIT_FORCE=0
@@ -422,20 +237,20 @@ _usage_opt() {
 
 _usage_example() {
   local comment="$1" cmd="$2"
-  echo -e "  ${_C_DIM}# ${comment}${_C_RESET}"
-  echo -e "  ${_C_CYAN}${cmd}${_C_RESET}"
+  echo "  ${_C_DIM}# ${comment}${_C_RESET}"
+  echo "  ${_C_CYAN}${cmd}${_C_RESET}"
   echo ""
 }
 
 usage() {
-  echo -e "${_C_BOLD}vm-init${_C_RESET} ${_C_CYAN}${VM_INIT_VERSION}${_C_RESET} ${_C_DIM}—${_C_RESET} Config-driven Ubuntu machine setup"
+  echo "${_C_BOLD}vm-init${_C_RESET} ${_C_CYAN}${VM_INIT_VERSION}${_C_RESET} ${_C_DIM}—${_C_RESET} Config-driven Ubuntu machine setup"
 
   print_help_section "Usage:"
-  echo -e "  sudo ${SCRIPT_NAME} [command] [options]"
+  echo "  sudo ${SCRIPT_NAME} [command] [options]"
   cli_action_help
 
   print_help_section "Options:"
-  echo -e "  ${_C_DIM}Selection${_C_RESET}"
+  echo "  ${_C_DIM}Selection${_C_RESET}"
   _usage_opt "--config, -c <path>"    "Config file (default: $VM_INIT_CONFIG_DIR/vm-init.yml)"
   _usage_opt "--user, -U <list>" "Accounts to configure (comma-separated; default: invoking sudo user)"
   _usage_opt "--all-users" "Explicitly configure root and every human account"
@@ -447,21 +262,24 @@ usage() {
   _usage_opt "--list-modules, -l"     "Print modules with enabled/disabled state and exit"
   _usage_opt "--write-default-config, -w" "Write embedded default to ./vm-init.yml in the current directory and exit"
   echo ""
-  echo -e "  ${_C_DIM}Execution${_C_RESET}"
+  echo "  ${_C_DIM}Execution${_C_RESET}"
   _usage_opt "--dry-run"          "Preview: show each module's actions, no changes"
   _usage_opt "--verify"           "Check that every enabled module is healthy; change nothing"
   _usage_opt "--fail-fast"        "Stop at the first failed module instead of continuing"
+  _usage_opt "update --check" "Check for updates without installing"
+  _usage_opt "update --rollback" "Restore the previous installed version"
   _usage_opt "--update, -u"           "Update vm-init (mode-aware behavior)"
   _usage_opt "--force, -f"            "Reinstall/overwrite all tools"
   _usage_opt "--restore-config"       "Restore managed configuration to the selected YAML"
   _usage_opt "--no-upgrade"           "Skip update checks for already-installed tools (default is upgrade-aware)"
+  _usage_opt "--progress <mode>" "Progress display (auto, plain, off)"
   _usage_opt "--verbose, -v"          "Show full command output (default: quiet)"
   echo ""
-  echo -e "  ${_C_DIM}Logging${_C_RESET}"
+  echo "  ${_C_DIM}Logging${_C_RESET}"
   _usage_opt "--no-log"           "Don't mirror output to a log file"
   _usage_opt "--log-file <path>"  "Write log to <path> (default: $VM_INIT_LOG_DIR/vm-init-<run-id>.log)"
   echo ""
-  echo -e "  ${_C_DIM}Info${_C_RESET}"
+  echo "  ${_C_DIM}Info${_C_RESET}"
   _usage_opt "--version, -V"          "Print version and exit"
   _usage_opt "--help, -h"         "Show this help"
 
@@ -481,12 +299,15 @@ usage() {
   _usage_example "Check an already-provisioned machine is still healthy" "$(retry_command status)"
 
   print_help_section "Recovery:"
-  echo -e "  If DNS is broken after provisioning, run:"
-  echo -e "    ${_C_CYAN}sudo vm-init repair dns --with-fallback${_C_RESET}"
-  echo -e "  From a source checkout, run: ${_C_CYAN}sudo modules/recover-dns.sh --with-fallback${_C_RESET}"
+  echo "  Press Ctrl+C once to stop. After resolving the reported problem, resume with"
+  echo "    ${_C_CYAN}$(shell_command sudo "$VM_INIT_EXECUTABLE" repair failed)${_C_RESET}"
+  echo "  Setup accepts :back and :quit. VM_INIT_PROMPT_TIMEOUT defaults to 600 seconds."
+  echo "  If DNS is broken after provisioning, run:"
+  echo "    ${_C_CYAN}sudo vm-init repair dns --with-fallback${_C_RESET}"
+  echo "  From a source checkout, run: ${_C_CYAN}sudo modules/recover-dns.sh --with-fallback${_C_RESET}"
 
   echo ""
-  echo -e "${_C_DIM}Environment: NO_COLOR / VM_INIT_NO_COLOR disable color, VM_INIT_FORCE_COLOR=1 forces it.${_C_RESET}"
+  echo "${_C_DIM}Environment: NO_COLOR / VM_INIT_NO_COLOR disable color, VM_INIT_FORCE_COLOR=1 forces it.${_C_RESET}"
   echo ""
 }
 
@@ -501,6 +322,7 @@ require_option_value() {
   fi
 }
 
+vm_display_start "$@"
 while [[ $# -gt 0 ]]; do
   if action=$(cli_action "$1"); then
     shift
@@ -519,6 +341,11 @@ while [[ $# -gt 0 ]]; do
     continue
   fi
   case "$1" in
+    --check|--rollback)
+      [[ -z "$VM_INIT_UPDATE_ACTION" ]] || { log_fail 'Choose either --check or --rollback'; exit 1; }
+      VM_INIT_UPDATE_ACTION="${1#--}"; shift ;;
+    --progress) require_option_value "$1" "${2-}"; VM_INIT_PROGRESS="$2"; shift 2 ;;
+    --progress=*) VM_INIT_PROGRESS="${1#*=}"; shift ;;
     --config|-c) require_option_value "$1" "${2-}"; CONFIG="$2"; CONFIG_EXPLICIT=1; VM_INIT_CONFIG_ORIGIN='explicit --config'; shift 2 ;;
     --only) require_option_value "$1" "${2-}"; VM_INIT_ONLY="$2"; shift 2 ;;
     --skip) require_option_value "$1" "${2-}"; VM_INIT_SKIP="$2"; shift 2 ;;
@@ -571,6 +398,11 @@ validate_module_filters() {
   done
 }
 
+if [[ -n "$VM_INIT_UPDATE_ACTION" && "$VM_INIT_DO_UPDATE" != 1 ]]; then
+  log_fail '--check and --rollback require update'; exit 1
+fi
+validate_runtime || exit 1
+vm_progress_mode
 if ! validate_module_filters; then
   exit 1
 fi
@@ -608,6 +440,9 @@ if [[ -n "$VM_INIT_FEATURES" ]]; then
   case ",$VM_INIT_FEATURES," in *,,*) log_fail 'Feature names must not be empty'; exit 1 ;; esac
 fi
 if [[ "$VM_INIT_JSON" == 1 ]]; then exec 3>&1; exec 1>&2; fi
+
+vm_main() {
+
 if [[ "$VM_INIT_REPAIR" == dns ]]; then recover_dns_main "${VM_INIT_RECOVERY_ARGS[@]}"; exit $?; fi
 if [[ "$VM_INIT_REPAIR" == firewall ]]; then
   [[ $EUID -eq 0 ]] || { log_fail 'Run as root: sudo vm-init confirm-firewall'; exit 1; }
@@ -626,7 +461,6 @@ if [[ "$VM_INIT_PREPARE" == 1 ]]; then
 fi
 
 if [[ "$VM_INIT_DO_UPDATE" == "1" ]]; then
-  if [[ $EUID -eq 0 ]]; then validate_install_prefix && acquire_run_lock && migrate_layout || exit 1; fi
   if ! run_update_cmd; then
     exit 1
   fi
@@ -657,10 +491,10 @@ write_default_config_cmd() {
   chmod 644 "$target" 2>/dev/null || true
   log_ok "Wrote default config to ${_C_CYAN}${target}${_C_RESET}"
   echo ""
-  echo -e "  ${_C_BOLD}Next:${_C_RESET} edit ${_C_CYAN}${target}${_C_RESET}, then run:"
-  echo -e "    ${_C_CYAN}$(shell_command sudo "$VM_INIT_EXECUTABLE" apply --config "$target")${_C_RESET}"
-  echo -e "  Or move it to a standard location that ${SCRIPT_NAME} auto-picks-up:"
-  echo -e "    ${_C_CYAN}sudo install -Dm 0600 ${target} ${VM_INIT_CONFIG_DIR}/vm-init.yml${_C_RESET}"
+  echo "  ${_C_BOLD}Next:${_C_RESET} edit ${_C_CYAN}${target}${_C_RESET}, then run:"
+  echo "    ${_C_CYAN}$(shell_command sudo "$VM_INIT_EXECUTABLE" apply --config "$target")${_C_RESET}"
+  echo "  Or move it to a standard location that ${SCRIPT_NAME} auto-picks-up:"
+  echo "    ${_C_CYAN}sudo install -Dm 0600 ${target} ${VM_INIT_CONFIG_DIR}/vm-init.yml${_C_RESET}"
   return 0
 }
 
@@ -694,6 +528,9 @@ if [[ "$VM_INIT_DRY_RUN" != 1 && "$VM_INIT_VERIFY" != 1 && "$VM_INIT_LIST_MODULE
   select_config || exit 1
   if [[ "${VM_INIT_BUNDLED:-0}" == 1 ]]; then install_running_bundle || exit 1; fi
   bootstrap_config_tools || exit 1
+  # The first bootstrap may have installed the renderer prerequisite.
+  vm_display_start
+  vm_progress_mode
 fi
 
 # ---------------------------------------------------------------------------
@@ -705,6 +542,7 @@ fi
 VM_INIT_EMBEDDED_CONFIG_TMP=""
 VM_INIT_TALLY_FILE=""
 VM_INIT_NOTES_FILE=""
+# shellcheck disable=SC2317,SC2329 # EXIT trap
 _vm_init_cleanup() {
   if [[ -n "${VM_INIT_RECONCILE_REPORT:-}" ]]; then rm -f "$VM_INIT_RECONCILE_REPORT"; fi
   [[ -z "${VM_INIT_SETUP_TMP:-}" ]] || rm -f "$VM_INIT_SETUP_TMP"
@@ -736,7 +574,13 @@ if [[ "$CONFIG_EXPLICIT" != "1" && ! -f "$CONFIG" ]] \
   fi
 fi
 
-if [[ "$VM_INIT_SETUP" == 1 ]]; then setup_wizard || exit 1; fi
+if [[ "$VM_INIT_SETUP" == 1 ]]; then
+  setup_original="$CONFIG" setup_origin="$VM_INIT_CONFIG_ORIGIN" setup_explicit="$CONFIG_EXPLICIT"
+  setup_rc=0
+  setup_wizard || setup_rc=$?
+  if [[ "$setup_rc" == 2 ]]; then log_info 'Setup cancelled'; exit 0; fi
+  if (( setup_rc )); then exit "$setup_rc"; fi
+fi
 VM_INIT_SOURCE_CONFIG="$CONFIG"
 if [[ "$CONFIG" == "$VM_INIT_EMBEDDED_CONFIG_TMP" ]]; then VM_INIT_SOURCE_CONFIG=""; fi
 if [[ "$VM_INIT_SETUP" == 1 ]]; then VM_INIT_SOURCE_CONFIG=""; fi
@@ -939,7 +783,7 @@ list_modules_cmd() {
 
   local on_count=0 off_count=0 filtered_count=0
   echo ""
-  echo -e "${_C_BOLD}Modules${_C_RESET} ${_C_DIM}in${_C_RESET} ${_C_CYAN}${CONFIG}${_C_RESET}"
+  echo "${_C_BOLD}Modules${_C_RESET} ${_C_DIM}in${_C_RESET} ${_C_CYAN}${CONFIG}${_C_RESET}"
   print_rule 60
   local spec section enabled selected
   for spec in "${VM_INIT_MODULES[@]}"; do
@@ -985,18 +829,32 @@ fi
 # Logging setup
 # ---------------------------------------------------------------------------
 
-# --verify changes nothing, so it should not litter /var/log either. An
-# explicit --log-file still wins.
-if [[ "$VM_INIT_NO_LOG" != "1" && "$VM_INIT_DRY_RUN" != "1" ]] \
-   && [[ "$VM_INIT_VERIFY" != "1" || "$LOG_FILE_EXPLICIT" == "1" ]]; then
-  if [[ -z "$LOG_FILE" ]]; then
-    LOG_FILE="$VM_INIT_LOG_DIR/vm-init-${VM_INIT_RUN_ID}.log"
+start_logging() {
+  if [[ "$VM_INIT_NO_LOG" == 1 || "$VM_INIT_DRY_RUN" == 1 ||
+        ( "$VM_INIT_VERIFY" == 1 && "$LOG_FILE_EXPLICIT" != 1 ) ]]; then
+    LOG_FILE=""
+    return 0
   fi
-  if mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null && (umask 077; : > "$LOG_FILE") 2>/dev/null; then
-    exec > >(tee -a "$LOG_FILE") 2>&1
+  if [[ -z "$LOG_FILE" ]]; then LOG_FILE="$VM_INIT_LOG_DIR/vm-init-${VM_INIT_RUN_ID}.log"; fi
+  # Opening a FIFO for writing could wait forever. Never truncate the active
+  # configuration, the saved setup destination, or the running executable.
+  if [[ ! -L "$LOG_FILE" && ( ! -e "$LOG_FILE" || -f "$LOG_FILE" ) &&
+        ! "$LOG_FILE" -ef "$CONFIG" && ! "$LOG_FILE" -ef "${VM_INIT_SETUP_DEST:-}" &&
+        ! "$LOG_FILE" -ef "$VM_INIT_EXECUTABLE" && ! "$LOG_FILE" -ef "$VM_INIT_STATE_FILE" ]] &&
+      (umask 077; mkdir -p "$(dirname "$LOG_FILE")" && : > "$LOG_FILE") 2>/dev/null; then
+    exec > >(tee >(vm_log_filter >> "$LOG_FILE")) 2>&1
   else
+    log_warn "Cannot write log file $LOG_FILE. Continuing without a log."
     LOG_FILE=""
   fi
+}
+
+# A declined or abandoned preview must leave existing files intact.
+defer_log=0
+if [[ "$VM_INIT_SETUP" == 1 && "$VM_INIT_YES" != 1 && "$VM_INIT_DRY_RUN" != 1 ]]; then
+  defer_log=1
+else
+  start_logging
 fi
 
 # ---------------------------------------------------------------------------
@@ -1004,38 +862,24 @@ fi
 # ---------------------------------------------------------------------------
 
 print_banner() {
-  local title="vm-init v${VM_INIT_VERSION}"
-  local tagline="Config-driven Ubuntu machine setup"
-  local w=44
-  local in_w=$((w - 4))
-  local h v tl tr bl br
-  if [[ "${_VM_INIT_USE_UNICODE:-0}" == "1" ]]; then
-    h="═" v="║" tl="╔" tr="╗" bl="╚" br="╝"
-  else
-    h="=" v="|" tl="+" tr="+" bl="+" br="+"
-  fi
-  local bar="" i
-  for ((i = 0; i < w; i++)); do bar+="$h"; done
-
-  echo ""
-  echo -e "${_C_BOLD}${_C_CYAN}  ${tl}${bar}${tr}${_C_RESET}"
-  printf  "${_C_BOLD}${_C_CYAN}  ${v}${_C_RESET}  ${_C_BOLD}${_C_BRIGHT_CYAN}%-${in_w}s${_C_RESET}  ${_C_BOLD}${_C_CYAN}${v}${_C_RESET}\n" "$title"
-  printf  "${_C_BOLD}${_C_CYAN}  ${v}${_C_RESET}  ${_C_DIM}%-${in_w}s${_C_RESET}  ${_C_BOLD}${_C_CYAN}${v}${_C_RESET}\n" "$tagline"
-  echo -e "${_C_BOLD}${_C_CYAN}  ${bl}${bar}${br}${_C_RESET}"
+  local mode=APPLY
+  if [[ "$VM_INIT_VERIFY" == 1 ]]; then mode=STATUS; fi
+  if [[ "$VM_INIT_DRY_RUN" == 1 ]]; then mode=PLAN; fi
+  printf '\n%bvm-init %s%b  %b%s%b\n\n' "$_C_BOLD" "$VM_INIT_VERSION" "$_C_RESET" "$_C_CYAN" "$mode" "$_C_RESET"
 }
 
 print_banner
 
-print_update_notice_if_needed
+if [[ "$VM_INIT_JSON" != 1 ]]; then print_update_notice_if_needed; fi
 
 if [[ "$VM_INIT_DRY_RUN" == "1" ]]; then
   echo ""
-  echo -e "  ${_C_YELLOW}${_C_BOLD}${_SYM_WARN} DRY RUN${_C_RESET} ${_C_YELLOW}— no changes will be made${_C_RESET}"
+  echo "  ${_C_YELLOW}${_C_BOLD}${_SYM_WARN} DRY RUN${_C_RESET} ${_C_YELLOW}— no changes will be made${_C_RESET}"
 fi
 
 if [[ "$VM_INIT_VERIFY" == "1" ]]; then
   echo ""
-  echo -e "  ${_C_BLUE}${_C_BOLD}${_SYM_INFO} VERIFY${_C_RESET} ${_C_BLUE}— checking existing state, no changes will be made${_C_RESET}"
+  echo "  ${_C_BLUE}${_C_BOLD}${_SYM_INFO} VERIFY${_C_RESET} ${_C_BLUE}— checking existing state, no changes will be made${_C_RESET}"
 fi
 
 echo ""
@@ -1061,7 +905,7 @@ if [[ ! -f "$CONFIG" ]]; then
   exit 1
 fi
 
-echo -e "${_C_BOLD}Run configuration${_C_RESET}"
+echo "${_C_BOLD}Run configuration${_C_RESET}"
 print_rule 44
 if [[ "$VM_INIT_SETUP" == 1 ]]; then
   print_kv 'Config' "Setup choices (save to ${VM_INIT_SETUP_DEST})"
@@ -1070,7 +914,7 @@ elif [[ "$CONFIG" == "$VM_INIT_EMBEDDED_CONFIG_TMP" ]]; then
 else
   print_kv "Config" "${_C_CYAN}${CONFIG}${_C_RESET}"
 fi
-[[ -n "${LOG_FILE:-}"     ]] && print_kv "Log"     "${_C_CYAN}${LOG_FILE}${_C_RESET}"
+[[ "$defer_log" == 0 && -n "${LOG_FILE:-}" ]] && print_kv "Log"     "${_C_CYAN}${LOG_FILE}${_C_RESET}"
 [[ -n "$VM_INIT_ONLY"     ]] && print_kv "Only"    "${_C_BOLD}${VM_INIT_ONLY}${_C_RESET}"
 [[ -n "$VM_INIT_SKIP"     ]] && print_kv "Skip"    "${_C_BOLD}${VM_INIT_SKIP}${_C_RESET}"
 [[ "$VM_INIT_FORCE"      == "1" ]] && print_kv "Force"      "${_C_YELLOW}${_C_BOLD}ON${_C_RESET}"
@@ -1085,9 +929,7 @@ fi
 # installation and explain the single preparation command.
 if [[ "$VM_INIT_DRY_RUN" != 1 && "$VM_INIT_VERIFY" != 1 ]]; then
   acquire_run_lock || exit 1
-  log_step 'Checking for background apt/dpkg activity'
-  # shellcheck disable=SC2119 # default system lock paths
-  wait_apt_lock || exit 1
+
 else
   check_config_tools || exit 1
 fi
@@ -1119,15 +961,6 @@ _free_mb() {
   df -Pk "$1" 2>/dev/null | awk 'NR == 2 { print int($4 / 1024) }'
 }
 
-# True when any enabled module reaches out to the network.
-_needs_network() {
-  local section
-  for section in github_releases github_tools dns docker yazi; do
-    [[ "$(yq_get ".${section}.enabled" false "$CONFIG")" == "true" ]] && return 0
-  done
-  return 1
-}
-
 preflight_checks() {
   log_step "Preflight checks"
 
@@ -1153,17 +986,8 @@ preflight_checks() {
       log_info "Free some space, or set VM_INIT_MIN_DISK_MB=0 to skip this check."
       return 1
     fi
-    log_ok "Disk space above ${VM_INIT_MIN_DISK_MB} MB on /, /var, /usr/local"
-  fi
-
-  # Warn, do not fail: modules retry, and first-boot DNS on a cloud image is
-  # routinely slow to settle.
-  if _needs_network; then
-    if curl -fsS --max-time 8 -o /dev/null https://api.github.com 2>/dev/null; then
-      log_ok "github.com reachable"
-    else
-      log_warn "Cannot reach api.github.com — modules that download releases may fail"
-    fi
+    free=$(_free_mb /)
+    if [[ -n "$free" ]]; then log_ok "Root filesystem · $free MiB available"; fi
   fi
 
   return 0
@@ -1181,7 +1005,7 @@ fi
 # ---------------------------------------------------------------------------
 
 _dry_run_line() {
-  echo -e "  ${_C_CYAN}${_SYM_BULLET}${_C_RESET} $*"
+  vm_message "  ${_C_CYAN}" "$_SYM_BULLET" " $*"
 }
 
 dry_run_preview() {
@@ -1225,9 +1049,11 @@ dry_run_preview() {
       _dry_run_line "Required packages: $(shell_required_packages | sort -u | paste -sd, -)"
       mapfile -t packages < <(shell_required_packages | sort -u)
       plan_apt_packages "${packages[@]}"
-      while IFS=: read -r user home_dir; do
-        _dry_run_line "${user}: $(shell_managed_path "$shell" "$home_dir")"
-      done < <(target_users)
+      if command -v getent >/dev/null; then
+        while IFS=: read -r user home_dir; do
+          _dry_run_line "${user}: $(shell_managed_path "$shell" "$home_dir")"
+        done < <(target_users)
+      fi
       _dry_run_line 'Software upgrades follow --no-upgrade/--force; session reminders require an actual change'
       ;;
     docker)
@@ -1329,6 +1155,10 @@ _module_should_run() {
     return 1
   fi
 
+  if [[ "${VM_INIT_LIVE:-0}" == 1 && "$VM_INIT_TOTAL_MODULES" -gt 0 ]]; then
+    local bar='##########----------' filled=$((10*(VM_INIT_MODULE_INDEX-1)/VM_INIT_TOTAL_MODULES))
+    progress+="  [${bar:10-filled:10}]  $(format_duration "$(( $(date +%s) - VM_INIT_START_TS ))")"
+  fi
   log_section "${section}" "${progress}"
   return 0
 }
@@ -1431,19 +1261,34 @@ verify_module() {
 }
 
 if [[ "$VM_INIT_SETUP" == 1 && "$VM_INIT_DRY_RUN" != 1 ]]; then
-  setup_rc=0
-  confirm_setup_plan || setup_rc=$?
-  if [[ "$setup_rc" == 2 ]]; then exit 0; elif [[ "$setup_rc" != 0 ]]; then exit 1; fi
-fi
-if [[ "$VM_INIT_DRY_RUN" != 1 && "$VM_INIT_VERIFY" != 1 ]]; then
-  save_run_context || exit 1
-  CONFIG="$VM_INIT_RETRY_CONFIG"
-  state_set last.force "$VM_INIT_FORCE"
-  state_set last.restore_config "$VM_INIT_RESTORE_CONFIG"
-  state_set last.no_upgrade "$VM_INIT_NO_UPGRADE"
-  state_set last.failed ''
+  while :; do
+    setup_rc=0
+    confirm_setup_plan || setup_rc=$?
+    case "$setup_rc" in
+      0) break ;;
+      2) exit 0 ;;
+      3)
+        CONFIG="$setup_original" VM_INIT_CONFIG_ORIGIN="$setup_origin" CONFIG_EXPLICIT="$setup_explicit"
+        rm -f "$VM_INIT_SETUP_TMP"
+        setup_rc=0
+        setup_wizard || setup_rc=$?
+        if [[ "$setup_rc" == 2 ]]; then log_info 'Setup cancelled'; exit 0; fi
+        if (( setup_rc )); then exit "$setup_rc"; fi
+        validate_config || exit 1
+        ;;
+      *) exit "$setup_rc" ;;
+    esac
+  done
 fi
 
+if (( defer_log )); then
+  start_logging
+  if [[ -n "$LOG_FILE" ]]; then
+    print_kv 'Run ID' "$VM_INIT_RUN_ID"
+    print_kv 'Config' "$VM_INIT_SETUP_DEST"
+    print_kv 'Log' "$LOG_FILE"
+  fi
+fi
 VM_INIT_TOTAL_MODULES=0
 VM_INIT_PENDING_MODULES=''
 for spec in "${VM_INIT_MODULES[@]}"; do
@@ -1454,8 +1299,12 @@ for spec in "${VM_INIT_MODULES[@]}"; do
   fi
 done
 if [[ "$VM_INIT_DRY_RUN" != 1 && "$VM_INIT_VERIFY" != 1 ]]; then
-  state_set last.failed "$VM_INIT_PENDING_MODULES"
+  save_run_context || exit 1
+  CONFIG="$VM_INIT_RETRY_CONFIG"
+  touch "$VM_INIT_SESSION/checkpoint"
 fi
+print_kv 'Modules' "$VM_INIT_TOTAL_MODULES selected · $((${#VM_INIT_MODULES[@]}-VM_INIT_TOTAL_MODULES)) excluded"
+if [[ "$VM_INIT_LIVE" == 1 && "$VM_INIT_TOTAL_MODULES" != 0 ]]; then log_info 'Ctrl+C to cancel safely'; fi
 if [[ "$VM_INIT_TOTAL_MODULES" == 0 ]]; then log_info 'No modules selected; nothing to apply or verify.'; fi
 VM_INIT_MODULE_INDEX=0
 VM_INIT_ABORTED=0
@@ -1465,6 +1314,7 @@ for module_spec in "${VM_INIT_MODULES[@]}"; do
     VM_INIT_MODULE_INDEX=$((VM_INIT_MODULE_INDEX + 1))
   fi
 
+  if [[ -s "$VM_INIT_SESSION/cancel" ]]; then exit 130; fi
   if (( VM_INIT_ABORTED )); then
     if ! module_excluded "$section" && [[ "$(yq_get ".${section}.enabled" false "$CONFIG")" == true ]]; then
       record_module_status "$section" "not_run" 'stopped after earlier failure'
@@ -1472,6 +1322,29 @@ for module_spec in "${VM_INIT_MODULES[@]}"; do
       record_module_status "$section" "skipped" 'not selected'
     fi
     continue
+  fi
+
+  # Evaluate actual prerequisites after earlier failures. A repository error
+  # alone does not mean dpkg is unusable or that existing tools are absent.
+  if [[ "$VM_INIT_DRY_RUN" != 1 && "$VM_INIT_VERIFY" != 1 && ",$VM_INIT_PENDING_MODULES," == *",$section,"* ]]; then
+    blocked=''
+    if [[ -e "$VM_INIT_SESSION/apt-blocked" ]]; then
+      case "$section" in
+        docker|yazi|shell) blocked='package manager unavailable' ;;
+        ufw) if ! is_installed ufw; then blocked='ufw needs APT'; fi ;;
+        fail2ban) if ! is_installed fail2ban-client || should_force; then blocked='fail2ban needs APT'; fi ;;
+        dns) if ! is_installed dig; then blocked='DNS tools need APT'; fi ;;
+        github_tools) if [[ "$(yq_get '.github_tools.gh' true "$CONFIG")" == true ]]; then blocked='GitHub CLI needs APT'; fi ;;
+      esac
+    fi
+    if [[ "$section" == python && -e "$VM_INIT_SESSION/apt-failed" ]] && ! is_installed pipx; then
+      blocked='pipx missing after APT failure'
+    fi
+    if [[ -n "$blocked" ]]; then
+      log_warn "$section blocked · $blocked"
+      record_module_status "$section" not_run "blocked by $blocked"
+      continue
+    fi
   fi
 
   # Called bare, never through `||` or an `if` test -- see VM_INIT_LAST_MODULE_RC.
@@ -1491,6 +1364,7 @@ for module_spec in "${VM_INIT_MODULES[@]}"; do
     state_set last.failed "$VM_INIT_PENDING_MODULES"
   fi
 
+  if [[ "$section" == apt && "$VM_INIT_LAST_MODULE_RC" != 0 ]]; then touch "$VM_INIT_SESSION/apt-failed"; fi
   if (( VM_INIT_LAST_MODULE_RC != 0 )) && [[ "$VM_INIT_FAIL_FAST" == "1" ]]; then
     VM_INIT_ABORTED=1
     log_fail "Stopping after ${section} (--fail-fast)"
@@ -1542,7 +1416,7 @@ print_message_group() {
     [[ "$category" == "$kind" ]] || continue
     if (( count == 0 )); then
       echo ""
-      echo -e "${_C_BOLD}${title}${_C_RESET}"
+      echo "${_C_BOLD}${title}${_C_RESET}"
     fi
     count=$((count + 1))
     marker="${_SYM_BULLET}"
@@ -1575,7 +1449,11 @@ print_summary() {
   fi
 
   echo ""
-  echo -e "${_C_BOLD}${_C_MAGENTA}━━━ ${title} ━━━${_C_RESET}"
+  if [[ "${VM_INIT_LIVE:-0}" == 1 && ${VM_INIT_TOTAL_MODULES:-0} -gt 0 ]]; then
+    log_section "$title" "[##########]  $VM_INIT_TOTAL_MODULES/$VM_INIT_TOTAL_MODULES reviewed"
+  else
+    log_section "$title"
+  fi
   for ((i = 0; i < total; i++)); do
     name="${VM_INIT_MODULE_NAMES[$i]}"
     status="${VM_INIT_MODULE_STATUS[$i]}"
@@ -1646,20 +1524,25 @@ print_summary() {
   if (( fail > 0 || not_run > 0 )); then
     echo ""
     if [[ "$VM_INIT_VERIFY" == "1" ]]; then
-      echo -e "  ${_C_RED}${_C_BOLD}${_SYM_FAIL} Some modules did not verify.${_C_RESET}"
-      echo -e "  ${_C_DIM}Re-provision just those:${_C_RESET}  ${_C_CYAN}$(retry_command apply "${failed_names%,}")${_C_RESET}"
+      echo "  ${_C_RED}${_C_BOLD}${_SYM_FAIL} Some modules did not verify.${_C_RESET}"
+      printf '  Re-provision just those modules\n    %s\n' "$(retry_command apply "${failed_names%,}")"
     else
-      echo -e "  ${_C_RED}${_C_BOLD}${_SYM_FAIL} Some modules failed.${_C_RESET} Review output above or in the log file."
+      echo "  ${_C_RED}${_C_BOLD}${_SYM_FAIL} Some modules failed.${_C_RESET} Review output above or in the log file."
       # Name the exact re-run rather than leaving the reader to reconstruct it.
-      echo -e "  ${_C_DIM}Retry failed and unfinished modules:${_C_RESET}  ${_C_CYAN}$(retry_command apply "${failed_names%,}")${_C_RESET}"
-      echo -e "  ${_C_DIM}Check current state:${_C_RESET}      ${_C_CYAN}$(retry_command status)${_C_RESET}"
+      if [[ -n "${VM_INIT_EXECUTABLE:-}" ]]; then
+        printf '  Resume failed and unfinished modules\n    %s\n' "$(shell_command sudo "$VM_INIT_EXECUTABLE" repair failed)"
+      fi
+      if [[ "$VM_INIT_VERBOSE" == 1 || -z "${VM_INIT_EXECUTABLE:-}" ]]; then
+        printf '  Detailed retry\n    %s\n' "$(retry_command apply "${failed_names%,}")"
+      fi
+      printf '  Check current state\n    %s\n' "$(retry_command status)"
     fi
     return 1
   fi
 
   if [[ "$VM_INIT_DRY_RUN" == "1" ]]; then
     echo ""
-    echo -e "  ${_C_YELLOW}${_SYM_INFO} Dry run complete${_C_RESET} — no changes made."
+    echo "  ${_C_YELLOW}${_SYM_INFO} Dry run complete${_C_RESET} — no changes made."
     return 0
   fi
 
@@ -1667,16 +1550,20 @@ print_summary() {
   if (( action > 0 )); then
     local module_word=modules
     if (( action == 1 )); then module_word=module; fi
-    echo -e "  ${_C_YELLOW}${_SYM_WARN} ${completion} finished; action required for ${action} ${module_word}.${_C_RESET} See Required actions above."
+    echo "  ${_C_YELLOW}${_SYM_WARN} ${completion} finished; action required for ${action} ${module_word}.${_C_RESET} See Required actions above."
   elif (( warn > 0 )) || [[ -n "$(vm_init_notes | awk -F '\t' '$1 == "warning"')" ]]; then
-    echo -e "  ${_C_YELLOW}${_SYM_WARN} ${completion} completed with warnings.${_C_RESET} See Warnings above."
+    echo "  ${_C_YELLOW}${_SYM_WARN} ${completion} completed with warnings.${_C_RESET} See Warnings above."
   else
     log_done "${completion} complete."
   fi
   if [[ "$VM_INIT_VERIFY" != 1 || "$action" != 0 ]]; then
     local verify_label='Verify at any time with'
     if (( action > 0 )); then verify_label='After completing the actions, verify with'; fi
-    echo -e "  ${verify_label}: ${_C_CYAN}${_C_BOLD}$(retry_command status)${_C_RESET}"
+    if [[ ${VM_INIT_DISPLAY:-0} == 1 ]]; then
+      printf '  %s\n    %s%s%s\n' "$verify_label" "$_C_CYAN" "$(retry_command status)" "$_C_RESET"
+    else
+      printf '  %s: %s\n' "$verify_label" "$(retry_command status)"
+    fi
   fi
   return 0
 }
@@ -1687,3 +1574,5 @@ if [[ "$VM_INIT_JSON" == 1 ]]; then
 else
   print_summary
 fi
+}
+vm_session vm_main

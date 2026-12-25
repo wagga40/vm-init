@@ -112,23 +112,10 @@ teardown() {
   [[ "$output" == *"rc=0 warnings=1"* ]]
 }
 
-@test "run_quiet: wraps external commands with timeout when available" {
-  marker="$TEST_TMPDIR/timeout-args"
-  mkdir -p "$TEST_TMPDIR/bin"
-  cat > "$TEST_TMPDIR/bin/timeout" <<EOF
-#!/usr/bin/env bash
-printf '%s\n' "\$*" > "$marker"
-shift 2
-"\$@"
-EOF
-  chmod +x "$TEST_TMPDIR/bin/timeout"
-  old_path="$PATH"
-  PATH="$TEST_TMPDIR/bin:$PATH"
-
-  VM_INIT_CMD_TIMEOUT=7 run_quiet true
-
-  PATH="$old_path"
-  grep -q -- '--preserve-status 7 true' "$marker"
+@test "run_quiet: cancels an external command at the deadline" {
+  VM_INIT_CMD_TIMEOUT=.1 VM_INIT_STOP_GRACE=.1 run run_quiet sleep 1
+  [ "$status" -eq 124 ]
+  [[ "$output" == *"timed out"* ]]
 }
 
 @test "run_quiet: does not wrap shell functions with timeout" {
@@ -365,7 +352,7 @@ EOF
 
   run_fish_as alice 'fisher update'
 
-  grep -q 'sudo -u alice' "$captured"
+  grep -q 'sudo -n -u alice' "$captured"
   grep -q 'cd /' "$captured"
   grep -q 'fisher update' "$captured"
 }

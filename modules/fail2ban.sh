@@ -62,10 +62,10 @@ install_fail2ban() {
   render_fail2ban_config > "$temp" || { rm -f "$temp"; return 1; }
   if reconcile_legacy fail2ban || [[ -f "$destination" ]]; then legacy=1; fi
   desired=$(fail2ban_spec "$temp" enabled)
-  actual=$(systemctl is-enabled fail2ban 2>/dev/null) || { [[ -n "$actual" ]] || actual=absent; }
+  actual=$(vm_probe systemctl is-enabled fail2ban 2>/dev/null) || { [[ -n "$actual" ]] || actual=absent; }
   observed=$(fail2ban_spec "$destination" "$actual")
   saved=$(reconcile_load fail2ban.configuration) || { rm -f "$temp"; return 1; }
-  if systemctl is-active --quiet fail2ban && ! fail2ban_policy_matches "$temp"; then
+  if vm_probe systemctl is-active --quiet fail2ban && ! fail2ban_policy_matches "$temp"; then
     # A YAML change is safe when the running policy still matches the previous
     # generated file; runtime-only changes otherwise remain protected.
     if [[ "$saved" == null ]] || ! fail2ban_policy_matches "$destination"; then
@@ -90,15 +90,15 @@ install_fail2ban() {
   fi
   rm -f "$temp"
   if [[ "$actual" != enabled ]]; then
-    if [[ "$actual" == masked ]]; then systemctl unmask fail2ban || return 1; fi
-    systemctl enable fail2ban || return 1
+    if [[ "$actual" == masked ]]; then vm_probe systemctl unmask fail2ban || return 1; fi
+    vm_probe systemctl enable fail2ban || return 1
   fi
   if [[ "$changed" == true ]]; then
     reconcile_checkpoint fail2ban.configuration "$(fail2ban_observe "$destination" enabled)" || return 1
     run_quiet fail2ban-client -t || return 1
     if systemctl is-active --quiet fail2ban; then run_quiet fail2ban-client reload --restart || return 1
     else run_quiet systemctl start fail2ban || return 1; fi
-  elif ! systemctl is-active --quiet fail2ban; then
+  elif ! vm_probe systemctl is-active --quiet fail2ban; then
     run_quiet systemctl start fail2ban || return 1
     reconcile_report fail2ban.runtime in_sync active active 'service started' true
   fi
@@ -143,7 +143,7 @@ fail2ban_spec() {
 fail2ban_observe() {
   local spec
   spec=$(fail2ban_spec "$1" "$2") || return 1
-  if systemctl is-active --quiet fail2ban && ! fail2ban_policy_matches "$1"; then
+  if vm_probe systemctl is-active --quiet fail2ban && ! fail2ban_policy_matches "$1"; then
     jq -cS '.runtime="different"' <<< "$spec"
   else printf '%s\n' "$spec"; fi
 }
@@ -153,25 +153,25 @@ fail2ban_policy_matches() {
   [[ -f "$file" ]] || return 1
   enabled=$(sed -n 's/^enabled = //p' "$file")
   if [[ "$enabled" != true ]]; then
-    ! fail2ban-client status sshd >/dev/null 2>&1
+    ! vm_probe fail2ban-client status sshd >/dev/null 2>&1
     return
   fi
-  fail2ban-client status sshd >/dev/null 2>&1 || return 1
+  vm_probe fail2ban-client status sshd >/dev/null 2>&1 || return 1
   for option in bantime findtime maxretry; do
     expected=$(sed -n "s/^${option} = //p" "$file") || return 1
     if [[ "$option" != maxretry && ! "$expected" =~ ^-?[0-9]+$ ]]; then
       expected=$(/usr/bin/python3 -c 'from fail2ban.server.mytime import MyTime; import sys; print(int(MyTime.str2seconds(sys.argv[1])))' "$expected") || return 1
     fi
-    actual=$(fail2ban-client get sshd "$option") || return 1
+    actual=$(vm_probe fail2ban-client get sshd "$option") || return 1
     [[ "$actual" == "$expected" ]] || return 1
   done
   action=$(sed -n 's/^banaction = //p' "$file")
-  fail2ban-client get sshd actions | grep -qxF "$action" || return 1
+  vm_probe fail2ban-client get sshd actions | grep -qxF "$action" || return 1
   expected=$(sed -n 's/^ignoreip = //p' "$file" | fail2ban_normalize_ips) || return 1
-  actual=$(fail2ban-client get sshd ignoreip | sed -E 's/^[|`[:space:]-]+//' | sed '/^These IP addresses/d; /^No IP address/d; /^$/d' | fail2ban_normalize_ips) || return 1
+  actual=$(vm_probe fail2ban-client get sshd ignoreip | sed -E 's/^[|`[:space:]-]+//' | sed '/^These IP addresses/d; /^No IP address/d; /^$/d' | fail2ban_normalize_ips) || return 1
   [[ "$actual" == "$expected" ]] || return 1
   expected=$(sed -n 's/^backend = //p' "$file")
-  actual=$(fail2ban-client -d 2>/dev/null | python3 -c '
+  actual=$(vm_probe fail2ban-client -d 2>/dev/null | python3 -c '
 import ast, sys
 for line in sys.stdin:
     try:
@@ -184,7 +184,7 @@ else:
     sys.exit(1)
 ') || return 1
   [[ "$actual" == "$expected" ]] || return 1
-  if [[ "$expected" == systemd ]]; then fail2ban-client get sshd journalmatch >/dev/null || return 1; fi
+  if [[ "$expected" == systemd ]]; then vm_probe fail2ban-client get sshd journalmatch >/dev/null || return 1; fi
   return 0
 }
 
@@ -207,10 +207,10 @@ inspect_fail2ban() (
   temp=$(mktemp) || return 1
   trap 'rm -f "$temp"' EXIT
   render_fail2ban_config > "$temp" || return 1
-  enabled=$(systemctl is-enabled fail2ban 2>/dev/null) || { [[ -n "$enabled" ]] || enabled=absent; }
+  enabled=$(vm_probe systemctl is-enabled fail2ban 2>/dev/null) || { [[ -n "$enabled" ]] || enabled=absent; }
   desired=$(fail2ban_spec "$temp" enabled)
   observed=$(fail2ban_spec "$destination" "$enabled")
-  if systemctl is-active --quiet fail2ban && ! fail2ban_policy_matches "$destination"; then observed=$(jq -cS '.runtime="different"' <<< "$observed"); fi
+  if vm_probe systemctl is-active --quiet fail2ban && ! fail2ban_policy_matches "$destination"; then observed=$(jq -cS '.runtime="different"' <<< "$observed"); fi
   if reconcile_legacy fail2ban || [[ -f "$destination" ]]; then legacy=1; fi
   reconcile_decide fail2ban.configuration "$desired" "$observed" "$legacy"
 )
@@ -226,7 +226,7 @@ verify_fail2ban() {
   fi
   rm -f "$expected"
 
-  if ! systemctl is-active --quiet fail2ban; then
+  if ! vm_probe systemctl is-active --quiet fail2ban; then
     log_fail "fail2ban is not active"
     log_info "Debug: systemctl status fail2ban --no-pager"
     return 1
@@ -249,7 +249,7 @@ verify_fail2ban() {
 
   while IFS= read -r jail; do
     [[ -z "$jail" ]] && continue
-    if fail2ban-client status "$jail" >/dev/null 2>&1; then
+    if vm_probe fail2ban-client status "$jail" >/dev/null 2>&1; then
       log_ok "jail ${jail} loaded"
     else
       log_fail "jail ${jail} is enabled in config but not loaded"

@@ -22,7 +22,7 @@ install_docker() {
   if reconcile_legacy docker; then legacy=1; fi
   for user in ${VM_INIT_TARGET_USERS:-}; do
     [[ "$user" != root ]] || continue
-    key="docker.group.$(getent passwd "$user" | awk -F: '{print $1 ":" $3 ":" $6}' | _sha256_stdin)"
+    key="docker.group.$(vm_probe getent passwd "$user" | awk -F: '{print $1 ":" $3 ":" $6}' | _sha256_stdin)"
     actual=absent
     if id -nG "$user" | tr ' ' '\n' | grep -qx docker; then actual=present; fi
     # Account-specific baselines distinguish newly selected accounts from
@@ -57,7 +57,7 @@ verify_docker() {
     return 1
   fi
 
-  if systemctl is-active --quiet docker; then
+  if vm_probe systemctl is-active --quiet docker; then
     log_ok "docker service active"
   else
     log_fail "docker service is not active"
@@ -103,7 +103,7 @@ inspect_docker() {
   inspect_service docker docker || return 1
   for user in ${VM_INIT_TARGET_USERS:-}; do
     [[ "$user" != root ]] || continue
-    key="docker.group.$(getent passwd "$user" | awk -F: '{print $1 ":" $3 ":" $6}' | _sha256_stdin)"
+    key="docker.group.$(vm_probe getent passwd "$user" | awk -F: '{print $1 ":" $3 ":" $6}' | _sha256_stdin)"
     actual=absent
     if id -nG "$user" | tr ' ' '\n' | grep -qx docker; then actual=present; fi
     local account_legacy=0
