@@ -123,6 +123,7 @@ impl Module for DnsModule {
         if action == ReconcileAction::Unchanged && !ctx.flags.should_force() {
             for service in DNS_SERVICES {
                 if !is_service_active(ctx.runner, service) {
+                    let _ = ctx.runner.probe("systemctl", &["reset-failed", service]);
                     let out = ctx.runner.probe("systemctl", &["start", service])?;
                     if !out.success() {
                         return Err(ModuleError::CommandFailed {
@@ -493,11 +494,13 @@ impl Module for DnsModule {
                 }
                 for (prog, args) in [
                     ("systemctl", &["daemon-reload"][..]),
+                    ("systemctl", &["reset-failed", "systemd-resolved"][..]),
                     ("systemctl", &["enable", "--now", "systemd-resolved"][..]),
+                    ("systemctl", &["reset-failed", "systemd-resolved"][..]),
                     ("systemctl", &["restart", "systemd-resolved"][..]),
                 ] {
                     let out = ctx.runner.probe(prog, args)?;
-                    if !out.success() {
+                    if !out.success() && args.first().copied() != Some("reset-failed") {
                         return Err(ModuleError::CommandFailed {
                             command: format!("{prog} {}", args.join(" ")),
                             message: out.stderr.trim().to_string(),
@@ -1213,6 +1216,9 @@ fn ensure_systemd_resolved(ctx: &ModuleCtx<'_>) -> Result<bool> {
     if !is_service_active(ctx.runner, "systemd-resolved") {
         let _ = ctx
             .runner
+            .probe("systemctl", &["reset-failed", "systemd-resolved"]);
+        let _ = ctx
+            .runner
             .probe("systemctl", &["start", "systemd-resolved"]);
     }
     if !is_service_active(ctx.runner, "systemd-resolved") {
@@ -1353,6 +1359,7 @@ fn configure_dns(
     }
 
     if changed_proxy || !is_service_active(ctx.runner, "dnsproxy") {
+        let _ = ctx.runner.probe("systemctl", &["reset-failed", "dnsproxy"]);
         let out = ctx.runner.probe("systemctl", &["restart", "dnsproxy"])?;
         if !out.success() {
             return Err(ModuleError::CommandFailed {
@@ -1371,6 +1378,9 @@ fn configure_dns(
     }
 
     if changed_resolved {
+        let _ = ctx
+            .runner
+            .probe("systemctl", &["reset-failed", "systemd-resolved"]);
         let out = ctx
             .runner
             .probe("systemctl", &["restart", "systemd-resolved"])?;
@@ -1383,21 +1393,25 @@ fn configure_dns(
         }
     }
 
-    if (changed_pin || changed_resolved || changed_proxy || observed != desired)
-        && !ctx
+    if changed_pin || changed_resolved || changed_proxy || observed != desired {
+        let _ = ctx
+            .runner
+            .probe("systemctl", &["reset-failed", "vm-init-dns-pin"]);
+        if !ctx
             .runner
             .probe("systemctl", &["restart", "vm-init-dns-pin"])
             .is_ok_and(|o| o.success())
-        && !ctx
-            .runner
-            .probe("/usr/local/sbin/vm-init-dns-pin", &[&target])
-            .is_ok_and(|o| o.success())
-    {
-        return Err(ModuleError::CommandFailed {
-            command: "systemctl restart vm-init-dns-pin".to_string(),
-            message: "Failed to apply per-link DNS pinning".to_string(),
+            && !ctx
+                .runner
+                .probe("/usr/local/sbin/vm-init-dns-pin", &[&target])
+                .is_ok_and(|o| o.success())
+        {
+            return Err(ModuleError::CommandFailed {
+                command: "systemctl restart vm-init-dns-pin".to_string(),
+                message: "Failed to apply per-link DNS pinning".to_string(),
+            }
+            .into());
         }
-        .into());
     }
 
     if verify_doh_resolves(ctx.runner, listen_address, listen_port) {
@@ -1832,6 +1846,7 @@ pub(crate) fn dns_restore_state(snapshot: &Path, runner: &dyn CommandRunner) -> 
                 let _ = runner.probe("systemctl", &["disable", service]);
             }
             if active == "1" {
+                let _ = runner.probe("systemctl", &["reset-failed", service]);
                 if !runner
                     .probe("systemctl", &["restart", service])
                     .is_ok_and(|o| o.success())

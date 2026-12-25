@@ -3273,3 +3273,127 @@ fn dns_remove_cleans_leftover_files_when_dnsproxy_service_absent_without_recover
         .iter()
         .any(|c| c.program == "getent" && c.args == ["hosts", "example.com"]));
 }
+
+#[test]
+fn dns_remove_and_recover_reset_failed_before_restarting_systemd_resolved() {
+    // Reproduces Ubuntu 24.04 CI failure where repeated restarts within 10s trip
+    // systemd's StartLimitBurst ('start-limit-hit') unless `systemctl reset-failed`
+    // clears the start-limit counter immediately before restarting systemd-resolved.
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    fs::create_dir_all(&layout.state_dir).expect("mkdir state_dir");
+
+    // Seed dns-original snapshot with systemd-resolved enabled & active.
+    let orig = layout.state_dir.join("dns-original");
+    fs::create_dir_all(orig.join("files")).expect("mkdir orig files");
+    fs::write(orig.join("paths"), "").expect("write orig paths");
+    fs::write(
+        orig.join("services"),
+        "dnsproxy 0 0\nvm-init-dns-pin 0 0\nsystemd-resolved 1 1\n",
+    )
+    .expect("write orig services");
+    fs::write(orig.join("links"), "dns eth0 \n").expect("write orig links");
+
+    // Seed managed unit + matching baseline so remove proceeds through dns_restore_state.
+    let unit = tmp.path().join("etc/systemd/system/dnsproxy.service");
+    fs::create_dir_all(unit.parent().expect("parent")).expect("mkdir");
+    fs::write(&unit, "[Unit]\nDescription=dnsproxy\n").expect("write unit");
+    let dropin = tmp
+        .path()
+        .join("etc/systemd/resolved.conf.d/99-vm-init-dnsproxy.conf");
+    fs::create_dir_all(dropin.parent().expect("parent")).expect("mkdir");
+    fs::write(&dropin, "[Resolve]\nDNS=127.0.0.1:5353\n").expect("write dropin");
+
+    let cfg_disabled = load_and_validate("dns:\n  enabled: false\n").expect("cfg");
+    let mut rec = Reconciler::new(
+        layout.state_dir.clone(),
+        ReconcileOptions {
+            restore_config: true,
+            ..ReconcileOptions::default()
+        },
+    );
+    let mut inv = Inventory::default();
+    inv.dns.managed = true;
+
+    let reset_seen = Rc::new(RefCell::new(false));
+    let reset_seen_probe = reset_seen.clone();
+    let sys = FakeSystem::new(&["systemctl", "getent", "resolvectl", "ip"]).with_probe(
+        move |prog, args| match (prog, args) {
+            ("systemctl", ["reset-failed", "systemd-resolved"]) => {
+                *reset_seen_probe.borrow_mut() = true;
+                ok_out("")
+            }
+            ("systemctl", ["restart", "systemd-resolved"]) => {
+                let was_reset = *reset_seen_probe.borrow();
+                *reset_seen_probe.borrow_mut() = false;
+                if was_reset {
+                    ok_out("")
+                } else {
+                    fail_out(1, "Start request repeated too quickly (start-limit-hit)")
+                }
+            }
+            _ => ok_out(""),
+        },
+    );
+
+    {
+        let mut ctx = make_ctx(
+            &cfg_disabled,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                restore_config: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            DnsModule
+                .remove(&mut ctx)
+                .expect("dns remove must reset-failed before restart"),
+            ModuleOutcome::Ok
+        );
+    }
+
+    // Also verify recover_dns fallback path resets start-limit before restarting systemd-resolved.
+    let tmp_rec = tempdir().expect("tempdir rec");
+    let state_rec = tmp_rec.path().join("state");
+    fs::create_dir_all(&state_rec).expect("mkdir state_rec");
+    let reset_seen_2 = Rc::new(RefCell::new(false));
+    let reset_seen_2_probe = reset_seen_2.clone();
+    let sys_rec = FakeSystem::new(&["systemctl", "getent", "resolvectl", "ip"]).with_probe(
+        move |prog, args| match (prog, args) {
+            ("ip", ["-o", "link", "show"]) => {
+                ok_out("1: lo: <LOOPBACK>\n2: eth0: <BROADCAST> mtu 1500\n")
+            }
+            ("systemctl", ["reset-failed", "systemd-resolved"]) => {
+                *reset_seen_2_probe.borrow_mut() = true;
+                ok_out("")
+            }
+            ("systemctl", ["restart", "systemd-resolved"]) => {
+                let was_reset = *reset_seen_2_probe.borrow();
+                *reset_seen_2_probe.borrow_mut() = false;
+                if was_reset {
+                    ok_out("")
+                } else {
+                    fail_out(1, "Start request repeated too quickly (start-limit-hit)")
+                }
+            }
+            _ => ok_out(""),
+        },
+    );
+    recover_dns(
+        &state_rec,
+        &sys_rec,
+        &RecoverDnsArgs::default(),
+        Some(tmp_rec.path()),
+        None,
+    )
+    .expect("recover_dns must reset-failed before restart");
+}

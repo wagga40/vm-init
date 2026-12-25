@@ -223,18 +223,18 @@ fail2ban:
   ignoreip: [127.0.0.1/8, '::1']
   jails: {sshd: {enabled: true}}
 YAML
-/work/vm-init apply --config fail2ban-test.yml --no-log
-/work/vm-init status --config fail2ban-test.yml --no-log
+/work/vm-init apply --config fail2ban-test.yml --only fail2ban --no-log
+/work/vm-init status --config fail2ban-test.yml --only fail2ban --no-log
 fail2ban_pid=$(systemctl show fail2ban -p MainPID --value)
 fail2ban_before=$(stat -c '%i:%Y:%Z' /etc/fail2ban/jail.d/vm-init.local)
-/work/vm-init apply --config fail2ban-test.yml --no-upgrade --no-log
+/work/vm-init apply --config fail2ban-test.yml --only fail2ban --no-upgrade --no-log
 [[ "$(systemctl show fail2ban -p MainPID --value)" == "$fail2ban_pid" ]]
 [[ "$(stat -c '%i:%Y:%Z' /etc/fail2ban/jail.d/vm-init.local)" == "$fail2ban_before" ]]
 fail2ban-client set sshd maxretry 9
-/work/vm-init apply --config fail2ban-test.yml --no-log > fail2ban-drift.log
+/work/vm-init apply --config fail2ban-test.yml --only fail2ban --no-log > fail2ban-drift.log
 grep -q 'configuration drift' fail2ban-drift.log
 [[ "$(fail2ban-client get sshd maxretry)" == 9 ]]
-/work/vm-init apply --restore-config --config fail2ban-test.yml --no-log
+/work/vm-init apply --restore-config --config fail2ban-test.yml --only fail2ban --no-log
 [[ "$(fail2ban-client get sshd maxretry)" == 5 ]]
 printf 'Configuration reconciliation service checks passed.\n'
 
@@ -289,3 +289,22 @@ fi
 [[ "$(stat -c %U /var/tmp/vm-init-protected)" == root ]]
 [[ ! -e /var/tmp/vm-init-protected/90-vm-init.fish ]]
 printf 'Multi-user shell and symlink privilege-drop checks passed.\n'
+
+# 6. Real declarative clean removal for dns, fail2ban, and ufw on live systemd.
+cat > remove-test.yml <<'YAML'
+ufw:
+  enabled: false
+fail2ban:
+  enabled: false
+dns:
+  enabled: false
+YAML
+/work/vm-init apply --config remove-test.yml --only ufw,fail2ban,dns --no-log
+if systemctl is-active --quiet dnsproxy; then echo 'dnsproxy still active after removal' >&2; exit 1; fi
+[[ ! -e /etc/systemd/resolved.conf.d/99-vm-init-dnsproxy.conf ]]
+getent hosts example.com >/dev/null
+if systemctl is-active --quiet fail2ban; then echo 'fail2ban still active after removal' >&2; exit 1; fi
+[[ ! -e /etc/fail2ban/jail.d/vm-init.local ]]
+grep -q 'Status: inactive' <<< "$(ufw status)"
+/work/vm-init status --config remove-test.yml --only ufw,fail2ban,dns --no-log
+printf 'Declarative clean removal service checks passed.\n'

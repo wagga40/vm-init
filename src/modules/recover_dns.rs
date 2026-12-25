@@ -159,11 +159,13 @@ pub fn recover_dns(
     }
 
     run_probe_checked(runner, "systemctl", &["daemon-reload"])?;
+    let _ = runner.probe("systemctl", &["reset-failed", "systemd-resolved"]);
     run_probe_checked(
         runner,
         "systemctl",
         &["enable", "--now", "systemd-resolved"],
     )?;
+    let _ = runner.probe("systemctl", &["reset-failed", "systemd-resolved"]);
     run_probe_checked(runner, "systemctl", &["restart", "systemd-resolved"])?;
     replace_symlink(
         &root_join(system_root, "/etc/resolv.conf"),
