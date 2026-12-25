@@ -2728,3 +2728,527 @@ fn wrap_line_exact_and_layout_chip_lines_preserve_bounds_styles_and_hit_rects() 
         ]
     );
 }
+
+fn buffer_slice_text(buf: &ratatui::buffer::Buffer, rect: Rect) -> String {
+    let mut s = String::new();
+    for y in rect.y..rect.bottom() {
+        for x in rect.x..rect.right() {
+            s.push_str(buf[(x, y)].symbol());
+        }
+    }
+    s
+}
+
+#[test]
+fn hit_map_registers_exact_rects_for_rail_headers_footer_and_setup_chips() {
+    let theme = Theme::midnight_cobalt();
+    let mut state = make_state(TuiMode::Setup);
+    state.selected_module_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::Shell)
+        .expect("shell index");
+    state.activity_collapse = CollapseState::PinnedExpanded;
+    state.apply_event(&AppEvent::LogLine {
+        module: Some(ModuleId::Apt),
+        level: LogLevel::Info,
+        message: "apt ready".to_string(),
+    });
+    state.filter_text = "apt".to_string();
+
+    // Render Setup at 130x36 without a log path so all Setup footer pills (including `q Quit`) fit.
+    state.log_path = None;
+    let (_screen, buf) = render_with_buffer(&state, &theme, 130, 36);
+    let hm = state.hit_map.borrow();
+    let areas = hm.areas.clone().expect("render_ui must record areas");
+    let rail = areas.modules_rail.expect("wide layout has rail");
+
+    let assert_center_hits = |rect: Rect, expected: &HitTarget, label: &str| {
+        assert!(rect.width > 0 && rect.height > 0, "{label} has empty rect");
+        let cx = rect.x + rect.width / 2;
+        let cy = rect.y + rect.height / 2;
+        assert_eq!(
+            hm.hit_test(cx, cy),
+            Some(expected),
+            "{label} center ({cx},{cy}) in {rect:?} must hit {expected:?}"
+        );
+    };
+
+    // All 11 ModuleRow rects lie inside areas.modules_rail on distinct consecutive y rows.
+    let mut prev_y: Option<u16> = None;
+    for idx in 0..11 {
+        let target = HitTarget::ModuleRow { index: idx };
+        let rects = hm.rects_for(|t| *t == target);
+        assert_eq!(rects.len(), 1, "expected 1 rect for {target:?}");
+        let rect = rects[0];
+        assert_contained(rail, rect, "module row");
+        if let Some(py) = prev_y {
+            assert_eq!(
+                rect.y,
+                py + 1,
+                "module row {idx} must follow row {}",
+                idx - 1
+            );
+        }
+        prev_y = Some(rect.y);
+        assert_center_hits(rect, &target, "module row");
+        let row_text = buffer_slice_text(&buf, rect);
+        assert!(
+            row_text.contains(ModuleId::ALL[idx].as_str()),
+            "module row {idx} text {row_text:?} must contain {}",
+            ModuleId::ALL[idx].as_str()
+        );
+    }
+
+    // Setup chips and controls.
+    for (target, needle) in [
+        (HitTarget::ToggleAccount("alice".to_string()), "alice"),
+        (HitTarget::ToggleAccount("root".to_string()), "root"),
+        (HitTarget::CycleAccounts, "Accounts [u]:"),
+        (HitTarget::ToggleSelectedModule, "ON"),
+        (HitTarget::TriggerKey(KeyAction::RunPlan), "p Plan"),
+        (
+            HitTarget::TriggerKey(KeyAction::SaveAndApply),
+            "Enter Save & Apply",
+        ),
+        (HitTarget::TriggerKey(KeyAction::OpenEditor), "e Edit YAML"),
+    ] {
+        let rects = hm.rects_for(|t| *t == target);
+        let in_inspector: Vec<Rect> = rects
+            .into_iter()
+            .filter(|r| !rects_overlap(*r, areas.footer) && !rects_overlap(*r, areas.activity_log))
+            .collect();
+        assert_eq!(
+            in_inspector.len(),
+            1,
+            "expected 1 inspector rect for {target:?}, got {in_inspector:?}"
+        );
+        assert_contained(areas.inspector, in_inspector[0], needle);
+        assert_center_hits(in_inspector[0], &target, needle);
+        let text = buffer_slice_text(&buf, in_inspector[0]);
+        assert!(
+            text.contains(needle),
+            "{target:?} rect {in_inspector:?} text {text:?} must contain {needle:?}"
+        );
+    }
+
+    for idx in 0..5 {
+        let target = HitTarget::ToggleQuickOption(idx);
+        let rects = hm.rects_for(|t| *t == target);
+        assert_eq!(rects.len(), 1, "expected 1 rect for {target:?}");
+        assert_contained(areas.inspector, rects[0], "quick option");
+        assert_center_hits(rects[0], &target, "quick option");
+        let marker = format!("[{}]", idx + 1);
+        let text = buffer_slice_text(&buf, rects[0]);
+        assert!(
+            text.contains(&marker),
+            "quick option {idx} text {text:?} must contain {marker}"
+        );
+    }
+
+    // Panel chrome hits.
+    let insp_collapse = hm.rects_for(|t| *t == HitTarget::ToggleInspectorCollapse);
+    assert!(
+        insp_collapse.iter().any(|r| r.y == areas.inspector.y
+            && r.x >= areas.inspector.x
+            && r.right() <= areas.inspector.right()),
+        "expected Inspector top-border collapse rect in {insp_collapse:?}"
+    );
+    let insp_header = insp_collapse
+        .iter()
+        .copied()
+        .find(|r| r.y == areas.inspector.y)
+        .expect("inspector header collapse rect");
+    assert_center_hits(
+        insp_header,
+        &HitTarget::ToggleInspectorCollapse,
+        "inspector header collapse",
+    );
+
+    let act_collapse = hm.rects_for(|t| *t == HitTarget::ToggleActivityCollapse);
+    let act_header = act_collapse
+        .iter()
+        .copied()
+        .find(|r| r.y == areas.activity_log.y)
+        .expect("activity header collapse rect");
+    assert_center_hits(
+        act_header,
+        &HitTarget::ToggleActivityCollapse,
+        "activity header collapse",
+    );
+
+    let follow_rects = hm.rects_for(|t| *t == HitTarget::ToggleActivityFollow);
+    assert_eq!(follow_rects.len(), 1, "expected 1 [FOLLOW] rect");
+    assert_contained(areas.activity_log, follow_rects[0], "follow badge");
+    assert_center_hits(
+        follow_rects[0],
+        &HitTarget::ToggleActivityFollow,
+        "follow badge",
+    );
+    assert_eq!(buffer_slice_text(&buf, follow_rects[0]), "[FOLLOW]");
+
+    let filter_focus_rects = hm.rects_for(|t| *t == HitTarget::FocusFilterInput);
+    assert_eq!(filter_focus_rects.len(), 1, "expected 1 filter bar rect");
+    assert_contained(areas.activity_log, filter_focus_rects[0], "filter bar");
+    assert_eq!(
+        hm.hit_test(filter_focus_rects[0].x + 1, filter_focus_rects[0].y),
+        Some(&HitTarget::FocusFilterInput)
+    );
+
+    let clear_rects = hm.rects_for(|t| *t == HitTarget::ClearFilter);
+    assert_eq!(clear_rects.len(), 1, "expected 1 Esc clear rect");
+    assert_contained(filter_focus_rects[0], clear_rects[0], "Esc clear");
+    assert_center_hits(clear_rects[0], &HitTarget::ClearFilter, "Esc clear");
+    assert_eq!(buffer_slice_text(&buf, clear_rects[0]), "Esc clear");
+
+    // Footer pills.
+    for (target, needle) in [
+        (HitTarget::TriggerKey(KeyAction::Quit), "q"),
+        (HitTarget::TriggerKey(KeyAction::ToggleMouse), "M"),
+        (HitTarget::ToggleInspectorCollapse, "Insp"),
+        (HitTarget::ToggleActivityCollapse, "Log"),
+    ] {
+        let footer_rects: Vec<Rect> = hm
+            .rects_for(|t| *t == target)
+            .into_iter()
+            .filter(|r| r.y == areas.footer.y)
+            .collect();
+        assert_eq!(
+            footer_rects.len(),
+            1,
+            "expected 1 footer pill for {target:?}, got {footer_rects:?}"
+        );
+        assert_contained(areas.footer, footer_rects[0], needle);
+        assert_center_hits(footer_rects[0], &target, needle);
+        let text = buffer_slice_text(&buf, footer_rects[0]);
+        assert!(
+            text.contains(needle),
+            "footer pill {target:?} text {text:?} must contain {needle:?}"
+        );
+    }
+
+    drop(hm);
+
+    // Filter input mode must NOT map `Enter Apply filter` to SaveAndApply, and must map `Esc Clear`.
+    state.filter_input_active = true;
+    let _ = render_with_buffer(&state, &theme, 130, 36);
+    let hm_filter = state.hit_map.borrow();
+    let f_areas = hm_filter.areas.clone().expect("areas");
+    assert!(
+        hm_filter
+            .rects_for(|t| *t == HitTarget::TriggerKey(KeyAction::SaveAndApply))
+            .into_iter()
+            .all(|r| r.y != f_areas.footer.y),
+        "filter-mode footer `Enter Apply filter` must not trigger SaveAndApply"
+    );
+    let esc_footer: Vec<Rect> = hm_filter
+        .rects_for(|t| *t == HitTarget::ClearFilter)
+        .into_iter()
+        .filter(|r| r.y == f_areas.footer.y)
+        .collect();
+    assert_eq!(
+        esc_footer.len(),
+        1,
+        "filter-mode footer must register Esc Clear"
+    );
+    drop(hm_filter);
+
+    // With a log path reserving right-side footer width at 130x36, clipped `q Quit` is not registered.
+    state.filter_input_active = false;
+    state.log_path = Some(PathBuf::from("/opt/vm-init/logs/vm-init-test.log"));
+    let _ = render_with_buffer(&state, &theme, 130, 36);
+    let hm_clipped = state.hit_map.borrow();
+    let c_areas = hm_clipped.areas.clone().expect("areas");
+    assert!(
+        hm_clipped
+            .rects_for(|t| *t == HitTarget::TriggerKey(KeyAction::Quit))
+            .into_iter()
+            .all(|r| r.y != c_areas.footer.y),
+        "clipped Setup footer `q Quit` must not register an unrendered hit rect"
+    );
+}
+
+#[test]
+fn hit_map_handles_wrapped_and_scrolled_inspector_body_and_pinned_banner() {
+    let theme = Theme::midnight_cobalt();
+    let mut state = make_finished_clean_state(TuiMode::Apply);
+    state.tick(Duration::from_millis(1600));
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Ufw,
+        resource: "/etc/ufw/ufw.conf".to_string(),
+        expected: "IPV6=yes\nENABLED=yes".to_string(),
+        observed: "IPV6=no\nENABLED=yes".to_string(),
+        reason: "local change".to_string(),
+    });
+    // Add firewall countdown below drift action chips so body overflows by >= 3 rows even when
+    // the action chips are visible at scroll 0.
+    state.apply_event(&AppEvent::FirewallCountdown {
+        seconds_remaining: 90,
+        total_seconds: 120,
+    });
+    state.selected_module_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::Ufw)
+        .expect("ufw index");
+    state.focus = FocusPane::Inspector;
+    state.activity_collapse = CollapseState::PinnedCollapsed;
+
+    state.inspector_scroll = 0;
+    let (_s0, buf0) = render_with_buffer(&state, &theme, 80, 20);
+    let (quit0, esc0, restore0, keep0, body_max0) = {
+        let hm = state.hit_map.borrow();
+        let areas = hm.areas.clone().expect("areas");
+        let quit = hm
+            .rects_for(|t| *t == HitTarget::TriggerKey(KeyAction::Quit))
+            .into_iter()
+            .find(|r| r.y < areas.footer.y)
+            .expect("banner quit rect at scroll 0");
+        let esc = hm
+            .rects_for(|t| *t == HitTarget::ShowSummary)
+            .into_iter()
+            .next()
+            .expect("banner esc summary rect at scroll 0");
+        let restore = hm
+            .rects_for(|t| *t == HitTarget::TriggerKey(KeyAction::RestoreModule))
+            .into_iter()
+            .find(|r| r.y < areas.footer.y)
+            .expect("body restore rect at scroll 0");
+        let keep = hm
+            .rects_for(|t| *t == HitTarget::TriggerKey(KeyAction::KeepDrift))
+            .into_iter()
+            .find(|r| r.y < areas.footer.y)
+            .expect("body keep rect at scroll 0");
+        assert!(buffer_slice_text(&buf0, quit).contains("q Quit"));
+        assert!(buffer_slice_text(&buf0, esc).contains("Esc Summary"));
+        assert!(buffer_slice_text(&buf0, restore).contains("r Restore config"));
+        assert!(buffer_slice_text(&buf0, keep).contains("k Keep for session"));
+        (
+            quit,
+            esc,
+            restore,
+            keep,
+            state.last_inspector_max_scroll.get(),
+        )
+    };
+    assert!(
+        body_max0 >= 3,
+        "drift + firewall countdown must scroll at least 3 rows at 80x20 (got max_scroll={body_max0})"
+    );
+
+    state.inspector_scroll = 3;
+    let (_s3, buf3) = render_with_buffer(&state, &theme, 80, 20);
+    {
+        let hm = state.hit_map.borrow();
+        let areas = hm.areas.clone().expect("areas");
+        let quit3 = hm
+            .rects_for(|t| *t == HitTarget::TriggerKey(KeyAction::Quit))
+            .into_iter()
+            .find(|r| r.y < areas.footer.y)
+            .expect("banner quit rect at scroll 3");
+        let esc3 = hm
+            .rects_for(|t| *t == HitTarget::ShowSummary)
+            .into_iter()
+            .next()
+            .expect("banner esc summary rect at scroll 3");
+        assert_eq!(quit3.y, quit0.y, "Finish Banner q Quit must stay pinned");
+        assert_eq!(esc3.y, esc0.y, "Finish Banner Esc Summary must stay pinned");
+
+        let restore3 = hm
+            .rects_for(|t| *t == HitTarget::TriggerKey(KeyAction::RestoreModule))
+            .into_iter()
+            .find(|r| r.y < areas.footer.y)
+            .expect("body restore rect at scroll 3");
+        let keep3 = hm
+            .rects_for(|t| *t == HitTarget::TriggerKey(KeyAction::KeepDrift))
+            .into_iter()
+            .find(|r| r.y < areas.footer.y)
+            .expect("body keep rect at scroll 3");
+        assert_eq!(
+            restore3.y + 3,
+            restore0.y,
+            "Restore chip must shift upward by 3 rows when scrolled by 3"
+        );
+        assert_eq!(
+            keep3.y + 3,
+            keep0.y,
+            "Keep chip must shift upward by 3 rows when scrolled by 3"
+        );
+        assert!(buffer_slice_text(&buf3, restore3).contains("r Restore config"));
+        assert!(buffer_slice_text(&buf3, keep3).contains("k Keep for session"));
+        assert_eq!(
+            hm.hit_test(restore3.x + 1, restore3.y),
+            Some(&HitTarget::TriggerKey(KeyAction::RestoreModule))
+        );
+        assert_eq!(
+            hm.hit_test(keep3.x + 1, keep3.y),
+            Some(&HitTarget::TriggerKey(KeyAction::KeepDrift))
+        );
+    }
+
+    // Long drift diff at scroll 0 pushes body action chips below body_area -> absent from HitMap.
+    let mut long_drift = make_finished_clean_state(TuiMode::Apply);
+    long_drift.tick(Duration::from_millis(1600));
+    let exp: Vec<String> = (1..=20).map(|i| format!("key_{i}=expected")).collect();
+    let obs: Vec<String> = (1..=20).map(|i| format!("key_{i}=observed")).collect();
+    long_drift.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Ufw,
+        resource: "/etc/ufw/long.conf".to_string(),
+        expected: exp.join("\n"),
+        observed: obs.join("\n"),
+        reason: "local change".to_string(),
+    });
+    long_drift.selected_module_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::Ufw)
+        .expect("ufw index");
+    long_drift.activity_collapse = CollapseState::PinnedCollapsed;
+    let _ = render_with_buffer(&long_drift, &theme, 80, 20);
+    {
+        let hm = long_drift.hit_map.borrow();
+        let areas = hm.areas.clone().expect("areas");
+        assert!(
+            hm.rects_for(|t| *t == HitTarget::TriggerKey(KeyAction::RestoreModule))
+                .into_iter()
+                .all(|r| r.y == areas.footer.y),
+            "off-screen body Restore chip must not be registered inside Inspector"
+        );
+        assert!(
+            hm.rects_for(|t| *t == HitTarget::TriggerKey(KeyAction::KeepDrift))
+                .into_iter()
+                .all(|r| r.y == areas.footer.y),
+            "off-screen body Keep chip must not be registered inside Inspector"
+        );
+    }
+
+    // Narrow Setup (80x20, shell selected with 5 quick options) wraps quick options across lines.
+    let mut setup = make_state(TuiMode::Setup);
+    setup.selected_module_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::Shell)
+        .expect("shell index");
+    let (_ss, sbuf) = render_with_buffer(&setup, &theme, 80, 20);
+    let hm = setup.hit_map.borrow();
+    let areas = hm.areas.clone().expect("areas");
+    let mut opt_rects = Vec::new();
+    let mut opt_rows = std::collections::BTreeSet::new();
+    for idx in 0..5 {
+        let target = HitTarget::ToggleQuickOption(idx);
+        let rects = hm.rects_for(|t| *t == target);
+        assert_eq!(rects.len(), 1, "expected 1 rect for quick option {idx}");
+        let r = rects[0];
+        assert_contained(areas.inspector, r, "wrapped quick option");
+        let text = buffer_slice_text(&sbuf, r);
+        assert!(
+            text.contains(&format!("[{}]", idx + 1)),
+            "wrapped quick option {idx} text {text:?} must match rendered buffer"
+        );
+        assert_eq!(
+            hm.hit_test(r.x + r.width / 2, r.y),
+            Some(&target),
+            "wrapped quick option {idx} must hit itself"
+        );
+        opt_rows.insert(r.y);
+        opt_rects.push(r);
+    }
+    assert!(
+        opt_rows.len() >= 2,
+        "expected shell quick options to wrap across >= 2 lines at 80x20, got {opt_rects:?}"
+    );
+    for i in 0..opt_rects.len() {
+        for j in (i + 1)..opt_rects.len() {
+            assert!(
+                !rects_overlap(opt_rects[i], opt_rects[j]),
+                "quick options {i} and {j} overlap: {:?} vs {:?}",
+                opt_rects[i],
+                opt_rects[j]
+            );
+        }
+    }
+}
+
+#[test]
+fn hit_map_compact_overlay_occludes_underlying_panes_and_handles_scrolled_rows() {
+    let theme = Theme::midnight_cobalt();
+
+    // First verify 1-row Compact Finish Banner registers [ q Quit ] when no overlay is open.
+    let mut compact_done = make_finished_clean_state(TuiMode::Apply);
+    compact_done.tick(Duration::from_millis(1600));
+    let (_cd_screen, cd_buf) = render_with_buffer(&compact_done, &theme, 40, 12);
+    {
+        let hm = compact_done.hit_map.borrow();
+        let areas = hm.areas.clone().expect("areas");
+        let banner_quit = hm
+            .rects_for(|t| *t == HitTarget::TriggerKey(KeyAction::Quit))
+            .into_iter()
+            .find(|r| r.y < areas.footer.y)
+            .expect("1-row Compact Finish Banner must register q Quit");
+        assert_contained(areas.inspector, banner_quit, "compact banner q Quit");
+        assert!(buffer_slice_text(&cd_buf, banner_quit).contains("q Quit"));
+        assert_eq!(
+            hm.hit_test(banner_quit.x + banner_quit.width / 2, banner_quit.y),
+            Some(&HitTarget::TriggerKey(KeyAction::Quit))
+        );
+    }
+
+    // Now render Compact 40x12 Setup with overlay open and selected_module_idx = 10 (shell).
+    let mut state = make_state(TuiMode::Setup);
+    state.selected_module_idx = 10;
+    state.show_compact_modules_overlay = true;
+    let (_screen, buf) = render_with_buffer(&state, &theme, 40, 12);
+
+    let hm = state.hit_map.borrow();
+    let areas = hm.areas.clone().expect("areas");
+    let overlay = areas.modules_overlay.expect("compact overlay active");
+
+    // A coordinate outside overlay (e.g. left edge over Inspector content underneath) must dismiss.
+    assert!(
+        overlay.x > 0,
+        "test requires margin outside overlay: {overlay:?}"
+    );
+    assert_eq!(
+        hm.hit_test(0, areas.inspector.y + 1),
+        Some(&HitTarget::DismissOverlay),
+        "click outside compact overlay must hit DismissOverlay"
+    );
+    assert_eq!(
+        hm.hit_test(0, areas.footer.y),
+        Some(&HitTarget::DismissOverlay),
+        "click on footer while overlay is open must hit DismissOverlay"
+    );
+
+    // Visible selected row (index 10 = shell) must be registered inside overlay and hit itself.
+    let shell_rects = hm.rects_for(|t| *t == HitTarget::ModuleRow { index: 10 });
+    assert_eq!(shell_rects.len(), 1, "selected shell row must be visible");
+    assert_contained(overlay, shell_rects[0], "overlay shell row");
+    assert!(
+        buffer_slice_text(&buf, shell_rects[0]).contains("shell"),
+        "overlay shell row text {:?} must contain 'shell'",
+        buffer_slice_text(&buf, shell_rects[0])
+    );
+    assert_eq!(
+        hm.hit_test(shell_rects[0].x + 2, shell_rects[0].y),
+        Some(&HitTarget::ModuleRow { index: 10 })
+    );
+
+    // Scrolled-off top row (index 0 = apt) must NOT be in HitMap.
+    assert!(
+        hm.rects_for(|t| *t == HitTarget::ModuleRow { index: 0 })
+            .is_empty(),
+        "scrolled-off row 0 must not be registered inside compact overlay"
+    );
+
+    // `[m] close` badge on overlay top border hits ToggleModulesOverlay.
+    let close_rects: Vec<Rect> = hm
+        .rects_for(|t| *t == HitTarget::ToggleModulesOverlay)
+        .into_iter()
+        .filter(|r| r.y == overlay.y)
+        .collect();
+    assert_eq!(close_rects.len(), 1, "expected 1 [m] close rect on overlay");
+    assert_eq!(buffer_slice_text(&buf, close_rects[0]).trim(), "[m] close");
+    assert_eq!(
+        hm.hit_test(
+            close_rects[0].x + close_rects[0].width / 2,
+            close_rects[0].y
+        ),
+        Some(&HitTarget::ToggleModulesOverlay)
+    );
+}

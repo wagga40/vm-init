@@ -7,6 +7,7 @@ use ratatui::widgets::{
 use ratatui::Frame;
 
 use crate::events::LogLevel;
+use crate::tui::hit_map::HitTarget;
 use crate::tui::state::{AppState, FocusPane};
 use crate::tui::theme::Theme;
 use crate::tui::widgets::{fill_rect_bg, truncate_right};
@@ -18,6 +19,10 @@ pub fn render_activity_log(frame: &mut Frame<'_>, area: Rect, state: &AppState, 
 
     let total_events = state.activity_logs.len();
     if !state.activity_collapse.is_expanded() || area.height == 1 {
+        state
+            .hit_map
+            .borrow_mut()
+            .push(area, HitTarget::ToggleActivityCollapse);
         fill_rect_bg(frame, area, theme.surface_style());
         let label = if state.is_finished() {
             format!(" ▸ Run Log (finished · {total_events} events) — press l to expand")
@@ -41,12 +46,13 @@ pub fn render_activity_log(frame: &mut Frame<'_>, area: Rect, state: &AppState, 
     }
 
     let focused = state.focus == FocusPane::ActivityLog;
-    let follow_tag = if state.activity_follow {
-        "FOLLOW"
+    let follow_badge = if state.activity_follow {
+        "[FOLLOW]"
     } else {
-        "SCROLL"
+        "[SCROLL]"
     };
-    let right_title = format!(" [{follow_tag}] {total_events} · [l] collapse ");
+    let right_title = format!(" {follow_badge} {total_events} · [l] collapse ");
+    let right_w = right_title.chars().count() as u16;
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -69,6 +75,27 @@ pub fn render_activity_log(frame: &mut Frame<'_>, area: Rect, state: &AppState, 
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    {
+        let mut hm = state.hit_map.borrow_mut();
+        hm.push(area, HitTarget::FocusPane(FocusPane::ActivityLog));
+        hm.push(
+            Rect::new(area.x, area.y, area.width, 1),
+            HitTarget::ToggleActivityCollapse,
+        );
+        let border_inner_w = area.width.saturating_sub(2);
+        if border_inner_w >= right_w {
+            let badge_x = area
+                .x
+                .saturating_add(1)
+                .saturating_add(border_inner_w - right_w)
+                .saturating_add(1);
+            let badge_w = follow_badge.chars().count() as u16;
+            hm.push(
+                Rect::new(badge_x, area.y, badge_w, 1),
+                HitTarget::ToggleActivityFollow,
+            );
+        }
+    }
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -103,6 +130,23 @@ pub fn render_activity_log(frame: &mut Frame<'_>, area: Rect, state: &AppState, 
             Paragraph::new(filter_line).style(theme.surface_style()),
             f_area,
         );
+
+        let mut hm = state.hit_map.borrow_mut();
+        hm.push(f_area, HitTarget::FocusFilterInput);
+        let clear_label = "Esc clear";
+        let clear_offset = " / ".chars().count()
+            + state.filter_text.chars().count()
+            + cursor.chars().count()
+            + format!(" ({}/{} · ", matched.len(), state.activity_logs.len())
+                .chars()
+                .count();
+        if clear_offset < f_area.width as usize {
+            let cx = f_area.x.saturating_add(clear_offset as u16);
+            let cw = (clear_label.chars().count() as u16).min(f_area.right().saturating_sub(cx));
+            if cw > 0 {
+                hm.push(Rect::new(cx, f_area.y, cw, 1), HitTarget::ClearFilter);
+            }
+        }
     }
 
     if log_area.width == 0 || log_area.height == 0 {

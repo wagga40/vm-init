@@ -35,6 +35,7 @@ use crate::runtime::{Cancellation, EnvConfig, RealSystem, Redactor};
 use crate::state::StateStore;
 use crate::update::install_self_if_standalone;
 
+use crate::tui::hit_map::HitTarget;
 use crate::tui::layout::compute_layout;
 use crate::tui::state::{AppState, BannerTone, RunPhase, TuiMode, UserAction};
 use crate::tui::theme::Theme;
@@ -187,12 +188,13 @@ impl<O: TerminalOps> Drop for TerminalGuard<O> {
 /// Render the entire Flipped Mission Control frame into a `ratatui::Frame`.
 pub fn render_ui(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     let area = frame.area();
+    let areas = compute_layout(area, state);
+    state.hit_map.borrow_mut().reset(areas.clone());
     if area.width == 0 || area.height == 0 {
         return;
     }
 
     fill_rect_bg(frame, area, theme.bg_style());
-    let areas = compute_layout(area, state);
 
     render_header(frame, areas.header, state, theme);
     if let Some(prog_area) = areas.compact_progress {
@@ -206,6 +208,10 @@ pub fn render_ui(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     render_footer(frame, areas.footer, state, areas.tier, theme);
 
     if let Some(overlay_area) = areas.modules_overlay {
+        state
+            .hit_map
+            .borrow_mut()
+            .push(area, HitTarget::DismissOverlay);
         render_modules_rail(frame, overlay_area, state, theme, true);
     }
 }

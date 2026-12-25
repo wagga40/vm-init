@@ -29,6 +29,10 @@ pub fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
 
     if !state.inspector_collapse.is_expanded() || area.height == 1 {
         state.last_inspector_max_scroll.set(0);
+        state
+            .hit_map
+            .borrow_mut()
+            .push(area, HitTarget::ToggleInspectorCollapse);
         fill_rect_bg(frame, area, theme.surface_style());
         let mod_name = state.selected_module_id().as_str();
         let text = format!(" ▸ Inspector (collapsed) — press i to expand  [{mod_name}]");
@@ -64,6 +68,14 @@ pub fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    {
+        let mut hm = state.hit_map.borrow_mut();
+        hm.push(area, HitTarget::FocusPane(FocusPane::Inspector));
+        hm.push(
+            Rect::new(area.x, area.y, area.width, 1),
+            HitTarget::ToggleInspectorCollapse,
+        );
+    }
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -91,7 +103,8 @@ pub fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
         render_finish_banner(frame, b_area, state, show_drift, theme);
     }
 
-    let mut raw_lines: Vec<Line<'static>> = Vec::new();
+    let mut body_lines: Vec<Line<'static>> = Vec::new();
+    let mut body_hits: Vec<(Rect, HitTarget)> = Vec::new();
 
     // Optional notice/error/read-only hint banner
     if let Some(ref banner) = state.banner {
@@ -101,54 +114,76 @@ pub fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
             BannerTone::Warn => ("▲ ", theme.warn_style().add_modifier(Modifier::BOLD)),
             BannerTone::Err => ("✘ ", theme.err_style().add_modifier(Modifier::BOLD)),
         };
-        raw_lines.push(Line::from(vec![
-            Span::styled(icon, style),
-            Span::styled(banner.message.clone(), style),
-        ]));
-        raw_lines.push(Line::default());
+        push_wrapped(
+            &mut body_lines,
+            Line::from(vec![
+                Span::styled(icon, style),
+                Span::styled(banner.message.clone(), style),
+            ]),
+            inner_w,
+        );
+        body_lines.push(Line::default());
     }
 
     // Idle Setup timeout warning in final 60s
     if let Some(rem) = state.prompt_timeout_warning_remaining() {
-        raw_lines.push(Line::from(Span::styled(
-            format!(
-                "▲ Idle timeout in {}s — press any key to keep configuring",
-                rem.as_secs()
-            ),
-            theme.warn_style().add_modifier(Modifier::BOLD),
-        )));
+        push_wrapped(
+            &mut body_lines,
+            Line::from(Span::styled(
+                format!(
+                    "▲ Idle timeout in {}s — press any key to keep configuring",
+                    rem.as_secs()
+                ),
+                theme.warn_style().add_modifier(Modifier::BOLD),
+            )),
+            inner_w,
+        );
     }
 
     if state.is_running() {
-        build_running_lines(&mut raw_lines, state, inner_w, theme);
+        let mut section_lines = Vec::new();
+        build_running_lines(&mut section_lines, state, inner_w, theme);
+        for line in section_lines {
+            push_wrapped(&mut body_lines, line, inner_w);
+        }
     } else if show_drift {
-        build_drift_lines(&mut raw_lines, state, &selected_drifts, inner_w, theme);
+        build_drift_lines(
+            &mut body_lines,
+            &mut body_hits,
+            state,
+            &selected_drifts,
+            inner_w,
+            theme,
+        );
     } else if state.phase == RunPhase::Setup
         || (state.mode == TuiMode::Plan && state.finish_summary.is_none())
     {
-        build_setup_lines(&mut raw_lines, state, inner_w, theme);
+        build_setup_lines(&mut body_lines, &mut body_hits, state, inner_w, theme);
     } else {
-        build_summary_lines(&mut raw_lines, state, inner_w, theme);
+        let mut section_lines = Vec::new();
+        build_summary_lines(&mut section_lines, state, inner_w, theme);
+        for line in section_lines {
+            push_wrapped(&mut body_lines, line, inner_w);
+        }
     }
 
     // Dedicated UFW SSH countdown bar renders whenever active (even after UFW finishes).
     if let Some(fw) = state.firewall_countdown {
-        if !raw_lines.is_empty() {
-            raw_lines.push(Line::default());
+        if !body_lines.is_empty() {
+            body_lines.push(Line::default());
         }
+        let mut fw_lines = Vec::new();
         push_firewall_countdown(
-            &mut raw_lines,
+            &mut fw_lines,
             fw.seconds_remaining,
             fw.total_seconds,
             state.anim_frame,
             inner_w,
             theme,
         );
-    }
-
-    let mut body_lines: Vec<Line<'static>> = Vec::with_capacity(raw_lines.len());
-    for line in raw_lines {
-        body_lines.extend(wrap_line_exact(line, inner_w));
+        for line in fw_lines {
+            push_wrapped(&mut body_lines, line, inner_w);
+        }
     }
 
     let max_scroll = body_lines
@@ -165,7 +200,22 @@ pub fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
                 .scroll((effective_scroll, 0)),
             body_area,
         );
+        let mut hm = state.hit_map.borrow_mut();
+        for (rect, target) in body_hits {
+            if rect.y >= effective_scroll && (rect.y - effective_scroll) < body_area.height {
+                let screen_y = body_area.y.saturating_add(rect.y - effective_scroll);
+                let screen_x = body_area.x.saturating_add(rect.x);
+                let clipped_w = rect.width.min(body_area.right().saturating_sub(screen_x));
+                if clipped_w > 0 {
+                    hm.push(Rect::new(screen_x, screen_y, clipped_w, 1), target);
+                }
+            }
+        }
     }
+}
+
+fn push_wrapped(body_lines: &mut Vec<Line<'static>>, line: Line<'static>, width: usize) {
+    body_lines.extend(wrap_line_exact(line, width));
 }
 
 struct ModuleCounts {
@@ -253,22 +303,28 @@ fn render_finish_banner(
         let left_shown = truncate_right(&left_raw, left_budget);
         let left_len = left_shown.chars().count();
         let pad = width.saturating_sub(left_len + quit_w);
-        let (_chip_lines, _hits) = layout_chip_lines(
-            None,
-            vec![quit_chip.clone()],
-            width.min(quit_w),
-            area.y,
-            area.x.saturating_add(left_len.saturating_add(pad) as u16),
-        );
+        let quit_x = area
+            .x
+            .saturating_add(left_len.saturating_add(pad).min(width) as u16);
+        let (quit_lines, quit_hits) =
+            layout_chip_lines(None, vec![quit_chip], width.min(quit_w), area.y, quit_x);
         let mut spans = vec![Span::styled(left_shown, accent_text_style)];
         if pad > 0 {
             spans.push(Span::styled(" ".repeat(pad), theme.bg_style()));
         }
-        spans.push(Span::styled(quit_chip.label, quit_chip.style));
+        if let Some(first_line) = quit_lines.into_iter().next() {
+            spans.extend(first_line.spans);
+        }
         frame.render_widget(
             Paragraph::new(Line::from(spans)).style(theme.bg_style()),
             area,
         );
+        let mut hm = state.hit_map.borrow_mut();
+        for (rect, target) in quit_hits {
+            if rect.y == area.y && rect.x < area.right() {
+                hm.push(rect, target);
+            }
+        }
         return;
     }
 
@@ -389,13 +445,9 @@ fn render_finish_banner(
     let actions_x = area
         .x
         .saturating_add(left_len.saturating_add(pad).min(width) as u16);
-    let (action_lines, _hits) = layout_chip_lines(
-        None,
-        action_chips,
-        width.min(actions_w),
-        area.y.saturating_add(1),
-        actions_x,
-    );
+    let row2_y = area.y.saturating_add(1);
+    let (action_lines, action_hits) =
+        layout_chip_lines(None, action_chips, width.min(actions_w), row2_y, actions_x);
     let mut row2_spans = Vec::new();
     if left_len > 0 {
         row2_spans.push(Span::styled(left_shown, theme.dim_style()));
@@ -419,6 +471,13 @@ fn render_finish_banner(
         Paragraph::new(vec![row1, Line::from(row2_spans), row3]).style(theme.bg_style()),
         area,
     );
+
+    let mut hm = state.hit_map.borrow_mut();
+    for (rect, target) in action_hits {
+        if rect.y == row2_y && rect.x < area.right() {
+            hm.push(rect, target);
+        }
+    }
 }
 
 fn inspector_context_label(state: &AppState) -> String {
@@ -592,78 +651,170 @@ fn push_firewall_countdown(
 }
 
 fn build_setup_lines(
-    lines: &mut Vec<Line<'static>>,
+    body_lines: &mut Vec<Line<'static>>,
+    body_hits: &mut Vec<(Rect, HitTarget)>,
     state: &AppState,
     width: usize,
     theme: &Theme,
 ) {
-    // Inline target account chips
+    // Inline target account chips (`Accounts [u]: ` prefix cycles accounts)
     if state.available_accounts.is_empty() {
         let joined = if state.selected_users.is_empty() {
             "none".to_string()
         } else {
             state.selected_users.join(", ")
         };
-        lines.push(Line::from(vec![
-            Span::styled("Accounts [u]: ", theme.dim_style()),
-            Span::styled(joined, theme.accent2_style()),
-        ]));
+        if let Ok(start_y) = u16::try_from(body_lines.len()) {
+            let (acct_lines, acct_hits) = layout_chip_lines(
+                None,
+                vec![
+                    ChipSpec {
+                        label: "Accounts [u]: ".to_string(),
+                        style: theme.dim_style(),
+                        gap_after: 0,
+                        hit: Some(HitTarget::CycleAccounts),
+                    },
+                    ChipSpec {
+                        label: joined,
+                        style: theme.accent2_style(),
+                        gap_after: 0,
+                        hit: None,
+                    },
+                ],
+                width,
+                start_y,
+                0,
+            );
+            body_lines.extend(acct_lines);
+            body_hits.extend(acct_hits);
+        } else {
+            push_wrapped(
+                body_lines,
+                Line::from(vec![
+                    Span::styled("Accounts [u]: ", theme.dim_style()),
+                    Span::styled(joined, theme.accent2_style()),
+                ]),
+                width,
+            );
+        }
     } else {
-        let chips: Vec<ChipSpec> = state
-            .available_accounts
-            .iter()
-            .map(|acct| {
-                let is_sel = state.selected_users.iter().any(|u| u == &acct.name);
-                ChipSpec {
-                    label: if is_sel {
-                        format!(" ● {} ", acct.name)
-                    } else {
-                        format!(" ○ {} ", acct.name)
-                    },
-                    style: if is_sel {
-                        theme.pill_style(theme.accent)
-                    } else {
-                        theme.dim_style()
-                    },
-                    gap_after: 1,
-                    hit: Some(HitTarget::ToggleAccount(acct.name.clone())),
-                }
-            })
-            .collect();
-        let (acct_lines, _hits) = layout_chip_lines(
-            Some(("Accounts [u]: ".to_string(), theme.dim_style())),
-            chips,
-            width,
-            0,
-            0,
-        );
-        lines.extend(acct_lines);
+        let mut chips: Vec<ChipSpec> = vec![ChipSpec {
+            label: "Accounts [u]: ".to_string(),
+            style: theme.dim_style(),
+            gap_after: 0,
+            hit: Some(HitTarget::CycleAccounts),
+        }];
+        chips.extend(state.available_accounts.iter().map(|acct| {
+            let is_sel = state.selected_users.iter().any(|u| u == &acct.name);
+            ChipSpec {
+                label: if is_sel {
+                    format!(" ● {} ", acct.name)
+                } else {
+                    format!(" ○ {} ", acct.name)
+                },
+                style: if is_sel {
+                    theme.pill_style(theme.accent)
+                } else {
+                    theme.dim_style()
+                },
+                gap_after: 1,
+                hit: Some(HitTarget::ToggleAccount(acct.name.clone())),
+            }
+        }));
+        if let Ok(start_y) = u16::try_from(body_lines.len()) {
+            let (acct_lines, acct_hits) = layout_chip_lines(None, chips, width, start_y, 0);
+            body_lines.extend(acct_lines);
+            body_hits.extend(acct_hits);
+        }
     }
-    lines.push(Line::default());
+    body_lines.push(Line::default());
 
     // Selected module header + enabled badge + description
     let entry = state.selected_module();
-    let badge = if entry.excluded {
-        Span::styled(" FILTERED ", theme.pill_style(theme.warn))
+    let (badge_label, badge_style, badge_hit) = if entry.excluded {
+        (" FILTERED ", theme.pill_style(theme.warn), None)
     } else if entry.enabled {
-        Span::styled(" ON ", theme.pill_style(theme.ok))
+        (
+            " ON ",
+            theme.pill_style(theme.ok),
+            Some(HitTarget::ToggleSelectedModule),
+        )
     } else if entry.status == ModuleVisualStatus::PendingRemoval {
         if state.purge {
-            Span::styled(" PURGE ", theme.pill_style(theme.err))
+            (
+                " PURGE ",
+                theme.pill_style(theme.err),
+                Some(HitTarget::ToggleSelectedModule),
+            )
         } else {
-            Span::styled(" REMOVE ", theme.pill_style(theme.warn))
+            (
+                " REMOVE ",
+                theme.pill_style(theme.warn),
+                Some(HitTarget::ToggleSelectedModule),
+            )
         }
     } else {
-        Span::styled(" OFF ", theme.pill_style(theme.dim))
+        (
+            " OFF ",
+            theme.pill_style(theme.dim),
+            Some(HitTarget::ToggleSelectedModule),
+        )
     };
-    lines.push(Line::from(vec![
-        Span::styled(
+    let header_start_y = u16::try_from(body_lines.len()).unwrap_or(u16::MAX);
+    let (mut header_lines, header_hits) = layout_chip_lines(
+        Some((
             format!("{} ", entry.id.as_str()),
             theme.text_style().add_modifier(Modifier::BOLD),
-        ),
-        badge,
-        Span::styled(format!("  {}", entry.description), theme.dim_style()),
-    ]));
+        )),
+        vec![ChipSpec {
+            label: badge_label.to_string(),
+            style: badge_style,
+            gap_after: 0,
+            hit: badge_hit,
+        }],
+        width,
+        header_start_y,
+        0,
+    );
+    if header_start_y < u16::MAX {
+        body_hits.extend(header_hits);
+    }
+    let used_col: usize = header_lines
+        .last()
+        .map(|l| l.spans.iter().map(|s| s.content.chars().count()).sum())
+        .unwrap_or(0);
+    if let Some(last) = header_lines.last_mut() {
+        if used_col + 3 <= width {
+            let mut wrapped_desc = wrap_line_exact(
+                Line::from(vec![
+                    Span::raw(" ".repeat(used_col)),
+                    Span::styled(format!("  {}", entry.description), theme.dim_style()),
+                ]),
+                width,
+            );
+            if let Some(first_desc) = wrapped_desc.first_mut() {
+                if let Some(first_span) = first_desc.spans.first_mut() {
+                    let trimmed: String = first_span.content.chars().skip(used_col).collect();
+                    if trimmed.is_empty() {
+                        first_desc.spans.remove(0);
+                    } else {
+                        *first_span.content.to_mut() = trimmed;
+                    }
+                }
+                last.spans.extend(std::mem::take(&mut first_desc.spans));
+            }
+            header_lines.extend(wrapped_desc.into_iter().skip(1));
+        } else {
+            header_lines.extend(wrap_line_exact(
+                Line::from(Span::styled(
+                    entry.description.to_string(),
+                    theme.dim_style(),
+                )),
+                width,
+            ));
+        }
+    }
+    body_lines.extend(header_lines);
 
     // Inline quick options
     let options = state.quick_options_for(entry.id);
@@ -689,70 +840,97 @@ fn build_setup_lines(
                 }
             })
             .collect();
-        let (opt_lines, _hits) = layout_chip_lines(
-            Some(("Options [o / 1-5]: ".to_string(), theme.dim_style())),
-            opt_chips,
-            width,
-            0,
-            0,
-        );
-        lines.extend(opt_lines);
+        if let Ok(start_y) = u16::try_from(body_lines.len()) {
+            let (opt_lines, opt_hits) = layout_chip_lines(
+                Some(("Options [o / 1-5]: ".to_string(), theme.dim_style())),
+                opt_chips,
+                width,
+                start_y,
+                0,
+            );
+            body_lines.extend(opt_lines);
+            body_hits.extend(opt_hits);
+        }
     }
 
     // Live plan preview lines or config preview
-    lines.push(Line::default());
+    body_lines.push(Line::default());
     if let Some(ref summary) = state.finish_summary {
-        lines.push(Line::from(vec![
-            Span::styled(
-                "Last plan: ",
-                theme.accent2_style().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(summary.clone(), theme.text_style()),
-        ]));
+        push_wrapped(
+            body_lines,
+            Line::from(vec![
+                Span::styled(
+                    "Last plan: ",
+                    theme.accent2_style().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(summary.clone(), theme.text_style()),
+            ]),
+            width,
+        );
     }
     if state.unacknowledged_drift_count() > 0 {
-        lines.push(Line::from(vec![
-            Span::styled(" d ", theme.pill_style(theme.warn)),
-            Span::styled(
-                format!(
-                    " Inspect {} configuration drift diff(s)",
-                    state.unacknowledged_drift_count()
+        push_wrapped(
+            body_lines,
+            Line::from(vec![
+                Span::styled(" d ", theme.pill_style(theme.warn)),
+                Span::styled(
+                    format!(
+                        " Inspect {} configuration drift diff(s)",
+                        state.unacknowledged_drift_count()
+                    ),
+                    theme.warn_style(),
                 ),
-                theme.warn_style(),
-            ),
-        ]));
+            ]),
+            width,
+        );
     }
-    lines.push(Line::from(Span::styled(
-        "Plan preview:",
-        theme.accent_style().add_modifier(Modifier::BOLD),
-    )));
+    push_wrapped(
+        body_lines,
+        Line::from(Span::styled(
+            "Plan preview:",
+            theme.accent_style().add_modifier(Modifier::BOLD),
+        )),
+        width,
+    );
     if !entry.plan_lines.is_empty() {
         for pl in entry.plan_lines.iter().take(6) {
-            lines.push(Line::from(vec![
-                Span::styled("  · ", theme.accent2_style()),
-                Span::styled(pl.clone(), theme.text_style()),
-            ]));
+            push_wrapped(
+                body_lines,
+                Line::from(vec![
+                    Span::styled("  · ", theme.accent2_style()),
+                    Span::styled(pl.clone(), theme.text_style()),
+                ]),
+                width,
+            );
         }
     } else {
         for pl in preview_config_lines(state, entry.id) {
-            lines.push(Line::from(vec![
-                Span::styled("  · ", theme.dim_style()),
-                Span::styled(pl, theme.dim_style()),
-            ]));
+            push_wrapped(
+                body_lines,
+                Line::from(vec![
+                    Span::styled("  · ", theme.dim_style()),
+                    Span::styled(pl, theme.dim_style()),
+                ]),
+                width,
+            );
         }
     }
 
     // Inline action bar
-    lines.push(Line::default());
+    body_lines.push(Line::default());
     if state.mode.is_readonly() {
-        lines.push(Line::from(vec![
-            Span::styled("Read-only mode · ", theme.warn_style()),
-            Span::styled("Apply with: ", theme.dim_style()),
-            Span::styled(
-                state.format_apply_hint(),
-                theme.text_style().add_modifier(Modifier::BOLD),
-            ),
-        ]));
+        push_wrapped(
+            body_lines,
+            Line::from(vec![
+                Span::styled("Read-only mode · ", theme.warn_style()),
+                Span::styled("Apply with: ", theme.dim_style()),
+                Span::styled(
+                    state.format_apply_hint(),
+                    theme.text_style().add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            width,
+        );
     } else {
         let action_chips = vec![
             ChipSpec {
@@ -774,13 +952,18 @@ fn build_setup_lines(
                 hit: Some(HitTarget::TriggerKey(KeyAction::OpenEditor)),
             },
         ];
-        let (action_lines, _hits) = layout_chip_lines(None, action_chips, width, 0, 0);
-        lines.extend(action_lines);
+        if let Ok(start_y) = u16::try_from(body_lines.len()) {
+            let (action_lines, action_hits) =
+                layout_chip_lines(None, action_chips, width, start_y, 0);
+            body_lines.extend(action_lines);
+            body_hits.extend(action_hits);
+        }
     }
 }
 
 fn build_drift_lines(
-    lines: &mut Vec<Line<'static>>,
+    body_lines: &mut Vec<Line<'static>>,
+    body_hits: &mut Vec<(Rect, HitTarget)>,
     state: &AppState,
     drifts: &[&DriftEntry],
     width: usize,
@@ -788,75 +971,97 @@ fn build_drift_lines(
 ) {
     for (idx, drift) in drifts.iter().enumerate() {
         if idx > 0 {
-            lines.push(Line::default());
+            body_lines.push(Line::default());
         }
         let ack_badge = if drift.acknowledged_session {
             Span::styled(" ✔ KEPT (SESSION) ", theme.pill_style(theme.accent2))
         } else {
             Span::styled(" ▲ DRIFT ", theme.pill_style(theme.warn))
         };
-        lines.push(Line::from(vec![
-            ack_badge,
-            Span::styled(
-                format!(" {} ", drift.resource),
-                theme.text_style().add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("  Baseline: ", theme.dim_style()),
-            Span::styled(drift.baseline_status.clone(), theme.warn_style()),
-        ]));
+        push_wrapped(
+            body_lines,
+            Line::from(vec![
+                ack_badge,
+                Span::styled(
+                    format!(" {} ", drift.resource),
+                    theme.text_style().add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            width,
+        );
+        push_wrapped(
+            body_lines,
+            Line::from(vec![
+                Span::styled("  Baseline: ", theme.dim_style()),
+                Span::styled(drift.baseline_status.clone(), theme.warn_style()),
+            ]),
+            width,
+        );
         if drift.acknowledged_session {
-            lines.push(Line::from(Span::styled(
-                "  Acknowledged for this session only — baseline hashes on disk unchanged.",
-                theme.accent2_style(),
-            )));
+            push_wrapped(
+                body_lines,
+                Line::from(Span::styled(
+                    "  Acknowledged for this session only — baseline hashes on disk unchanged.",
+                    theme.accent2_style(),
+                )),
+                width,
+            );
         }
 
         // 2-way unified text diff
         for diff_line in build_unified_diff(&drift.expected, &drift.observed) {
             match diff_line {
-                DiffLine::Expected(text) => lines.push(Line::from(Span::styled(
-                    format!("  - {text}"),
-                    theme.err_style(),
-                ))),
-                DiffLine::Observed(text) => lines.push(Line::from(Span::styled(
-                    format!("  + {text}"),
-                    theme.warn_style(),
-                ))),
-                DiffLine::Context(text) => lines.push(Line::from(Span::styled(
-                    format!("    {text}"),
-                    theme.dim_style(),
-                ))),
+                DiffLine::Expected(text) => push_wrapped(
+                    body_lines,
+                    Line::from(Span::styled(format!("  - {text}"), theme.err_style())),
+                    width,
+                ),
+                DiffLine::Observed(text) => push_wrapped(
+                    body_lines,
+                    Line::from(Span::styled(format!("  + {text}"), theme.warn_style())),
+                    width,
+                ),
+                DiffLine::Context(text) => push_wrapped(
+                    body_lines,
+                    Line::from(Span::styled(format!("    {text}"), theme.dim_style())),
+                    width,
+                ),
             }
         }
     }
 
-    lines.push(Line::default());
+    body_lines.push(Line::default());
     let mid = state.selected_module_id();
     if state.mode.is_readonly() {
-        let (action_lines, _hits) = layout_chip_lines(
-            None,
-            vec![ChipSpec {
-                label: " k Keep for session (read-only; baselines unchanged) ".to_string(),
-                style: theme.key_pill_style(),
-                gap_after: 0,
-                hit: Some(HitTarget::TriggerKey(KeyAction::KeepDrift)),
-            }],
+        if let Ok(start_y) = u16::try_from(body_lines.len()) {
+            let (action_lines, action_hits) = layout_chip_lines(
+                None,
+                vec![ChipSpec {
+                    label: " k Keep for session (read-only; baselines unchanged) ".to_string(),
+                    style: theme.key_pill_style(),
+                    gap_after: 0,
+                    hit: Some(HitTarget::TriggerKey(KeyAction::KeepDrift)),
+                }],
+                width,
+                start_y,
+                0,
+            );
+            body_lines.extend(action_lines);
+            body_hits.extend(action_hits);
+        }
+        push_wrapped(
+            body_lines,
+            Line::from(vec![
+                Span::styled("Restore outside read-only mode: ", theme.warn_style()),
+                Span::styled(
+                    state.format_restore_hint(mid),
+                    theme.text_style().add_modifier(Modifier::BOLD),
+                ),
+            ]),
             width,
-            0,
-            0,
         );
-        lines.extend(action_lines);
-        lines.push(Line::from(vec![
-            Span::styled("Restore outside read-only mode: ", theme.warn_style()),
-            Span::styled(
-                state.format_restore_hint(mid),
-                theme.text_style().add_modifier(Modifier::BOLD),
-            ),
-        ]));
-    } else {
-        let (action_lines, _hits) = layout_chip_lines(
+    } else if let Ok(start_y) = u16::try_from(body_lines.len()) {
+        let (action_lines, action_hits) = layout_chip_lines(
             None,
             vec![
                 ChipSpec {
@@ -873,10 +1078,11 @@ fn build_drift_lines(
                 },
             ],
             width,
-            0,
+            start_y,
             0,
         );
-        lines.extend(action_lines);
+        body_lines.extend(action_lines);
+        body_hits.extend(action_hits);
     }
 }
 

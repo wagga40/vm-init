@@ -4,6 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
+use crate::tui::hit_map::{HitTarget, KeyAction};
 use crate::tui::layout::LayoutTier;
 use crate::tui::state::{AppState, FinishOutcome, RunPhase};
 use crate::tui::theme::Theme;
@@ -14,27 +15,36 @@ struct FooterPill {
     desc: &'static str,
     key_style: Style,
     desc_style: Style,
+    hit: Option<HitTarget>,
 }
 
 impl FooterPill {
-    fn standard(key: &'static str, desc: &'static str, theme: &Theme) -> Self {
+    fn standard(
+        key: &'static str,
+        desc: &'static str,
+        hit: Option<HitTarget>,
+        theme: &Theme,
+    ) -> Self {
         Self {
             key,
             desc,
             key_style: theme.key_pill_style(),
             desc_style: theme.dim_style(),
+            hit,
         }
     }
 
     fn mouse(state: &AppState, theme: &Theme) -> Self {
+        let hit = Some(HitTarget::TriggerKey(KeyAction::ToggleMouse));
         if state.mouse_enabled {
-            Self::standard("M", "Mouse", theme)
+            Self::standard("M", "Mouse", hit, theme)
         } else {
             Self {
                 key: "M",
                 desc: "Copy",
                 key_style: theme.pill_style(theme.warn),
                 desc_style: theme.warn_style(),
+                hit,
             }
         }
     }
@@ -54,19 +64,59 @@ pub fn render_footer(
 
     let mut pills: Vec<FooterPill> = Vec::new();
     if state.filter_input_active {
-        pills.push(FooterPill::standard("Enter", "Apply filter", theme));
-        pills.push(FooterPill::standard("Esc", "Clear", theme));
+        pills.push(FooterPill::standard("Enter", "Apply filter", None, theme));
+        pills.push(FooterPill::standard(
+            "Esc",
+            "Clear",
+            Some(HitTarget::ClearFilter),
+            theme,
+        ));
     } else if state.is_running() {
-        pills.push(FooterPill::standard("i", "Insp", theme));
-        pills.push(FooterPill::standard("l", "Log", theme));
+        pills.push(FooterPill::standard(
+            "i",
+            "Insp",
+            Some(HitTarget::ToggleInspectorCollapse),
+            theme,
+        ));
+        pills.push(FooterPill::standard(
+            "l",
+            "Log",
+            Some(HitTarget::ToggleActivityCollapse),
+            theme,
+        ));
         pills.push(FooterPill::mouse(state, theme));
-        pills.push(FooterPill::standard("Tab", "Focus", theme));
-        pills.push(FooterPill::standard("f", "Follow", theme));
-        pills.push(FooterPill::standard("/", "Filter", theme));
+        pills.push(FooterPill::standard(
+            "Tab",
+            "Focus",
+            Some(HitTarget::TriggerKey(KeyAction::CycleFocus)),
+            theme,
+        ));
+        pills.push(FooterPill::standard(
+            "f",
+            "Follow",
+            Some(HitTarget::ToggleActivityFollow),
+            theme,
+        ));
+        pills.push(FooterPill::standard(
+            "/",
+            "Filter",
+            Some(HitTarget::TriggerKey(KeyAction::StartFilter)),
+            theme,
+        ));
         if tier == LayoutTier::Compact {
-            pills.push(FooterPill::standard("m", "Modules", theme));
+            pills.push(FooterPill::standard(
+                "m",
+                "Modules",
+                Some(HitTarget::ToggleModulesOverlay),
+                theme,
+            ));
         }
-        pills.push(FooterPill::standard("Ctrl+C", "Stop", theme));
+        pills.push(FooterPill::standard(
+            "Ctrl+C",
+            "Stop",
+            Some(HitTarget::TriggerKey(KeyAction::CancelRun)),
+            theme,
+        ));
     } else if state.is_finished() {
         let quit_color = if state.finish_outcome() == FinishOutcome::Success {
             outcome_color(FinishOutcome::Success, theme)
@@ -78,6 +128,7 @@ pub fn render_footer(
             desc: "Quit",
             key_style: theme.pill_style(quit_color),
             desc_style: theme.text_style().add_modifier(Modifier::BOLD),
+            hit: Some(HitTarget::TriggerKey(KeyAction::Quit)),
         });
         if !state.failed_modules.is_empty() && !state.mode.is_readonly() {
             pills.push(FooterPill {
@@ -85,70 +136,222 @@ pub fn render_footer(
                 desc: "Repair",
                 key_style: theme.pill_style(theme.err),
                 desc_style: theme.dim_style(),
+                hit: Some(HitTarget::TriggerKey(KeyAction::RepairFailed)),
             });
         }
         if !state.drifts.is_empty() {
-            pills.push(FooterPill::standard("d", "Drift", theme));
+            pills.push(FooterPill::standard(
+                "d",
+                "Drift",
+                Some(HitTarget::TriggerKey(KeyAction::FocusDrift)),
+                theme,
+            ));
             if state.is_showing_selected_drift() {
-                pills.push(FooterPill::standard("k", "Keep", theme));
+                pills.push(FooterPill::standard(
+                    "k",
+                    "Keep",
+                    Some(HitTarget::TriggerKey(KeyAction::KeepDrift)),
+                    theme,
+                ));
             }
             if !state.mode.is_readonly() {
-                pills.push(FooterPill::standard("r", "Restore", theme));
+                pills.push(FooterPill::standard(
+                    "r",
+                    "Restore",
+                    Some(HitTarget::TriggerKey(KeyAction::RestoreModule)),
+                    theme,
+                ));
             }
         }
         pills.push(FooterPill::mouse(state, theme));
-        pills.push(FooterPill::standard("i", "Insp", theme));
-        pills.push(FooterPill::standard("l", "Log", theme));
-        pills.push(FooterPill::standard("↑↓", "Select", theme));
-        pills.push(FooterPill::standard("Tab", "Focus", theme));
-        pills.push(FooterPill::standard("/", "Filter", theme));
+        pills.push(FooterPill::standard(
+            "i",
+            "Insp",
+            Some(HitTarget::ToggleInspectorCollapse),
+            theme,
+        ));
+        pills.push(FooterPill::standard(
+            "l",
+            "Log",
+            Some(HitTarget::ToggleActivityCollapse),
+            theme,
+        ));
+        pills.push(FooterPill::standard("↑↓", "Select", None, theme));
+        pills.push(FooterPill::standard(
+            "Tab",
+            "Focus",
+            Some(HitTarget::TriggerKey(KeyAction::CycleFocus)),
+            theme,
+        ));
+        pills.push(FooterPill::standard(
+            "/",
+            "Filter",
+            Some(HitTarget::TriggerKey(KeyAction::StartFilter)),
+            theme,
+        ));
         if tier == LayoutTier::Compact {
-            pills.push(FooterPill::standard("m", "Modules", theme));
+            pills.push(FooterPill::standard(
+                "m",
+                "Modules",
+                Some(HitTarget::ToggleModulesOverlay),
+                theme,
+            ));
         }
     } else if state.phase == RunPhase::Setup {
-        pills.push(FooterPill::standard("Space", "Toggle", theme));
-        pills.push(FooterPill::standard("p", "Plan", theme));
-        pills.push(FooterPill::standard("Enter", "Apply", theme));
+        pills.push(FooterPill::standard(
+            "Space",
+            "Toggle",
+            Some(HitTarget::TriggerKey(KeyAction::ToggleSelectedModule)),
+            theme,
+        ));
+        pills.push(FooterPill::standard(
+            "p",
+            "Plan",
+            Some(HitTarget::TriggerKey(KeyAction::RunPlan)),
+            theme,
+        ));
+        pills.push(FooterPill::standard(
+            "Enter",
+            "Apply",
+            Some(HitTarget::TriggerKey(KeyAction::SaveAndApply)),
+            theme,
+        ));
         pills.push(FooterPill::mouse(state, theme));
-        pills.push(FooterPill::standard("i", "Insp", theme));
-        pills.push(FooterPill::standard("l", "Log", theme));
-        pills.push(FooterPill::standard("↑↓", "Select", theme));
-        pills.push(FooterPill::standard("u", "Users", theme));
-        pills.push(FooterPill::standard("o", "Opt", theme));
-        pills.push(FooterPill::standard("e", "Edit", theme));
+        pills.push(FooterPill::standard(
+            "i",
+            "Insp",
+            Some(HitTarget::ToggleInspectorCollapse),
+            theme,
+        ));
+        pills.push(FooterPill::standard(
+            "l",
+            "Log",
+            Some(HitTarget::ToggleActivityCollapse),
+            theme,
+        ));
+        pills.push(FooterPill::standard("↑↓", "Select", None, theme));
+        pills.push(FooterPill::standard(
+            "u",
+            "Users",
+            Some(HitTarget::TriggerKey(KeyAction::CycleAccounts)),
+            theme,
+        ));
+        pills.push(FooterPill::standard(
+            "o",
+            "Opt",
+            Some(HitTarget::TriggerKey(KeyAction::ToggleQuickOption)),
+            theme,
+        ));
+        pills.push(FooterPill::standard(
+            "e",
+            "Edit",
+            Some(HitTarget::TriggerKey(KeyAction::OpenEditor)),
+            theme,
+        ));
         if !state.drifts.is_empty() {
-            pills.push(FooterPill::standard("d", "Drift", theme));
+            pills.push(FooterPill::standard(
+                "d",
+                "Drift",
+                Some(HitTarget::TriggerKey(KeyAction::FocusDrift)),
+                theme,
+            ));
             if state.is_showing_selected_drift() {
-                pills.push(FooterPill::standard("k", "Keep", theme));
+                pills.push(FooterPill::standard(
+                    "k",
+                    "Keep",
+                    Some(HitTarget::TriggerKey(KeyAction::KeepDrift)),
+                    theme,
+                ));
             }
         }
         if tier == LayoutTier::Compact {
-            pills.push(FooterPill::standard("m", "Modules", theme));
+            pills.push(FooterPill::standard(
+                "m",
+                "Modules",
+                Some(HitTarget::ToggleModulesOverlay),
+                theme,
+            ));
         }
-        pills.push(FooterPill::standard("q", "Quit", theme));
+        pills.push(FooterPill::standard(
+            "q",
+            "Quit",
+            Some(HitTarget::TriggerKey(KeyAction::Quit)),
+            theme,
+        ));
     } else {
         pills.push(FooterPill::mouse(state, theme));
-        pills.push(FooterPill::standard("i", "Insp", theme));
-        pills.push(FooterPill::standard("l", "Log", theme));
-        pills.push(FooterPill::standard("↑↓", "Select", theme));
+        pills.push(FooterPill::standard(
+            "i",
+            "Insp",
+            Some(HitTarget::ToggleInspectorCollapse),
+            theme,
+        ));
+        pills.push(FooterPill::standard(
+            "l",
+            "Log",
+            Some(HitTarget::ToggleActivityCollapse),
+            theme,
+        ));
+        pills.push(FooterPill::standard("↑↓", "Select", None, theme));
         if !state.drifts.is_empty() {
-            pills.push(FooterPill::standard("d", "Drift", theme));
+            pills.push(FooterPill::standard(
+                "d",
+                "Drift",
+                Some(HitTarget::TriggerKey(KeyAction::FocusDrift)),
+                theme,
+            ));
             if state.is_showing_selected_drift() {
-                pills.push(FooterPill::standard("k", "Keep", theme));
+                pills.push(FooterPill::standard(
+                    "k",
+                    "Keep",
+                    Some(HitTarget::TriggerKey(KeyAction::KeepDrift)),
+                    theme,
+                ));
             }
             if !state.mode.is_readonly() {
-                pills.push(FooterPill::standard("r", "Restore", theme));
+                pills.push(FooterPill::standard(
+                    "r",
+                    "Restore",
+                    Some(HitTarget::TriggerKey(KeyAction::RestoreModule)),
+                    theme,
+                ));
             }
         }
         if !state.failed_modules.is_empty() && !state.mode.is_readonly() {
-            pills.push(FooterPill::standard("R", "Repair", theme));
+            pills.push(FooterPill {
+                key: "R",
+                desc: "Repair",
+                key_style: theme.pill_style(theme.err),
+                desc_style: theme.dim_style(),
+                hit: Some(HitTarget::TriggerKey(KeyAction::RepairFailed)),
+            });
         }
-        pills.push(FooterPill::standard("Tab", "Focus", theme));
-        pills.push(FooterPill::standard("/", "Filter", theme));
+        pills.push(FooterPill::standard(
+            "Tab",
+            "Focus",
+            Some(HitTarget::TriggerKey(KeyAction::CycleFocus)),
+            theme,
+        ));
+        pills.push(FooterPill::standard(
+            "/",
+            "Filter",
+            Some(HitTarget::TriggerKey(KeyAction::StartFilter)),
+            theme,
+        ));
         if tier == LayoutTier::Compact {
-            pills.push(FooterPill::standard("m", "Modules", theme));
+            pills.push(FooterPill::standard(
+                "m",
+                "Modules",
+                Some(HitTarget::ToggleModulesOverlay),
+                theme,
+            ));
         }
-        pills.push(FooterPill::standard("q", "Quit", theme));
+        pills.push(FooterPill::standard(
+            "q",
+            "Quit",
+            Some(HitTarget::TriggerKey(KeyAction::Quit)),
+            theme,
+        ));
     }
 
     let log_str = state
@@ -169,14 +372,28 @@ pub fn render_footer(
     };
     let left_limit = total_w.saturating_sub(min_right);
 
-    for pill in pills {
-        let chunk_w = pill.key.chars().count() + 2 + pill.desc.chars().count() + 2;
-        if used + chunk_w > left_limit {
-            break;
+    {
+        let mut hm = state.hit_map.borrow_mut();
+        for pill in pills {
+            let chunk_w = pill.key.chars().count() + 2 + pill.desc.chars().count() + 2;
+            if used + chunk_w > left_limit {
+                break;
+            }
+            if let Some(hit) = pill.hit {
+                hm.push(
+                    Rect::new(
+                        area.x.saturating_add(used as u16),
+                        area.y,
+                        chunk_w as u16,
+                        1,
+                    ),
+                    hit,
+                );
+            }
+            left_spans.push(Span::styled(format!(" {} ", pill.key), pill.key_style));
+            left_spans.push(Span::styled(format!(" {} ", pill.desc), pill.desc_style));
+            used += chunk_w;
         }
-        left_spans.push(Span::styled(format!(" {} ", pill.key), pill.key_style));
-        left_spans.push(Span::styled(format!(" {} ", pill.desc), pill.desc_style));
-        used += chunk_w;
     }
 
     if !log_str.is_empty() && total_w > used + 8 {

@@ -5,6 +5,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::config::ModuleId;
+use crate::tui::hit_map::HitTarget;
 use crate::tui::state::{AppState, FinishOutcome, FocusPane, ModuleEntry, ModuleVisualStatus};
 use crate::tui::theme::Theme;
 use crate::tui::widgets::{
@@ -33,6 +34,25 @@ pub fn render_modules_rail(
     } else {
         format!(" {done}/{total} ")
     };
+
+    {
+        let mut hm = state.hit_map.borrow_mut();
+        hm.push(area, HitTarget::FocusPane(FocusPane::Modules));
+        if is_overlay {
+            let border_inner_w = area.width.saturating_sub(2);
+            let close_w = right_title.chars().count() as u16;
+            if border_inner_w >= close_w {
+                let close_x = area
+                    .x
+                    .saturating_add(1)
+                    .saturating_add(border_inner_w - close_w);
+                hm.push(
+                    Rect::new(close_x, area.y, close_w, 1),
+                    HitTarget::ToggleModulesOverlay,
+                );
+            }
+        }
+    }
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -124,6 +144,18 @@ pub fn render_modules_rail(
             .scroll((scroll_y, 0)),
         inner,
     );
+
+    let mut hm = state.hit_map.borrow_mut();
+    for idx in 0..state.modules.len() {
+        let line_y = header_rows + idx;
+        if line_y >= scroll_y as usize && (line_y - scroll_y as usize) < visible_rows {
+            let row_y = inner.y.saturating_add((line_y - scroll_y as usize) as u16);
+            hm.push(
+                Rect::new(inner.x, row_y, inner.width, 1),
+                HitTarget::ModuleRow { index: idx },
+            );
+        }
+    }
 }
 
 fn format_module_row(
