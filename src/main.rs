@@ -710,7 +710,8 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
         effective_restore = failed.restore_config;
         effective_no_upgrade = failed.no_upgrade;
         effective_purge = failed.purge || args.purge;
-        effective_cli_users_explicit = failed.cli_users_explicit;
+        effective_cli_users_explicit =
+            failed.cli_users_explicit || !args.users.is_empty() || args.all_users;
     }
 
     let (mut cfg, mut cfg_path, mut origin, cfg_yaml) =

@@ -1519,7 +1519,8 @@ struct RemovalStubModule {
     events: Arc<Mutex<Vec<(ModuleId, &'static str)>>>,
     apply_result: Result<ModuleOutcome>,
     remove_result: Result<ModuleOutcome>,
-    verify_absent_ok: bool,
+    inspect_remove_result: Result<()>,
+    verify_absent_result: Result<bool>,
     on_apply: Option<ApplyHook>,
     on_remove: Option<ApplyHook>,
     plan_remove_lines: Vec<String>,
@@ -1532,7 +1533,8 @@ impl RemovalStubModule {
             events,
             apply_result: Ok(ModuleOutcome::Ok),
             remove_result: Ok(ModuleOutcome::Ok),
-            verify_absent_ok: true,
+            inspect_remove_result: Ok(()),
+            verify_absent_result: Ok(true),
             on_apply: None,
             on_remove: None,
             plan_remove_lines: vec![format!("remove {}", id.as_str())],
@@ -1554,8 +1556,18 @@ impl RemovalStubModule {
         self
     }
 
+    fn with_inspect_remove_err(mut self, msg: &str) -> Self {
+        self.inspect_remove_result = Err(anyhow!("{msg}"));
+        self
+    }
+
     fn with_verify_absent(mut self, ok: bool) -> Self {
-        self.verify_absent_ok = ok;
+        self.verify_absent_result = Ok(ok);
+        self
+    }
+
+    fn with_verify_absent_err(mut self, msg: &str) -> Self {
+        self.verify_absent_result = Err(anyhow!("{msg}"));
         self
     }
 }
@@ -1593,7 +1605,10 @@ impl Module for RemovalStubModule {
     }
 
     fn inspect_remove(&self, _ctx: &mut ModuleCtx<'_>) -> Result<()> {
-        Ok(())
+        match &self.inspect_remove_result {
+            Ok(()) => Ok(()),
+            Err(err) => Err(anyhow!("{err}")),
+        }
     }
 
     fn plan_remove(&self, _ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
@@ -1615,7 +1630,10 @@ impl Module for RemovalStubModule {
     }
 
     fn verify_absent(&self, _ctx: &mut ModuleCtx<'_>) -> Result<bool> {
-        Ok(self.verify_absent_ok)
+        match &self.verify_absent_result {
+            Ok(ok) => Ok(*ok),
+            Err(err) => Err(anyhow!("{err}")),
+        }
     }
 }
 
@@ -2205,8 +2223,8 @@ fn status_exits_1_on_pending_removal_and_handles_unreadable_inventory_in_json_mo
     let mut unread_plan_orch = Orchestrator::new(
         &runner,
         None,
-        layout,
-        cfg,
+        layout.clone(),
+        cfg.clone(),
         sample_accounts(),
         ModuleFlags::default(),
         vec![],
@@ -2220,10 +2238,191 @@ fn status_exits_1_on_pending_removal_and_handles_unreadable_inventory_in_json_mo
     ))
     .with_modules(vec![Box::new(RemovalStubModule::new(
         ModuleId::Docker,
-        events,
+        Arc::clone(&events),
     ))]);
     assert!(matches!(
         unread_plan_orch.run_plan(),
         Err(OrchestratorError::Inventory(_))
     ));
+
+    // Unreadable inventory with enabled-only `--only apt` also reports Failed + unknown.
+    let mut enabled_cfg = Config::default();
+    enabled_cfg.apt.enabled = true;
+    let mut unread_enabled_orch = Orchestrator::new(
+        &runner,
+        None,
+        layout.clone(),
+        enabled_cfg,
+        sample_accounts(),
+        ModuleFlags::default(),
+        vec![ModuleId::Apt],
+        vec![],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("20261225T180305Z-unread-enabled")
+    .with_inventory(InventoryLoadState::Unreadable(
+        "permission denied".to_string(),
+    ))
+    .with_modules(vec![Box::new(RemovalStubModule::new(
+        ModuleId::Apt,
+        Arc::clone(&events),
+    ))]);
+    let unread_enabled_summary = unread_enabled_orch
+        .run_status()
+        .expect("unread enabled status");
+    assert_eq!(unread_enabled_summary.exit_code, 1);
+    assert_eq!(unread_enabled_summary.status_json.schema_version, 1);
+    assert_eq!(
+        unread_enabled_summary.modules[0].status,
+        ModuleStatus::Failed
+    );
+    assert_eq!(
+        unread_enabled_summary.status_json.modules[0]
+            .configuration
+            .configuration_state,
+        "unknown"
+    );
+
+    // run_status reports Failed (desired_state: absent) when inspect_remove or verify_absent errors.
+    let mut err_inv = Inventory::default();
+    err_inv.docker.managed = true;
+    err_inv
+        .docker
+        .installed_packages
+        .insert("docker-ce".to_string());
+    let mut inspect_err_orch = Orchestrator::new(
+        &runner,
+        None,
+        layout.clone(),
+        cfg.clone(),
+        sample_accounts(),
+        ModuleFlags::default(),
+        vec![],
+        vec![],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("20261225T180306Z-inspect-err")
+    .with_inventory(InventoryLoadState::Loaded(err_inv.clone()))
+    .with_modules(vec![Box::new(
+        RemovalStubModule::new(ModuleId::Docker, Arc::clone(&events))
+            .with_inspect_remove_err("permission denied inspecting docker"),
+    )]);
+    let inspect_err_summary = inspect_err_orch.run_status().expect("inspect err status");
+    assert_eq!(inspect_err_summary.exit_code, 1);
+    assert_eq!(inspect_err_summary.modules[0].status, ModuleStatus::Failed);
+    assert_eq!(
+        inspect_err_summary.modules[0].detail,
+        "permission denied inspecting docker"
+    );
+    assert_eq!(
+        inspect_err_summary.status_json.modules[0].desired_state,
+        "absent"
+    );
+
+    let mut verify_err_orch = Orchestrator::new(
+        &runner,
+        None,
+        layout,
+        cfg,
+        sample_accounts(),
+        ModuleFlags::default(),
+        vec![],
+        vec![],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("20261225T180307Z-verify-err")
+    .with_inventory(InventoryLoadState::Loaded(err_inv))
+    .with_modules(vec![Box::new(
+        RemovalStubModule::new(ModuleId::Docker, events)
+            .with_verify_absent_err("dpkg-query failed"),
+    )]);
+    let verify_err_summary = verify_err_orch.run_status().expect("verify err status");
+    assert_eq!(verify_err_summary.exit_code, 1);
+    assert_eq!(verify_err_summary.modules[0].status, ModuleStatus::Failed);
+    assert_eq!(verify_err_summary.modules[0].detail, "dpkg-query failed");
+    assert_eq!(
+        verify_err_summary.status_json.modules[0].desired_state,
+        "absent"
+    );
+}
+
+#[test]
+fn plain_sink_counts_distinct_modules_with_needs_action_and_removed_action_note() {
+    let temp = TempDir::new().expect("tempdir");
+    let layout = make_layout(&temp);
+    let runner = MockSystem::new(&[]);
+
+    let mut inv = Inventory::default();
+    inv.kernel.managed = true;
+    inv.kernel.mitigations_off_added = true;
+
+    let mut cfg = Config::default();
+    cfg.apt.enabled = false;
+    cfg.shell.enabled = false;
+    cfg.ufw.enabled = true;
+    cfg.kernel.enabled = false;
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut orch = Orchestrator::new(
+        &runner,
+        None,
+        layout,
+        cfg,
+        sample_accounts(),
+        ModuleFlags::default(),
+        vec![],
+        vec![],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("20261225T180400Z-mixed-action")
+    .with_skip_preflight(true)
+    .with_inventory(InventoryLoadState::Loaded(inv))
+    .with_modules(vec![
+        Box::new(
+            RemovalStubModule::new(ModuleId::Ufw, Arc::clone(&events)).with_on_apply(|ctx| {
+                ctx.add_note(
+                    NoteKind::Action,
+                    ModuleId::Ufw,
+                    "confirm firewall",
+                    "Confirm firewall changes",
+                );
+            }),
+        ),
+        Box::new(
+            RemovalStubModule::new(ModuleId::Kernel, events).with_on_remove(|ctx| {
+                ctx.inventory.kernel.managed = false;
+                ctx.inventory.kernel.mitigations_off_added = false;
+                ctx.add_note(
+                    NoteKind::Action,
+                    ModuleId::Kernel,
+                    "reboot required",
+                    "Reboot to apply removed mitigations=off parameter",
+                );
+            }),
+        ),
+    ]);
+    let summary = orch.run_apply().expect("run_apply");
+    assert_eq!(summary.exit_code, 0);
+
+    let buf = SharedBuf::default();
+    let mut plain = PlainSink::new(
+        Box::new(buf.clone()),
+        PlainSinkOptions {
+            use_color: false,
+            use_unicode: true,
+            progress: ProgressMode::Plain,
+            verbose: false,
+            mode: RunMode::Apply,
+        },
+    );
+    plain.render_summary(&summary, None, &RetryContext::default());
+    let rendered = buf.as_string();
+    assert!(
+        rendered.contains("action required for 2 modules."),
+        "expected distinct union count of 2 modules, got:\n{rendered}"
+    );
 }

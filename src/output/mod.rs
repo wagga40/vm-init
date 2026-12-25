@@ -767,15 +767,16 @@ impl PlainSink {
                 p.yellow, sym.info, p.reset
             );
         } else if action > 0 || summary.notes.iter().any(|n| n.kind == NoteKind::Action) {
-            let action_count = if action > 0 {
-                action
-            } else {
-                let mut action_mods = std::collections::BTreeSet::new();
-                for n in summary.notes.iter().filter(|n| n.kind == NoteKind::Action) {
-                    action_mods.insert(n.module);
+            let mut action_mods = std::collections::BTreeSet::new();
+            for row in &summary.modules {
+                if row.status == ModuleStatus::NeedsAction {
+                    action_mods.insert(row.module);
                 }
-                action_mods.len().max(1)
-            };
+            }
+            for n in summary.notes.iter().filter(|n| n.kind == NoteKind::Action) {
+                action_mods.insert(n.module);
+            }
+            let action_count = action_mods.len().max(1);
             let word = if action_count == 1 {
                 "module"
             } else {

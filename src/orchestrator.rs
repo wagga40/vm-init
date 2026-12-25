@@ -1159,8 +1159,6 @@ impl<'a> Orchestrator<'a> {
                     elapsed_ms: 0,
                     last_outcome,
                 });
-            } else if self.config.is_enabled(id) {
-                to_apply_idx.push(i);
             } else if let Some(ref reason) = inventory_unreadable {
                 reconciler.report(
                     id,
@@ -1180,6 +1178,8 @@ impl<'a> Orchestrator<'a> {
                     elapsed_ms: 0,
                     last_outcome,
                 });
+            } else if self.config.is_enabled(id) {
+                to_apply_idx.push(i);
             } else if inventory.has_actionable_removal(id, &self.config, &protected) {
                 to_remove_idx.push(i);
             } else {
@@ -1275,23 +1275,26 @@ impl<'a> Orchestrator<'a> {
             } else {
                 module.inspect(&mut ctx)
             };
-            let inspect_ok = match inspect_res {
-                Ok(()) => true,
+            let inspect_err = match inspect_res {
+                Ok(()) => None,
                 Err(err) => {
-                    self.emit_log(Some(id), LogLevel::Fail, err.to_string());
-                    false
+                    let msg = err.to_string();
+                    self.emit_log(Some(id), LogLevel::Fail, msg.clone());
+                    Some(msg)
                 }
             };
+            let inspect_ok = inspect_err.is_none();
             let verify_res = if is_removal {
                 module.verify_absent(&mut ctx)
             } else {
                 module.verify(&mut ctx)
             };
-            let verify_ok = match verify_res {
-                Ok(ok) => ok,
+            let (verify_ok, verify_err) = match verify_res {
+                Ok(ok) => (ok, None),
                 Err(err) => {
-                    self.emit_log(Some(id), LogLevel::Fail, err.to_string());
-                    false
+                    let msg = err.to_string();
+                    self.emit_log(Some(id), LogLevel::Fail, msg.clone());
+                    (false, Some(msg))
                 }
             };
             let mod_notes = std::mem::take(&mut ctx.notes);
@@ -1307,7 +1310,14 @@ impl<'a> Orchestrator<'a> {
             let cfg_bad = matches!(cfg_state.as_str(), "drifted" | "pending" | "unknown");
             let passed = inspect_ok && verify_ok && !cfg_bad;
             let (status, detail) = if is_removal {
-                if passed {
+                if let Some(err) = inspect_err.or(verify_err) {
+                    (ModuleStatus::Failed, err)
+                } else if cfg_state == "unknown" {
+                    (
+                        ModuleStatus::Failed,
+                        "configuration baseline is unreadable or invalid".to_string(),
+                    )
+                } else if passed {
                     (ModuleStatus::Removed, "removed; verified".to_string())
                 } else {
                     (ModuleStatus::PendingRemoval, "pending removal".to_string())
