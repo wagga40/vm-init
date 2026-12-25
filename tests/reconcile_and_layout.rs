@@ -22,7 +22,8 @@ use vm_init::reconcile::report::{
     has_failure, has_failure_for_mode, ModuleReportInput, ModuleStatus, StatusMessage,
 };
 use vm_init::reconcile::repository::{
-    reconcile_repository, remove_repository, RepositoryMode, RepositoryRemoveSpec, RepositorySpec,
+    reconcile_repository, remove_repository, remove_repository_with_hook, RepositoryMode,
+    RepositoryRemoveSpec, RepositorySpec,
 };
 use vm_init::reconcile::service::reconcile_service;
 use vm_init::reconcile::{
@@ -1542,4 +1543,211 @@ fn format_restore_command_omits_user_when_cli_users_not_explicit() {
         restore2.contains("--user alice"),
         "expected --user alice in: {restore2}"
     );
+}
+
+#[test]
+fn remove_repository_recovers_lingering_comment_list_and_mid_step_failures_and_checks_raw_toctou() {
+    let tmp = TempDir::new().unwrap();
+    let source_line =
+        "deb [signed-by=/etc/apt/keyrings/docker.gpg] https://example.invalid noble stable";
+
+    let seed = |name: &str| {
+        let root = tmp.path().join(name);
+        let state_dir = root.join("state");
+        let list_path = root.join("apt/docker.list");
+        let keyring_path = root.join("keyrings/docker.gpg");
+        let mut rec = Reconciler::new(state_dir.clone(), default_reconcile_opts("seed-1"));
+        let mut cmd = FakeCmd::new(&["gpg"]);
+        cmd.download_bytes = Some(b"-----BEGIN PGP PUBLIC KEY BLOCK-----\nfake\n".to_vec());
+        cmd.dearmor_bytes = b"binary-keyring-data".to_vec();
+        let spec = RepositorySpec {
+            module: ModuleId::Docker,
+            list_path: &list_path,
+            keyring_path: &keyring_path,
+            key_url: "https://example.invalid/docker.asc",
+            source_line,
+            legacy: false,
+            mode: RepositoryMode::Apply,
+        };
+        reconcile_repository(&mut rec, &cmd, &spec).unwrap();
+        (state_dir, list_path, keyring_path)
+    };
+
+    // 1. Lingering comment-only .list file: apt-get update failure keeps .pending journal so next run reruns apt-get update.
+    {
+        let (state_dir, list_path, keyring_path) = seed("comment-only");
+        fs::remove_file(&keyring_path).unwrap();
+        fs::write(&list_path, "# disabled repo comment\n").unwrap();
+
+        let pending = state_dir.join("baselines/docker.repository.json.pending");
+        let spec = RepositoryRemoveSpec {
+            module: ModuleId::Docker,
+            list_path: &list_path,
+            keyring_path: &keyring_path,
+            legacy: false,
+            mode: RepositoryMode::Apply,
+        };
+
+        let mut rec1 = Reconciler::new(state_dir.clone(), default_reconcile_opts("c-1"));
+        let cmd1 = FakeCmd::new(&["gpg"]);
+        cmd1.push_status(1); // apt-get update -q fails
+        let err = remove_repository(&mut rec1, &cmd1, &spec).unwrap_err();
+        assert!(matches!(err, ReconcileError::CommandFailed { .. }));
+        assert!(!list_path.exists());
+        assert!(
+            pending.is_file(),
+            "expected .pending journal to survive apt-get update failure"
+        );
+        assert!(cmd1
+            .recorded_calls()
+            .contains(&"apt-get update -q".to_string()));
+        assert!(state_dir
+            .join("baselines/docker.repository.docker.list.c-1.bak")
+            .is_file());
+
+        let mut rec2 = Reconciler::new(state_dir.clone(), default_reconcile_opts("c-2"));
+        let cmd2 = FakeCmd::new(&["gpg"]);
+        let action = remove_repository(&mut rec2, &cmd2, &spec).unwrap();
+        assert_eq!(action, ReconcileAction::Unchanged);
+        assert!(cmd2
+            .recorded_calls()
+            .contains(&"apt-get update -q".to_string()));
+        assert!(!pending.exists());
+        assert!(!state_dir.join("baselines/docker.repository.json").exists());
+    }
+
+    // 2. Partial failure after keyring unlink (list unlink fails): mid-step checkpoint lets retry resume without Drift.
+    {
+        let (state_dir, list_path, keyring_path) = seed("mid-step");
+        let apt_dir = list_path.parent().unwrap();
+        let pending = state_dir.join("baselines/docker.repository.json.pending");
+        let spec = RepositoryRemoveSpec {
+            module: ModuleId::Docker,
+            list_path: &list_path,
+            keyring_path: &keyring_path,
+            legacy: false,
+            mode: RepositoryMode::Apply,
+        };
+
+        // Block unlink in apt_dir while keeping keyrings/ writable.
+        fs::set_permissions(apt_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let mut rec1 = Reconciler::new(state_dir.clone(), default_reconcile_opts("m-1"));
+        let cmd1 = FakeCmd::new(&["gpg"]);
+        let res1 = remove_repository(&mut rec1, &cmd1, &spec);
+        fs::set_permissions(apt_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = res1.expect_err("expected list unlink failure");
+        assert!(
+            matches!(err, ReconcileError::Io { ref path, .. } if path == &list_path),
+            "unexpected error: {err:?}"
+        );
+        assert!(!keyring_path.exists());
+        assert!(list_path.is_file());
+        assert!(pending.is_file());
+        let journal: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&pending).unwrap()).unwrap();
+        assert_eq!(
+            journal["after"],
+            json!(format!(r#"{{"key":"absent","source":"{source_line}"}}"#))
+        );
+
+        let mut rec2 = Reconciler::new(state_dir.clone(), default_reconcile_opts("m-2"));
+        let cmd2 = FakeCmd::new(&["gpg"]);
+        let action = remove_repository(&mut rec2, &cmd2, &spec).unwrap();
+        assert_eq!(action, ReconcileAction::Apply);
+        assert!(!list_path.exists());
+        assert!(!pending.exists());
+        assert!(!state_dir.join("baselines/docker.repository.json").exists());
+        assert!(cmd2
+            .recorded_calls()
+            .contains(&"apt-get update -q".to_string()));
+    }
+
+    // 3a. list_path TOCTOU: comment-only change (# comment A -> # comment B) still triggers Toctou.
+    {
+        let (state_dir, list_path, keyring_path) = seed("toctou-comment");
+        fs::remove_file(&keyring_path).unwrap();
+        fs::write(&list_path, "# comment A\n").unwrap();
+        let mut rec = Reconciler::new(state_dir, default_reconcile_opts("t-1"));
+        let cmd = FakeCmd::new(&["gpg"]);
+        let spec = RepositoryRemoveSpec {
+            module: ModuleId::Docker,
+            list_path: &list_path,
+            keyring_path: &keyring_path,
+            legacy: false,
+            mode: RepositoryMode::Apply,
+        };
+        let list_clone = list_path.clone();
+        let err = remove_repository_with_hook(&mut rec, &cmd, &spec, move || {
+            fs::write(&list_clone, "# comment B\n").unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(err, ReconcileError::Toctou(ref p) if p == &list_path));
+        assert_eq!(fs::read_to_string(&list_path).unwrap(), "# comment B\n");
+    }
+
+    // 3b. list_path TOCTOU: absent -> dangling symlink triggers Toctou.
+    {
+        let (state_dir, list_path, keyring_path) = seed("toctou-dangling");
+        fs::remove_file(&list_path).unwrap();
+        let mut opts = default_reconcile_opts("t-2");
+        opts.restore_config = true;
+        let mut rec = Reconciler::new(state_dir, opts);
+        let cmd = FakeCmd::new(&["gpg"]);
+        let spec = RepositoryRemoveSpec {
+            module: ModuleId::Docker,
+            list_path: &list_path,
+            keyring_path: &keyring_path,
+            legacy: false,
+            mode: RepositoryMode::Apply,
+        };
+        let list_clone = list_path.clone();
+        let dangling_target = tmp.path().join("does-not-exist.list");
+        let err = remove_repository_with_hook(&mut rec, &cmd, &spec, move || {
+            symlink(&dangling_target, &list_clone).unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(err, ReconcileError::Toctou(ref p) if p == &list_path));
+        assert!(list_path
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(keyring_path.is_file());
+    }
+
+    // 3c. list_path TOCTOU: symlink swapped between two identical-content targets triggers Toctou.
+    {
+        let (state_dir, list_path, keyring_path) = seed("toctou-symlink");
+        let root = list_path.parent().unwrap().parent().unwrap();
+        let target_a = root.join("target-a.list");
+        let target_b = root.join("target-b.list");
+        fs::write(&target_a, "# same comment\n").unwrap();
+        fs::write(&target_b, "# same comment\n").unwrap();
+        fs::remove_file(&keyring_path).unwrap();
+        fs::remove_file(&list_path).unwrap();
+        symlink(&target_a, &list_path).unwrap();
+
+        let mut rec = Reconciler::new(state_dir, default_reconcile_opts("t-3"));
+        let cmd = FakeCmd::new(&["gpg"]);
+        let spec = RepositoryRemoveSpec {
+            module: ModuleId::Docker,
+            list_path: &list_path,
+            keyring_path: &keyring_path,
+            legacy: false,
+            mode: RepositoryMode::Apply,
+        };
+        let list_clone = list_path.clone();
+        let target_b_clone = target_b.clone();
+        let err = remove_repository_with_hook(&mut rec, &cmd, &spec, move || {
+            fs::remove_file(&list_clone).unwrap();
+            symlink(&target_b_clone, &list_clone).unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(err, ReconcileError::Toctou(ref p) if p == &list_path));
+        assert_eq!(fs::read_link(&list_path).unwrap(), target_b);
+    }
 }
