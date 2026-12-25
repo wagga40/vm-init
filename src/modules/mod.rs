@@ -1,12 +1,18 @@
 pub mod apt;
+pub mod dns;
 pub mod docker;
+pub mod fail2ban;
 pub mod github_tools;
 pub mod kernel;
 pub mod python;
+pub mod recover_dns;
+pub mod ufw;
 pub mod yazi;
 
 use std::fmt;
-use std::io;
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -403,12 +409,15 @@ impl CmdExec for CtxCmdExec<'_> {
     }
 }
 
-/// Core implemented modules in canonical execution order.
-/// Tasks 6 and 7 will insert `ufw`, `fail2ban`, `dns`, `github_releases`, and `shell`.
+/// Registered modules in canonical execution order.
+/// Task 7 will insert `github_releases` and `shell`.
 pub fn registry() -> Vec<Box<dyn Module>> {
     vec![
         Box::new(apt::AptModule),
+        Box::new(ufw::UfwModule),
+        Box::new(fail2ban::Fail2banModule),
         Box::new(kernel::KernelModule),
+        Box::new(dns::DnsModule),
         Box::new(docker::DockerModule),
         Box::new(python::PythonModule),
         Box::new(github_tools::GithubToolsModule),
@@ -459,6 +468,167 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+/// Snapshot files, symlinks, or directories under `<snapshot>/files` with a
+/// `<snapshot>/paths` manifest matching v1 `modules/_safety.sh`.
+pub(crate) fn snapshot_paths(snapshot: &Path, paths: &[PathBuf]) -> Result<()> {
+    let files_root = snapshot.join("files");
+    fs::create_dir_all(&files_root).map_err(|source| ModuleError::Io {
+        path: files_root.clone(),
+        source,
+    })?;
+    fs::set_permissions(snapshot, fs::Permissions::from_mode(0o700)).map_err(|source| {
+        ModuleError::Io {
+            path: snapshot.to_path_buf(),
+            source,
+        }
+    })?;
+
+    let mut manifest = String::new();
+    for path in paths {
+        let raw = path.to_string_lossy();
+        if !path.is_absolute() || path == Path::new("/") || raw.contains('\n') {
+            return Err(
+                ModuleError::VerificationFailed(format!("Invalid snapshot path: {raw}")).into(),
+            );
+        }
+        match fs::symlink_metadata(path) {
+            Ok(_) => {
+                let dest = files_root.join(raw.trim_start_matches('/'));
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent).map_err(|source| ModuleError::Io {
+                        path: parent.to_path_buf(),
+                        source,
+                    })?;
+                }
+                copy_entry_preserving(path, &dest)
+                    .map_err(|source| ModuleError::Io { path: dest, source })?;
+                manifest.push_str(&format!("present {raw}\n"));
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                manifest.push_str(&format!("absent {raw}\n"));
+            }
+            Err(source) => {
+                return Err(ModuleError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                }
+                .into());
+            }
+        }
+    }
+
+    let paths_file = snapshot.join("paths");
+    fs::write(&paths_file, manifest.as_bytes()).map_err(|source| ModuleError::Io {
+        path: paths_file,
+        source,
+    })?;
+    Ok(())
+}
+
+/// Restore paths recorded in `<snapshot>/paths`, continuing across individual
+/// failures and returning an error if any restoration step failed.
+pub(crate) fn restore_paths(snapshot: &Path) -> Result<()> {
+    let manifest_path = snapshot.join("paths");
+    let manifest = fs::read_to_string(&manifest_path).map_err(|source| ModuleError::Io {
+        path: manifest_path,
+        source,
+    })?;
+    let files_root = snapshot.join("files");
+    let mut first_err: Option<anyhow::Error> = None;
+
+    for line in manifest.lines() {
+        let Some((state, raw_path)) = line.split_once(' ') else {
+            continue;
+        };
+        let target = PathBuf::from(raw_path);
+        if !target.is_absolute() || target == Path::new("/") {
+            if first_err.is_none() {
+                first_err = Some(
+                    ModuleError::VerificationFailed(format!(
+                        "Invalid path in snapshot manifest: {raw_path}"
+                    ))
+                    .into(),
+                );
+            }
+            continue;
+        }
+        if let Err(err) = remove_entry_if_exists(&target) {
+            if first_err.is_none() {
+                first_err = Some(
+                    ModuleError::Io {
+                        path: target.clone(),
+                        source: err,
+                    }
+                    .into(),
+                );
+            }
+            continue;
+        }
+        if state == "present" {
+            let saved = files_root.join(raw_path.trim_start_matches('/'));
+            if let Some(parent) = target.parent() {
+                if let Err(source) = fs::create_dir_all(parent) {
+                    if first_err.is_none() {
+                        first_err = Some(
+                            ModuleError::Io {
+                                path: parent.to_path_buf(),
+                                source,
+                            }
+                            .into(),
+                        );
+                    }
+                    continue;
+                }
+            }
+            if let Err(source) = copy_entry_preserving(&saved, &target) {
+                if first_err.is_none() {
+                    first_err = Some(
+                        ModuleError::Io {
+                            path: target,
+                            source,
+                        }
+                        .into(),
+                    );
+                }
+            }
+        }
+    }
+
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+fn remove_entry_if_exists(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn copy_entry_preserving(src: &Path, dest: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(src)?;
+        let _ = remove_entry_if_exists(dest);
+        std::os::unix::fs::symlink(target, dest)
+    } else if meta.file_type().is_dir() {
+        fs::create_dir_all(dest)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let child_dest = dest.join(entry.file_name());
+            copy_entry_preserving(&entry.path(), &child_dest)?;
+        }
+        fs::set_permissions(dest, meta.permissions())
+    } else {
+        fs::copy(src, dest)?;
+        fs::set_permissions(dest, meta.permissions())
+    }
 }
 
 pub(crate) fn require_commands(ctx: &ModuleCtx<'_>, module: ModuleId, cmds: &[&str]) -> Result<()> {

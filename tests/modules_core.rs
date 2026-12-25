@@ -274,13 +274,16 @@ fn module_by_id(id: ModuleId) -> Box<dyn vm_init::modules::Module> {
 }
 
 #[test]
-fn registry_contains_core_six_modules_in_canonical_order() {
+fn registry_contains_implemented_modules_in_canonical_order() {
     let ids: Vec<ModuleId> = registry().into_iter().map(|m| m.id()).collect();
     assert_eq!(
         ids,
         vec![
             ModuleId::Apt,
+            ModuleId::Ufw,
+            ModuleId::Fail2ban,
             ModuleId::Kernel,
+            ModuleId::Dns,
             ModuleId::Docker,
             ModuleId::Python,
             ModuleId::GithubTools,
