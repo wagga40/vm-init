@@ -1,0 +1,326 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use serde::Serialize;
+use tempfile::tempdir;
+
+use crate::config::ModuleId;
+use crate::events::LogLevel;
+use crate::layout::write_atomic_file;
+use crate::reconcile::file::file_value;
+use crate::reconcile::{
+    backup_entry, backup_path, CmdExec, ReconcileAction, ReconcileError, Reconciler, ResourceState,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepositoryMode {
+    Apply,
+    Inspect,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RepositorySpec<'a> {
+    pub module: ModuleId,
+    pub list_path: &'a Path,
+    pub keyring_path: &'a Path,
+    pub key_url: &'a str,
+    pub source_line: &'a str,
+    pub legacy: bool,
+    pub mode: RepositoryMode,
+}
+
+// Field order (`key` then `source`) matches `jq -cnS '{source,key}'`.
+#[derive(Serialize)]
+struct CanonicalRepository<'a> {
+    key: &'a str,
+    source: &'a str,
+}
+
+pub fn reconcile_repository(
+    reconciler: &mut Reconciler,
+    cmd: &dyn CmdExec,
+    spec: &RepositorySpec<'_>,
+) -> Result<ReconcileAction, ReconcileError> {
+    let identity = format!("{}.repository", spec.module.as_str());
+    if !cmd.is_installed("gpg") {
+        reconciler.report(
+            spec.module,
+            &identity,
+            None,
+            ResourceState::Unknown,
+            spec.source_line,
+            "unknown",
+            "gpg required to inspect repository keyring",
+            false,
+        );
+        reconciler.emit_log(
+            Some(spec.module),
+            LogLevel::Warn,
+            format!(
+                "{}: gpg is required to inspect the repository keyring",
+                spec.module.as_str()
+            ),
+        );
+        return if spec.mode == RepositoryMode::Inspect {
+            Ok(ReconcileAction::Unknown)
+        } else {
+            Err(ReconcileError::MissingCommand("gpg".to_string()))
+        };
+    }
+
+    let source_actual = normalize_source_file(spec.list_path)?;
+    let mut actual_key = file_value(spec.keyring_path)?;
+    if actual_key != "absent" && !key_valid(cmd, spec.keyring_path)? {
+        actual_key = "invalid".to_string();
+    }
+
+    let saved = reconciler.load_baseline(&identity)?;
+    let mut wanted_key = if let Some(baseline) = saved {
+        let parsed: serde_json::Value = serde_json::from_str(&baseline.desired).map_err(|err| {
+            ReconcileError::InvalidBaseline {
+                key: identity.clone(),
+                message: err.to_string(),
+            }
+        })?;
+        parsed
+            .get("key")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| ReconcileError::InvalidBaseline {
+                key: identity.clone(),
+                message: "baseline desired JSON missing string field 'key'".to_string(),
+            })?
+            .to_string()
+    } else if actual_key == "absent" || actual_key == "invalid" {
+        "valid upstream key".to_string()
+    } else {
+        actual_key.clone()
+    };
+
+    let mut desired = canonical_repo_json(spec.source_line, &wanted_key)?;
+    let observed = canonical_repo_json(&source_actual, &actual_key)?;
+    let action = reconciler.decide(
+        spec.module,
+        &identity,
+        None,
+        &desired,
+        &observed,
+        spec.legacy,
+    )?;
+
+    if action == ReconcileAction::Drift {
+        return Err(ReconcileError::Drift {
+            resource: identity,
+            expected: desired,
+            observed,
+        });
+    }
+    if spec.mode == RepositoryMode::Inspect || reconciler.options().is_readonly() {
+        return Ok(action);
+    }
+
+    if action == ReconcileAction::Unchanged {
+        if reconciler.pending_path(&identity)?.is_file() {
+            run_apt_update(cmd)?;
+        }
+        reconciler.accept(spec.module, &identity, None, &desired, &observed, false)?;
+        return Ok(action);
+    }
+
+    reconciler.begin(&identity, &desired, &observed)?;
+    let stage = tempdir().map_err(|source| ReconcileError::Io {
+        path: std::env::temp_dir(),
+        source,
+    })?;
+    let mut staged_key = None;
+
+    if actual_key != wanted_key {
+        let download_path = stage.path().join("download");
+        cmd.download_file(spec.key_url, &download_path)?;
+        if !key_valid(cmd, &download_path)? {
+            return Err(ReconcileError::CommandFailed {
+                command: format!("verify key {}", spec.key_url),
+                message: format!("{}: invalid repository signing key", spec.module.as_str()),
+            });
+        }
+        let download_bytes = fs::read(&download_path).map_err(|source| ReconcileError::Io {
+            path: download_path.clone(),
+            source,
+        })?;
+        let key_out = stage.path().join("key");
+        if download_bytes.starts_with(b"-----BEGIN PGP") {
+            let gnupg_home = stage.path().join("gnupg");
+            fs::create_dir(&gnupg_home).map_err(|source| ReconcileError::Io {
+                path: gnupg_home.clone(),
+                source,
+            })?;
+            fs::set_permissions(&gnupg_home, fs::Permissions::from_mode(0o700)).map_err(
+                |source| ReconcileError::Io {
+                    path: gnupg_home.clone(),
+                    source,
+                },
+            )?;
+            let status = cmd.run_status(
+                "gpg",
+                &[
+                    "--homedir",
+                    &gnupg_home.to_string_lossy(),
+                    "--batch",
+                    "--dearmor",
+                    "--output",
+                    &key_out.to_string_lossy(),
+                    &download_path.to_string_lossy(),
+                ],
+            )?;
+            if status != 0 {
+                return Err(ReconcileError::CommandFailed {
+                    command: "gpg --dearmor".to_string(),
+                    message: format!("exited with status {status}"),
+                });
+            }
+        } else {
+            fs::copy(&download_path, &key_out).map_err(|source| ReconcileError::Io {
+                path: key_out.clone(),
+                source,
+            })?;
+        }
+
+        wanted_key = file_value(&key_out)?;
+        desired = canonical_repo_json(spec.source_line, &wanted_key)?;
+        reconciler.begin(&identity, &desired, &observed)?;
+        staged_key = Some(key_out);
+    }
+
+    for path in [spec.keyring_path, spec.list_path] {
+        let base = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".to_string());
+        let backup = backup_path(
+            reconciler.state_dir(),
+            &format!("{identity}.{base}"),
+            &reconciler.options().run_id,
+        );
+        backup_entry(path, &backup)?;
+    }
+
+    if normalize_source_file(spec.list_path)? != source_actual {
+        return Err(ReconcileError::Toctou(spec.list_path.to_path_buf()));
+    }
+    let key_now = file_value(spec.keyring_path)?;
+    if actual_key != "invalid" && key_now != actual_key {
+        return Err(ReconcileError::Toctou(spec.keyring_path.to_path_buf()));
+    }
+
+    if let Some(ref key_src) = staged_key {
+        let key_bytes = fs::read(key_src).map_err(|source| ReconcileError::Io {
+            path: key_src.clone(),
+            source,
+        })?;
+        write_atomic_file(spec.keyring_path, &key_bytes, 0o644).map_err(|source| {
+            ReconcileError::Io {
+                path: spec.keyring_path.to_path_buf(),
+                source,
+            }
+        })?;
+        let checkpoint_data = canonical_repo_json(&source_actual, &file_value(spec.keyring_path)?)?;
+        reconciler.checkpoint(&identity, &checkpoint_data)?;
+    }
+
+    if spec.source_line != source_actual {
+        let list_content = format!("{}\n", spec.source_line);
+        write_atomic_file(spec.list_path, list_content.as_bytes(), 0o644).map_err(|source| {
+            ReconcileError::Io {
+                path: spec.list_path.to_path_buf(),
+                source,
+            }
+        })?;
+    }
+
+    if !key_valid(cmd, spec.keyring_path)? {
+        return Err(ReconcileError::VerificationFailed(format!(
+            "installed keyring {} failed gpg validation",
+            spec.keyring_path.display()
+        )));
+    }
+    let final_observed = canonical_repo_json(
+        &normalize_source_file(spec.list_path)?,
+        &file_value(spec.keyring_path)?,
+    )?;
+    if final_observed != desired {
+        return Err(ReconcileError::VerificationFailed(format!(
+            "repository state mismatch for {identity}"
+        )));
+    }
+    reconciler.checkpoint(&identity, &final_observed)?;
+    run_apt_update(cmd)?;
+    reconciler.accept(
+        spec.module,
+        &identity,
+        None,
+        &desired,
+        &final_observed,
+        true,
+    )?;
+    Ok(action)
+}
+
+fn canonical_repo_json(source: &str, key: &str) -> Result<String, ReconcileError> {
+    serde_json::to_string(&CanonicalRepository { key, source }).map_err(ReconcileError::Json)
+}
+
+fn normalize_source_file(path: &Path) -> Result<String, ReconcileError> {
+    if !path.is_file() {
+        return Ok(String::new());
+    }
+    let content = fs::read_to_string(path).map_err(|source| ReconcileError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut normalized = Vec::new();
+    for line in content.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if let Some(first) = tokens.first() {
+            if !first.starts_with('#') {
+                normalized.push(tokens.join(" "));
+            }
+        }
+    }
+    Ok(normalized.join("\n"))
+}
+
+fn key_valid(cmd: &dyn CmdExec, path: &Path) -> Result<bool, ReconcileError> {
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(false);
+    };
+    if meta.len() == 0 {
+        return Ok(false);
+    }
+    let key_home = tempdir().map_err(|source| ReconcileError::Io {
+        path: std::env::temp_dir(),
+        source,
+    })?;
+    let status = cmd.run_status(
+        "gpg",
+        &[
+            "--homedir",
+            &key_home.path().to_string_lossy(),
+            "--batch",
+            "--no-options",
+            "--show-keys",
+            &path.to_string_lossy(),
+        ],
+    )?;
+    Ok(status == 0)
+}
+
+fn run_apt_update(cmd: &dyn CmdExec) -> Result<(), ReconcileError> {
+    let status = cmd.run_status("apt-get", &["update", "-q"])?;
+    if status != 0 {
+        return Err(ReconcileError::CommandFailed {
+            command: "apt-get update -q".to_string(),
+            message: format!("exited with status {status}"),
+        });
+    }
+    Ok(())
+}
