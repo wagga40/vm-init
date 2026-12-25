@@ -4,26 +4,15 @@
 
 Set up an Ubuntu development machine with an integrated terminal UI or repeatable YAML.
 vm-init v2.0.0 ships as a single static Rust binary with **zero runtime prerequisites**
-(no `yq`, `jq`, `python3`, or Bash 4+ required) and supports both **GitHub** and
-**Forgejo** instances for installation, self-update, and release tool downloads.
+(no `yq`, `jq`, `python3`, or Bash 4+ required).
 
 Defaults install essential packages and configure Fish. Docker, Python tools,
 networking, security, and additional tools are opt-in.
 
 ## Get started
 
-### Install from GitHub
-
 ```bash
 curl -fsSL https://raw.githubusercontent.com/wagga40/vm-init/main/scripts/install.sh | sudo bash
-sudo vm-init
-```
-
-### Install from Forgejo (e.g. Codeberg or self-hosted)
-
-```bash
-curl -fsSL https://git.example.com/owner/vm-init/raw/branch/main/scripts/install.sh | \
-  sudo bash -s -- --forge-url https://git.example.com --repo owner/vm-init
 sudo vm-init
 ```
 
@@ -43,7 +32,7 @@ files remain in their standard system and home directories.
 | `sudo vm-init setup` | Reopen guided TUI configuration | `--setup`, `-S` |
 | `vm-init update --check` | Check for a newer release without installing it | `-u --check` |
 | `sudo vm-init update --rollback` | Restore the previous installed binary offline | `-u --rollback` |
-| `sudo vm-init update` | Update vm-init from its configured GitHub or Forgejo repo | `--update`, `-u` |
+| `sudo vm-init update` | Update vm-init from its configured GitHub repository | `--update`, `-u` |
 | `sudo vm-init repair failed` | Retry failed or interrupted work | `--repair failed`, `-r failed` |
 | `sudo vm-init repair dns` | Restore DNS offline | `--repair dns`, `-r dns` |
 
@@ -56,7 +45,6 @@ sudo vm-init plan --config ./team.yml --only shell,docker
 sudo vm-init --config ./team.yml --no-upgrade
 sudo vm-init status --json
 sudo vm-init --theme nord
-sudo vm-init update --forge-url https://codeberg.org
 ```
 
 Accounts share one configuration. CLI selection overrides `users: [...]` in YAML;

@@ -107,19 +107,12 @@ jobs:
             echo ""
             echo "Single static Rust binary with zero runtime prerequisites and an integrated terminal UI."
             echo ""
-            echo "### Install from GitHub"
+            echo "### Install"
             echo ""
             echo '```bash'
             echo "curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/scripts/install.sh | sudo bash"
             echo "sudo vm-init"
             echo "sudo vm-init status"
-            echo '```'
-            echo ""
-            echo "### Install from Forgejo"
-            echo ""
-            echo '```bash'
-            echo "curl -fsSL https://git.example.com/${GITHUB_REPOSITORY}/raw/branch/main/scripts/install.sh | \\"
-            echo "  sudo bash -s -- --forge-url https://git.example.com --repo ${GITHUB_REPOSITORY}"
             echo '```'
             echo ""
             echo "### Checksums"

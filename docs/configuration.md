@@ -56,7 +56,7 @@ preserved across serialization and reloads.
 | `docker` | off | Engine, Buildx, Compose, group membership |
 | `python` | off | Shared pipx tools |
 | `github_tools` | off | GitHub CLI and act |
-| `github_releases` | off | Configured GitHub/Forgejo release binaries |
+| `github_releases` | off | Configured GitHub release binaries |
 | `yazi` | off | Yazi and its APT repository |
 | `ufw` | off | Firewall policies and vm-init-owned rules |
 | `fail2ban` | off | Fail2ban and the SSH jail |
@@ -64,35 +64,32 @@ preserved across serialization and reloads.
 | `kernel` | off | The `mitigations_off` boot parameter |
 
 Guided features (`--features`) are `shell`, `docker`, `python`, and `tools`
-(GitHub/Forgejo release tools). Use `setup` or `--features` to reopen configuration;
+(GitHub release tools). Use `setup` or `--features` to reopen configuration;
 existing unrelated settings are preserved. YAML and the TUI expose all 11 modules.
 
 Shell files belong to their account: Fish uses `~/.config/fish/conf.d/90-vm-init.fish`;
 Bash uses `~/.config/vm-init/bash.sh`, sourced by `.bashrc`. Other startup files
 are preserved. Ubuntu's `batcat` is used when `bat` is unavailable.
 
-## GitHub and Forgejo release binaries
+## GitHub release binaries
 
-Each `github_releases.generic` entry accepts an optional `forge_url` (defaulting
-to `https://github.com`) so tools hosted on Forgejo or Codeberg instances work
-alongside GitHub releases:
+Each `github_releases.generic` entry downloads a release archive or binary from
+GitHub:
 
 ```yaml
 github_releases:
   enabled: true
   generic:
     - repo: owner/tool
-      forge_url: https://codeberg.org
       asset_pattern: "tool_{version}_linux_{arch}.tar.gz"
       binary: tool
       arch_map: {amd64: amd64, arm64: arm64}
 ```
 
-Only `http://` and `https://` URLs without query strings or fragments are accepted.
 Available checksums must match before installation. Upstreams without checksum
-sidecars produce a warning. Set `FORGEJO_TOKEN` for private Forgejo repositories
-or `GH_TOKEN`/`GITHUB_TOKEN` for private GitHub repositories. `--no-upgrade` skips
-updates for installed software while still installing missing dependencies.
+sidecars produce a warning. Set `GH_TOKEN` or `GITHUB_TOKEN` for private GitHub
+repositories. `--no-upgrade` skips updates for installed software while still
+installing missing dependencies.
 
 ## Repeat runs
 

@@ -1,6 +1,6 @@
 # vm-init.yml — configuration for vm-init
 # Minimal defaults for a usable Ubuntu development shell.
-# Advanced networking, security, Docker, and GitHub/Forgejo tooling are opt-in below.
+# Advanced networking, security, Docker, and GitHub tooling are opt-in below.
 
 # Optional TUI theme override (CLI --theme and VM_INIT_THEME take precedence).
 # Supported values: midnight, catppuccin, nord, ansi
@@ -80,12 +80,6 @@ github_tools:
 github_releases:
   enabled: false
   generic:
-    # Optional per-entry forge_url supports Forgejo/Codeberg instances (default: https://github.com):
-    # - repo: owner/tool
-    #   forge_url: https://codeberg.org
-    #   asset_pattern: "tool_{version}_linux_{arch}.tar.gz"
-    #   binary: tool
-    #   arch_map: { amd64: amd64, arm64: arm64 }
     - repo: jesseduffield/lazydocker
       asset_pattern: "lazydocker_{version}_Linux_{arch}.tar.gz"
       binary: lazydocker

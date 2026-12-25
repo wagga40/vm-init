@@ -7,11 +7,10 @@ Rust executable at `/opt/vm-init/bin/vm-init` and a symlink at `/usr/local/bin/v
 Configuration and saved run data are private to root; use `sudo` to inspect saved
 configuration. No runtime dependencies (`yq`, `jq`, `python3`, or Bash 4+) are needed.
 
-`scripts/install.sh` supports both GitHub and Forgejo instances:
+`scripts/install.sh` supports the following options:
 
 | Flag | Environment variable | Default |
 | --- | --- | --- |
-| `--forge-url <url>` | `VM_INIT_FORGE_URL` | `https://github.com` |
 | `--repo <owner/repo>` | `VM_INIT_REPO` | `wagga40/vm-init` |
 | `--version <tag>` | `VM_INIT_VERSION` | `latest` |
 | `--prefix <dir>` | `VM_INIT_PREFIX` | `/opt/vm-init` |
@@ -21,43 +20,34 @@ configuration. No runtime dependencies (`yq`, `jq`, `python3`, or Bash 4+) are n
 The installer detects `x86_64` (`amd64`) and `aarch64`/`arm64` (`arm64`), downloads
 `vm-init-linux-<arch>` and its `.sha256` sidecar, verifies the exact asset digest,
 validates `--version` and `--help`, atomically swaps `<prefix>/bin/vm-init`, creates
-the symlink (if enabled), and records metadata in `<prefix>/.vm-init-managed`:
-
-```ini
-bin_dir=/usr/local/bin
-no_symlink=0
-forge_url=https://github.com
-repo=wagga40/vm-init
-```
+the symlink (if enabled), and records installation metadata in `<prefix>/.vm-init-managed`.
 
 ### Private repositories
 
-Set `FORGEJO_TOKEN` when installing or updating from a private Forgejo instance,
-or `GH_TOKEN` / `GITHUB_TOKEN` for private GitHub repositories. Tokens are sent
-only to the matching origin (stripped automatically across redirects) and are
-redacted from logs and diagnostics.
+Set `GH_TOKEN` or `GITHUB_TOKEN` when installing or updating from a private GitHub
+repository. Tokens are sent only to the matching origin (stripped automatically
+across redirects) and are redacted from logs and diagnostics.
 
 ### Self-update and rollback
 
 ```bash
 vm-init update --check
 sudo vm-init update
-sudo vm-init update --forge-url https://codeberg.org
 sudo vm-init update --rollback
 ```
 
 Normal runs perform a non-fatal four-second redirect check for a newer stable
-release without calling forge REST APIs and never auto-install updates. Set
+release without calling the GitHub REST API and never auto-install updates. Set
 `VM_INIT_UPDATE_CHECK=0` to disable passive notices; explicit `update --check`
 still runs.
 
-The updater resolves the target tag from `--forge-url` / `VM_INIT_FORGE_URL` /
-saved `.vm-init-managed`, falling back to the forge REST API when redirect lookup
-fails with 401/403/404 and a matching token is set. It pins both binary and
-`.sha256` sidecar to one release tag, requires checksum verification, validates
-`--version` and `--help` before and after atomic swap, and keeps one previous
-binary at `<prefix>/.bin-previous` for offline rollback. Standalone binaries keep
-a private `.<filename>.rollback` directory beside the resolved executable.
+The updater resolves the target tag from saved `.vm-init-managed`, falling back
+to the GitHub REST API when redirect lookup fails with 401/403/404 and a token is
+set. It pins both binary and `.sha256` sidecar to one release tag, requires
+checksum verification, validates `--version` and `--help` before and after atomic
+swap, and keeps one previous binary at `<prefix>/.bin-previous` for offline
+rollback. Standalone binaries keep a private `.<filename>.rollback` directory
+beside the resolved executable.
 
 A failed swap restores `<prefix>/.bin-pending` automatically; an interrupted update
 is recovered on the next `update` or installer run. Rollback restores the binary
@@ -67,7 +57,7 @@ only and never reverts packages or system settings.
 
 v2.0.0 upgrades in place over v1.x installations:
 - Legacy two-line `.vm-init-managed` files remain readable and are rewritten to
-  the v2 `key=value` format (`bin_dir`, `no_symlink`, `forge_url`, `repo`).
+  the v2 `key=value` format.
 - `/opt/vm-init/config`, `/opt/vm-init/state`, and `/opt/vm-init/logs` are preserved.
 - Legacy `<prefix>/app/`, `<prefix>/.app-previous`, and `<prefix>/bin/yq` are
   removed after the new binary is validated and activated.
@@ -147,7 +137,6 @@ needed, and resume with `sudo vm-init repair failed`.
 | `VM_INIT_BIN_DIR` | `/usr/local/bin` |
 | `VM_INIT_NO_SYMLINK` | `0`; `1` skips command symlink |
 | `VM_INIT_NO_SELF_INSTALL` | `0`; `1` skips standalone self-install |
-| `VM_INIT_FORGE_URL` | `https://github.com` |
 | `VM_INIT_REPO` | `wagga40/vm-init` |
 | `VM_INIT_THEME` | `midnight` (`catppuccin`, `nord`, `ansi`) |
 | `VM_INIT_MIN_DISK_MB` | `2048`; `0` disables the disk preflight |
@@ -161,7 +150,6 @@ needed, and resume with `sudo vm-init repair failed`.
 | `VM_INIT_RETRIES` | `3` attempts for transient failures, up to `10` |
 | `VM_INIT_RETRY_DELAY` | `2` seconds initial retry backoff |
 | `VM_INIT_UPDATE_CHECK` | `1`; `0` disables passive release notices |
-| `FORGEJO_TOKEN` | Token for private Forgejo instances |
 | `GH_TOKEN` / `GITHUB_TOKEN` | Token for private GitHub repositories |
 | `NO_COLOR` / `VM_INIT_NO_COLOR` | Disable colors |
 | `VM_INIT_FORCE_COLOR` | `1` forces colors |
