@@ -1371,6 +1371,8 @@ impl AppState {
                             ModuleVisualStatus::NotRun
                         }
                     }
+                    ModuleStatus::PendingRemoval => ModuleVisualStatus::NeedsAction,
+                    ModuleStatus::Removed => ModuleVisualStatus::Ok,
                 };
             }
         }

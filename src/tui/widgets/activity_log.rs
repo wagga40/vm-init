@@ -197,5 +197,6 @@ fn level_badge(level: LogLevel, theme: &Theme) -> (&'static str, Style) {
         LogLevel::Installed => ("+", theme.ok_style().add_modifier(Modifier::BOLD)),
         LogLevel::Upgraded => ("↑", theme.accent2_style().add_modifier(Modifier::BOLD)),
         LogLevel::Current => ("○", theme.ok_style()),
+        LogLevel::Removed => ("−", theme.warn_style()),
     }
 }

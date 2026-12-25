@@ -580,6 +580,32 @@ impl PlainSink {
                         p.reset
                     );
                 }
+                ModuleStatus::PendingRemoval => {
+                    action += 1;
+                    let _ = writeln!(
+                        self.writer,
+                        "  {}{:<13}{} {:<18} {}{dur:>6}{suffix}{}",
+                        p.yellow,
+                        "Remove",
+                        p.reset,
+                        row.module.as_str(),
+                        p.dim,
+                        p.reset
+                    );
+                }
+                ModuleStatus::Removed => {
+                    ok += 1;
+                    let _ = writeln!(
+                        self.writer,
+                        "  {}{:<13}{} {:<18} {}{dur:>6}{suffix}{}",
+                        p.green,
+                        "Removed",
+                        p.reset,
+                        row.module.as_str(),
+                        p.dim,
+                        p.reset
+                    );
+                }
             }
         }
 
@@ -809,6 +835,7 @@ impl EventSink for PlainSink {
                     LogLevel::Installed => (p.bright_green, sym.ok),
                     LogLevel::Upgraded => (p.bright_cyan, sym.upgrade),
                     LogLevel::Current => (p.green, sym.current),
+                    LogLevel::Removed => (p.yellow, "-"),
                 };
                 let _ = writeln!(self.writer, "  {color}{symbol}{} {message}", p.reset);
             }
@@ -951,6 +978,7 @@ fn format_plain_event_line(event: &AppEvent, include_progress: bool) -> Option<S
                 LogLevel::Installed => "INSTALLED",
                 LogLevel::Upgraded => "UPGRADED",
                 LogLevel::Current => "CURRENT",
+                LogLevel::Removed => "REMOVED",
             };
             match module {
                 Some(m) => Some(format!("[{m}] [{lvl}] {message}")),

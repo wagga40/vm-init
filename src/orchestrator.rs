@@ -417,6 +417,8 @@ impl<'a> Orchestrator<'a> {
             self.flags.force,
             self.flags.restore_config,
             self.flags.no_upgrade,
+            false,
+            false,
         )?;
         let previous_users = self
             .previous_config_users
@@ -1154,6 +1156,7 @@ impl<'a> Orchestrator<'a> {
                 config_path: self.config_path.clone(),
                 executable: self.executable.clone(),
                 target_users: self.target_users.iter().map(|u| u.name.clone()).collect(),
+                cli_users_explicit: false,
             },
         );
         if let Some(ref tx) = self.events {
@@ -1177,6 +1180,7 @@ impl<'a> Orchestrator<'a> {
                 detail: r.detail.clone(),
                 elapsed_seconds: r.elapsed_ms as f64 / 1000.0,
                 last_outcome: r.last_outcome.clone(),
+                desired_state_override: None,
             })
             .collect();
         let messages: Vec<StatusMessage> = notes
@@ -1325,6 +1329,8 @@ fn module_status_str(status: ModuleStatus) -> &'static str {
         ModuleStatus::Failed => "failed",
         ModuleStatus::Skipped => "skipped",
         ModuleStatus::NotRun => "not_run",
+        ModuleStatus::PendingRemoval => "pending_removal",
+        ModuleStatus::Removed => "removed",
     }
 }
 

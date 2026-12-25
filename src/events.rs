@@ -15,6 +15,7 @@ pub enum LogLevel {
     Installed,
     Upgraded,
     Current,
+    Removed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

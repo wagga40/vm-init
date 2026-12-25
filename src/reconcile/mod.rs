@@ -17,7 +17,7 @@ use crate::events::{AppEvent, LogLevel};
 use crate::layout::write_atomic_file;
 use crate::reconcile::report::{ModuleConfigSummary, ModuleReportInput, StatusMessage};
 
-pub use report::{build_status_json, has_failure, ReportRow, StatusJson};
+pub use report::{build_status_json, has_failure, has_failure_for_mode, ReportRow, StatusJson};
 
 #[derive(Debug, Error)]
 pub enum ReconcileError {
@@ -124,6 +124,7 @@ pub struct ReconcileOptions {
     pub config_path: Option<PathBuf>,
     pub executable: String,
     pub target_users: Vec<String>,
+    pub cli_users_explicit: bool,
 }
 
 impl Default for ReconcileOptions {
@@ -138,6 +139,7 @@ impl Default for ReconcileOptions {
             config_path: None,
             executable: "vm-init".to_string(),
             target_users: Vec::new(),
+            cli_users_explicit: false,
         }
     }
 }
@@ -451,6 +453,22 @@ impl Reconciler {
         }
     }
 
+    pub fn remove_baseline(&self, key: &str) -> Result<(), ReconcileError> {
+        let baseline = self.baseline_path(key)?;
+        let pending = self.pending_path(key)?;
+        if self.options.is_readonly() {
+            return Ok(());
+        }
+        for path in [baseline, pending] {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(source) => return Err(ReconcileError::Io { path, source }),
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn report(
         &mut self,
@@ -547,7 +565,7 @@ impl Reconciler {
         parts.push(module.as_str().to_string());
         parts.push("--restore-config".to_string());
         parts.push("--no-upgrade".to_string());
-        if !self.options.target_users.is_empty() {
+        if self.options.cli_users_explicit && !self.options.target_users.is_empty() {
             parts.push("--user".to_string());
             parts.push(self.options.target_users.join(","));
         }

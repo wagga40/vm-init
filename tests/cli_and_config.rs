@@ -648,3 +648,62 @@ fn cli_honors_v1_env_flag_defaults_without_breaking_non_apply_actions() {
     assert!(parse_args_with_env(["vm-init", "status", "--restore-config"], lookup).is_err());
     assert!(parse_args_with_env(["vm-init", "update", "--restore-config"], lookup).is_err());
 }
+
+#[test]
+fn purge_flag_and_env_allowed_on_apply_plan_setup_repair_failed_and_rejected_elsewhere() {
+    for cmd in [
+        &["apply", "--purge"][..],
+        &["plan", "--purge"][..],
+        &["setup", "--purge"][..],
+        &["repair", "failed", "--purge"][..],
+    ] {
+        let parsed = parse(cmd).unwrap_or_else(|e| panic!("expected ok for {cmd:?}: {e}"));
+        assert!(parsed.purge, "{cmd:?} should set purge=true");
+    }
+
+    let mut env = BTreeMap::new();
+    env.insert("VM_INIT_PURGE".to_string(), "1".to_string());
+    let lookup = |k: &str| env.get(k).cloned();
+
+    for cmd in [
+        &["vm-init", "apply"][..],
+        &["vm-init", "plan"][..],
+        &["vm-init", "setup"][..],
+        &["vm-init", "repair", "failed"][..],
+    ] {
+        let parsed = parse_args_with_env(cmd.iter().copied(), lookup)
+            .unwrap_or_else(|e| panic!("expected ok for {cmd:?}: {e}"));
+        assert!(parsed.purge, "{cmd:?} should honor VM_INIT_PURGE=1");
+    }
+
+    for cmd in [
+        &["vm-init", "status"][..],
+        &["vm-init", "update"][..],
+        &["vm-init", "repair", "dns"][..],
+    ] {
+        let parsed = parse_args_with_env(cmd.iter().copied(), lookup)
+            .unwrap_or_else(|e| panic!("{cmd:?} must not fail with VM_INIT_PURGE=1: {e}"));
+        assert!(!parsed.purge, "{cmd:?} must not enable purge from env");
+    }
+
+    for cmd in [
+        &["status", "--purge"][..],
+        &["update", "--purge"][..],
+        &["repair", "dns", "--purge"][..],
+        &["list-modules", "--purge"][..],
+        &["write-default-config", "--purge"][..],
+        &["prepare", "--purge"][..],
+        &["confirm-firewall", "--purge"][..],
+    ] {
+        let err = parse(cmd).expect_err(&format!("expected Conflict for {cmd:?}"));
+        assert!(
+            matches!(err, vm_init::cli::CliError::Conflict(_)),
+            "expected CliError::Conflict for {cmd:?}, got {err:?}"
+        );
+    }
+
+    assert!(
+        render_help(false, false).contains("--purge"),
+        "render_help must document --purge"
+    );
+}

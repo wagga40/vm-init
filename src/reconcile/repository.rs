@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -26,6 +27,15 @@ pub struct RepositorySpec<'a> {
     pub keyring_path: &'a Path,
     pub key_url: &'a str,
     pub source_line: &'a str,
+    pub legacy: bool,
+    pub mode: RepositoryMode,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RepositoryRemoveSpec<'a> {
+    pub module: ModuleId,
+    pub list_path: &'a Path,
+    pub keyring_path: &'a Path,
     pub legacy: bool,
     pub mode: RepositoryMode,
 }
@@ -219,18 +229,7 @@ pub fn reconcile_repository(
         staged_key = Some(key_out);
     }
 
-    for path in [spec.keyring_path, spec.list_path] {
-        let base = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "file".to_string());
-        let backup = backup_path(
-            reconciler.state_dir(),
-            &format!("{identity}.{base}"),
-            &reconciler.options().run_id,
-        );
-        backup_entry(path, &backup)?;
-    }
+    backup_repo_files(reconciler, &identity, spec.keyring_path, spec.list_path)?;
 
     if normalize_source_file(spec.list_path)? != source_actual {
         return Err(ReconcileError::Toctou(spec.list_path.to_path_buf()));
@@ -291,6 +290,157 @@ pub fn reconcile_repository(
         true,
     )?;
     Ok(action)
+}
+
+pub fn remove_repository(
+    reconciler: &mut Reconciler,
+    cmd: &dyn CmdExec,
+    spec: &RepositoryRemoveSpec<'_>,
+) -> Result<ReconcileAction, ReconcileError> {
+    let identity = format!("{}.repository", spec.module.as_str());
+    let source_actual = normalize_source_file(spec.list_path)?;
+    let raw_key_actual = file_value(spec.keyring_path)?;
+    let mut actual_key = raw_key_actual.clone();
+    if actual_key != "absent" && cmd.is_installed("gpg") && !key_valid(cmd, spec.keyring_path)? {
+        actual_key = "invalid".to_string();
+    }
+
+    let observed = canonical_repo_json(&source_actual, &actual_key)?;
+    let desired = canonical_repo_json("", "absent")?;
+    let action = reconciler.decide(
+        spec.module,
+        &identity,
+        None,
+        &desired,
+        &observed,
+        spec.legacy,
+    )?;
+
+    if action == ReconcileAction::Drift {
+        return Err(ReconcileError::Drift {
+            resource: identity,
+            expected: desired,
+            observed,
+        });
+    }
+    if action == ReconcileAction::Unknown
+        || spec.mode == RepositoryMode::Inspect
+        || reconciler.options().is_readonly()
+    {
+        return Ok(action);
+    }
+
+    let list_exists = path_exists(spec.list_path)?;
+    let keyring_exists = path_exists(spec.keyring_path)?;
+    let pending_existed = reconciler.pending_path(&identity)?.is_file();
+
+    if action == ReconcileAction::Unchanged {
+        let mut removed_any = false;
+        if list_exists || keyring_exists {
+            backup_repo_files(reconciler, &identity, spec.keyring_path, spec.list_path)?;
+            if normalize_source_file(spec.list_path)? != source_actual {
+                return Err(ReconcileError::Toctou(spec.list_path.to_path_buf()));
+            }
+            if file_value(spec.keyring_path)? != raw_key_actual {
+                return Err(ReconcileError::Toctou(spec.keyring_path.to_path_buf()));
+            }
+            removed_any = remove_repo_files(spec.keyring_path, spec.list_path)?;
+        }
+        if removed_any || pending_existed {
+            run_apt_update(cmd)?;
+        }
+        if removed_any {
+            reconciler.report(
+                spec.module,
+                &identity,
+                None,
+                ResourceState::InSync,
+                &desired,
+                &desired,
+                "removed",
+                true,
+            );
+        }
+        reconciler.remove_baseline(&identity)?;
+        return Ok(action);
+    }
+
+    reconciler.begin(&identity, &desired, &observed)?;
+    backup_repo_files(reconciler, &identity, spec.keyring_path, spec.list_path)?;
+
+    if normalize_source_file(spec.list_path)? != source_actual {
+        return Err(ReconcileError::Toctou(spec.list_path.to_path_buf()));
+    }
+    if file_value(spec.keyring_path)? != raw_key_actual {
+        return Err(ReconcileError::Toctou(spec.keyring_path.to_path_buf()));
+    }
+
+    let removed_any = remove_repo_files(spec.keyring_path, spec.list_path)?;
+    reconciler.checkpoint(&identity, &desired)?;
+    if removed_any || pending_existed {
+        run_apt_update(cmd)?;
+    }
+    reconciler.report(
+        spec.module,
+        &identity,
+        None,
+        ResourceState::InSync,
+        &desired,
+        &desired,
+        "removed",
+        removed_any,
+    );
+    reconciler.remove_baseline(&identity)?;
+    Ok(action)
+}
+
+fn backup_repo_files(
+    reconciler: &Reconciler,
+    identity: &str,
+    keyring_path: &Path,
+    list_path: &Path,
+) -> Result<(), ReconcileError> {
+    for path in [keyring_path, list_path] {
+        let base = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".to_string());
+        let backup = backup_path(
+            reconciler.state_dir(),
+            &format!("{identity}.{base}"),
+            &reconciler.options().run_id,
+        );
+        backup_entry(path, &backup)?;
+    }
+    Ok(())
+}
+
+fn path_exists(path: &Path) -> Result<bool, ReconcileError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(ReconcileError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn remove_repo_files(keyring_path: &Path, list_path: &Path) -> Result<bool, ReconcileError> {
+    let mut removed_any = false;
+    for path in [keyring_path, list_path] {
+        match fs::remove_file(path) {
+            Ok(()) => removed_any = true,
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(ReconcileError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+    Ok(removed_any)
 }
 
 fn report_unknown_baseline(

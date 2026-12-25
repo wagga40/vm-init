@@ -18,8 +18,12 @@ use vm_init::layout::{
 use vm_init::reconcile::file::{
     file_value, reconcile_system_file, reconcile_system_file_with_hook, FileReconcileRequest,
 };
-use vm_init::reconcile::report::{has_failure, ModuleReportInput, ModuleStatus, StatusMessage};
-use vm_init::reconcile::repository::{reconcile_repository, RepositoryMode, RepositorySpec};
+use vm_init::reconcile::report::{
+    has_failure, has_failure_for_mode, ModuleReportInput, ModuleStatus, StatusMessage,
+};
+use vm_init::reconcile::repository::{
+    reconcile_repository, remove_repository, RepositoryMode, RepositoryRemoveSpec, RepositorySpec,
+};
 use vm_init::reconcile::service::reconcile_service;
 use vm_init::reconcile::{
     Baseline, CmdExec, CmdOutput, ReconcileAction, ReconcileError, ReconcileOptions, Reconciler,
@@ -129,6 +133,7 @@ fn default_reconcile_opts(run_id: &str) -> ReconcileOptions {
         config_path: Some(PathBuf::from("/opt/vm-init/config/vm-init.yml")),
         executable: "vm-init".to_string(),
         target_users: vec!["ubuntu".to_string()],
+        cli_users_explicit: false,
     }
 }
 
@@ -527,6 +532,8 @@ fn state_store_atomic_key_value_roundtrip_and_retry_context() {
             true,
             false,
             true,
+            false,
+            false,
         )
         .unwrap();
     assert!(snap.config_path.is_file());
@@ -853,6 +860,7 @@ fn status_json_matches_schema_v1_exact_shape() {
                     .get(&ModuleId::Apt)
                     .cloned()
                     .unwrap_or_default(),
+                desired_state_override: None,
             },
             ModuleReportInput {
                 module: ModuleId::Dns,
@@ -860,6 +868,7 @@ fn status_json_matches_schema_v1_exact_shape() {
                 detail: "pending".to_string(),
                 elapsed_seconds: 0.2,
                 last_outcome: String::new(),
+                desired_state_override: None,
             },
             ModuleReportInput {
                 module: ModuleId::Shell,
@@ -870,6 +879,7 @@ fn status_json_matches_schema_v1_exact_shape() {
                     .get(&ModuleId::Shell)
                     .cloned()
                     .unwrap_or_default(),
+                desired_state_override: None,
             },
             ModuleReportInput {
                 module: ModuleId::Yazi,
@@ -877,6 +887,7 @@ fn status_json_matches_schema_v1_exact_shape() {
                 detail: "disabled".to_string(),
                 elapsed_seconds: 0.0,
                 last_outcome: String::new(),
+                desired_state_override: None,
             },
         ],
         &[StatusMessage {
@@ -1169,4 +1180,366 @@ fn layout_honors_custom_state_dir_and_state_file_and_skips_legacy_state_migratio
     assert!(outcome2.new_run_lock.is_some());
     assert_eq!(layout2.state_dir, prefix2.join("state"));
     assert_eq!(layout2.state_file, custom_file2);
+}
+
+#[test]
+fn state_store_persists_purge_and_cli_users_explicit_and_defaults_legacy_false() {
+    let tmp = TempDir::new().unwrap();
+    let state_path = tmp.path().join("state/state");
+    let store = StateStore::open(state_path.clone());
+    let cfg_json = json!({"apt": {"enabled": false}});
+
+    let snap = store
+        .save_run_context(
+            "run-purge-1",
+            &cfg_json,
+            &["alice".to_string()],
+            &[ModuleId::Apt],
+            false,
+            false,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+    assert_eq!(store.get("last.purge").as_deref(), Some("1"));
+    assert_eq!(store.get("last.cli_users_explicit").as_deref(), Some("1"));
+
+    let failed = store.load_failed_run().unwrap();
+    assert!(failed.purge);
+    assert!(failed.cli_users_explicit);
+
+    // Legacy state file without last.purge or last.cli_users_explicit defaults both to false.
+    let legacy_path = tmp.path().join("legacy/state");
+    let legacy_store = StateStore::open(legacy_path);
+    legacy_store
+        .set_many(&[
+            ("last.config", &snap.config_path.to_string_lossy()),
+            ("last.failed", "apt"),
+        ])
+        .unwrap();
+    let legacy_failed = legacy_store.load_failed_run().unwrap();
+    assert!(!legacy_failed.purge);
+    assert!(!legacy_failed.cli_users_explicit);
+}
+
+#[test]
+fn remove_repository_preserves_drifted_repo_and_removes_clean_repo_and_baseline() {
+    let tmp = TempDir::new().unwrap();
+    let source_line =
+        "deb [signed-by=/etc/apt/keyrings/docker.gpg] https://example.invalid noble stable";
+
+    // Helper: seed clean repo + baseline via reconcile_repository
+    let seed = |name: &str| {
+        let root = tmp.path().join(name);
+        let state_dir = root.join("state");
+        let list_path = root.join("apt/docker.list");
+        let keyring_path = root.join("keyrings/docker.gpg");
+        let mut rec = Reconciler::new(state_dir.clone(), default_reconcile_opts("seed-1"));
+        let mut cmd = FakeCmd::new(&["gpg"]);
+        cmd.download_bytes = Some(b"-----BEGIN PGP PUBLIC KEY BLOCK-----\nfake\n".to_vec());
+        cmd.dearmor_bytes = b"binary-keyring-data".to_vec();
+        let spec = RepositorySpec {
+            module: ModuleId::Docker,
+            list_path: &list_path,
+            keyring_path: &keyring_path,
+            key_url: "https://example.invalid/docker.asc",
+            source_line,
+            legacy: false,
+            mode: RepositoryMode::Apply,
+        };
+        reconcile_repository(&mut rec, &cmd, &spec).unwrap();
+        (state_dir, list_path, keyring_path)
+    };
+
+    // 1. Inspect leaves files, baseline, and skips apt-get update -q
+    {
+        let (state_dir, list_path, keyring_path) = seed("inspect");
+        let mut rec = Reconciler::new(state_dir.clone(), default_reconcile_opts("insp-1"));
+        let cmd = FakeCmd::new(&["gpg"]);
+        let spec = RepositoryRemoveSpec {
+            module: ModuleId::Docker,
+            list_path: &list_path,
+            keyring_path: &keyring_path,
+            legacy: false,
+            mode: RepositoryMode::Inspect,
+        };
+        let action = remove_repository(&mut rec, &cmd, &spec).unwrap();
+        assert_eq!(action, ReconcileAction::Apply);
+        assert!(list_path.is_file());
+        assert!(keyring_path.is_file());
+        assert!(state_dir.join("baselines/docker.repository.json").is_file());
+        assert!(!cmd
+            .recorded_calls()
+            .contains(&"apt-get update -q".to_string()));
+    }
+
+    // 2. Clean Apply deletes list, keyring, baseline, pending journal, creates backups, and runs apt-get update -q
+    {
+        let (state_dir, list_path, keyring_path) = seed("clean");
+        let pending = state_dir.join("baselines/docker.repository.json.pending");
+        fs::write(
+            &pending,
+            r#"{"schema_version":1,"desired":"d","before":"b","after":"a"}"#,
+        )
+        .unwrap();
+        let mut rec = Reconciler::new(state_dir.clone(), default_reconcile_opts("rm-1"));
+        let cmd = FakeCmd::new(&["gpg"]);
+        let spec = RepositoryRemoveSpec {
+            module: ModuleId::Docker,
+            list_path: &list_path,
+            keyring_path: &keyring_path,
+            legacy: false,
+            mode: RepositoryMode::Apply,
+        };
+        let action = remove_repository(&mut rec, &cmd, &spec).unwrap();
+        assert_eq!(action, ReconcileAction::Apply);
+        assert!(!list_path.exists());
+        assert!(!keyring_path.exists());
+        assert!(!state_dir.join("baselines/docker.repository.json").exists());
+        assert!(!pending.exists());
+        assert!(state_dir
+            .join("baselines/docker.repository.docker.list.rm-1.bak")
+            .is_file());
+        assert!(state_dir
+            .join("baselines/docker.repository.docker.gpg.rm-1.bak")
+            .is_file());
+        assert!(cmd
+            .recorded_calls()
+            .contains(&"apt-get update -q".to_string()));
+        let summary = rec.module_summary(ModuleId::Docker);
+        assert_eq!(summary.configuration_state, "in_sync");
+        assert!(summary.changed);
+    }
+
+    // 3. Drifted list returns Err(Drift) without deleting; restore_config=true removes cleanly
+    {
+        let (state_dir, list_path, keyring_path) = seed("drift");
+        fs::write(&list_path, "deb https://custom.example noble main\n").unwrap();
+        let mut rec = Reconciler::new(state_dir.clone(), default_reconcile_opts("rm-drift"));
+        let cmd = FakeCmd::new(&["gpg"]);
+        let spec = RepositoryRemoveSpec {
+            module: ModuleId::Docker,
+            list_path: &list_path,
+            keyring_path: &keyring_path,
+            legacy: false,
+            mode: RepositoryMode::Apply,
+        };
+        let err = remove_repository(&mut rec, &cmd, &spec).unwrap_err();
+        assert!(matches!(err, ReconcileError::Drift { .. }));
+        assert!(list_path.is_file());
+        assert!(keyring_path.is_file());
+        assert!(state_dir.join("baselines/docker.repository.json").is_file());
+        assert!(!cmd
+            .recorded_calls()
+            .contains(&"apt-get update -q".to_string()));
+
+        let mut restore_opts = default_reconcile_opts("rm-restore");
+        restore_opts.restore_config = true;
+        let mut restore_rec = Reconciler::new(state_dir.clone(), restore_opts);
+        let restore_cmd = FakeCmd::new(&["gpg"]);
+        let action = remove_repository(&mut restore_rec, &restore_cmd, &spec).unwrap();
+        assert_eq!(action, ReconcileAction::Apply);
+        assert!(!list_path.exists());
+        assert!(!keyring_path.exists());
+        assert!(!state_dir.join("baselines/docker.repository.json").exists());
+        assert!(restore_cmd
+            .recorded_calls()
+            .contains(&"apt-get update -q".to_string()));
+    }
+
+    // 4. Already absent skips apt-get update -q unless pending journal exists
+    {
+        let (state_dir, list_path, keyring_path) = seed("absent");
+        fs::remove_file(&list_path).unwrap();
+        fs::remove_file(&keyring_path).unwrap();
+        let mut rec = Reconciler::new(state_dir.clone(), default_reconcile_opts("rm-absent"));
+        let cmd = FakeCmd::new(&["gpg"]);
+        let spec = RepositoryRemoveSpec {
+            module: ModuleId::Docker,
+            list_path: &list_path,
+            keyring_path: &keyring_path,
+            legacy: false,
+            mode: RepositoryMode::Apply,
+        };
+        let action = remove_repository(&mut rec, &cmd, &spec).unwrap();
+        assert_eq!(action, ReconcileAction::Unchanged);
+        assert!(!state_dir.join("baselines/docker.repository.json").exists());
+        assert!(!cmd
+            .recorded_calls()
+            .contains(&"apt-get update -q".to_string()));
+
+        // Pending journal present with files already absent -> runs apt-get update -q and clears both
+        let pending = state_dir.join("baselines/docker.repository.json.pending");
+        fs::write(
+            &pending,
+            r#"{"schema_version":1,"desired":"d","before":"b","after":"a"}"#,
+        )
+        .unwrap();
+        let mut rec2 = Reconciler::new(state_dir.clone(), default_reconcile_opts("rm-absent-2"));
+        let cmd2 = FakeCmd::new(&["gpg"]);
+        let action2 = remove_repository(&mut rec2, &cmd2, &spec).unwrap();
+        assert_eq!(action2, ReconcileAction::Unchanged);
+        assert!(!pending.exists());
+        assert!(cmd2
+            .recorded_calls()
+            .contains(&"apt-get update -q".to_string()));
+    }
+
+    // 5. remove_baseline respects readonly mode and ignores missing files
+    {
+        let state_dir = tmp.path().join("rm-baseline");
+        let baselines = state_dir.join("baselines");
+        fs::create_dir_all(&baselines).unwrap();
+        let bpath = baselines.join("yazi.repository.json");
+        let ppath = baselines.join("yazi.repository.json.pending");
+        fs::write(&bpath, "{}").unwrap();
+        fs::write(&ppath, "{}").unwrap();
+
+        let mut ro_opts = default_reconcile_opts("ro-1");
+        ro_opts.readonly = true;
+        let ro_rec = Reconciler::new(state_dir.clone(), ro_opts);
+        ro_rec.remove_baseline("yazi.repository").unwrap();
+        assert!(bpath.exists());
+        assert!(ppath.exists());
+
+        let rw_rec = Reconciler::new(state_dir, default_reconcile_opts("rw-1"));
+        rw_rec.remove_baseline("yazi.repository").unwrap();
+        assert!(!bpath.exists());
+        assert!(!ppath.exists());
+        rw_rec.remove_baseline("yazi.repository").unwrap();
+    }
+}
+
+#[test]
+fn status_json_serializes_pending_removal_and_removed_with_desired_absent() {
+    let tmp = TempDir::new().unwrap();
+    let rec = Reconciler::new(tmp.path().join("state"), default_reconcile_opts("run-rm"));
+
+    let status = rec.build_status_json(
+        "2.1.0",
+        "run-rm",
+        "/opt/vm-init/config/vm-init.yml",
+        "cafebabe",
+        &[
+            ModuleReportInput {
+                module: ModuleId::Docker,
+                status: ModuleStatus::PendingRemoval,
+                detail: "pending removal".to_string(),
+                elapsed_seconds: 0.1,
+                last_outcome: String::new(),
+                desired_state_override: None,
+            },
+            ModuleReportInput {
+                module: ModuleId::Yazi,
+                status: ModuleStatus::Removed,
+                detail: "removed".to_string(),
+                elapsed_seconds: 0.2,
+                last_outcome: "removed".to_string(),
+                desired_state_override: None,
+            },
+            ModuleReportInput {
+                module: ModuleId::Dns,
+                status: ModuleStatus::Warned,
+                detail: "drift during removal".to_string(),
+                elapsed_seconds: 0.3,
+                last_outcome: "warned".to_string(),
+                desired_state_override: Some("absent".to_string()),
+            },
+        ],
+        &[],
+    );
+
+    assert!(has_failure_for_mode(&status, true));
+    assert!(!has_failure_for_mode(&status, false));
+    assert!(!has_failure(&status));
+
+    let val = serde_json::to_value(&status).unwrap();
+    let docker = &val["modules"][0];
+    assert_eq!(docker["status"], json!("pending_removal"));
+    assert_eq!(docker["desired_state"], json!("absent"));
+    assert_eq!(docker["observed_state"], json!("present"));
+
+    let yazi = &val["modules"][1];
+    assert_eq!(yazi["status"], json!("removed"));
+    assert_eq!(yazi["desired_state"], json!("absent"));
+    assert_eq!(yazi["observed_state"], json!("absent"));
+
+    let dns = &val["modules"][2];
+    assert_eq!(dns["status"], json!("warned"));
+    assert_eq!(dns["desired_state"], json!("absent"));
+    assert_eq!(dns["observed_state"], json!("warnings"));
+
+    assert_eq!(
+        serde_json::to_value(LogLevel::Removed).unwrap(),
+        json!("removed")
+    );
+}
+
+#[test]
+fn format_restore_command_omits_user_when_cli_users_not_explicit() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+
+    // cli_users_explicit = false -> restore command omits --user
+    let (tx1, rx1) = unbounded();
+    let mut opts1 = default_reconcile_opts("fmt-1");
+    opts1.target_users = vec!["alice".to_string()];
+    opts1.cli_users_explicit = false;
+    let mut rec1 = Reconciler::new(state_dir.clone(), opts1).with_events(tx1);
+    let action1 = rec1
+        .decide(
+            ModuleId::Shell,
+            "shell.account.alice",
+            None,
+            "v2",
+            "manual",
+            true,
+        )
+        .unwrap();
+    assert_eq!(action1, ReconcileAction::Drift);
+    let restore1 = rx1
+        .try_iter()
+        .find_map(|ev| match ev {
+            AppEvent::LogLine { message, .. } if message.starts_with("Restore with:") => {
+                Some(message)
+            }
+            _ => None,
+        })
+        .expect("expected restore command log line");
+    assert!(
+        !restore1.contains("--user"),
+        "unexpected --user in: {restore1}"
+    );
+
+    // cli_users_explicit = true -> restore command includes --user alice
+    let (tx2, rx2) = unbounded();
+    let mut opts2 = default_reconcile_opts("fmt-2");
+    opts2.target_users = vec!["alice".to_string()];
+    opts2.cli_users_explicit = true;
+    let mut rec2 = Reconciler::new(state_dir, opts2).with_events(tx2);
+    let action2 = rec2
+        .decide(
+            ModuleId::Shell,
+            "shell.account.alice",
+            None,
+            "v2",
+            "manual",
+            true,
+        )
+        .unwrap();
+    assert_eq!(action2, ReconcileAction::Drift);
+    let restore2 = rx2
+        .try_iter()
+        .find_map(|ev| match ev {
+            AppEvent::LogLine { message, .. } if message.starts_with("Restore with:") => {
+                Some(message)
+            }
+            _ => None,
+        })
+        .expect("expected restore command log line");
+    assert!(
+        restore2.contains("--user alice"),
+        "expected --user alice in: {restore2}"
+    );
 }

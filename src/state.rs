@@ -46,6 +46,8 @@ pub struct FailedRun {
     pub force: bool,
     pub restore_config: bool,
     pub no_upgrade: bool,
+    pub purge: bool,
+    pub cli_users_explicit: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +205,8 @@ impl StateStore {
         force: bool,
         restore_config: bool,
         no_upgrade: bool,
+        purge: bool,
+        cli_users_explicit: bool,
     ) -> Result<RunSnapshot, StateError> {
         validate_run_id(run_id)?;
         let previous_config = self.get("last.config").map(PathBuf::from);
@@ -256,6 +260,8 @@ impl StateStore {
         let force_str = if force { "1" } else { "0" };
         let restore_str = if restore_config { "1" } else { "0" };
         let no_upgrade_str = if no_upgrade { "1" } else { "0" };
+        let purge_str = if purge { "1" } else { "0" };
+        let cli_users_explicit_str = if cli_users_explicit { "1" } else { "0" };
 
         self.set_many(&[
             ("last.run", run_id),
@@ -264,6 +270,8 @@ impl StateStore {
             ("last.force", force_str),
             ("last.restore_config", restore_str),
             ("last.no_upgrade", no_upgrade_str),
+            ("last.purge", purge_str),
+            ("last.cli_users_explicit", cli_users_explicit_str),
         ])?;
 
         Ok(RunSnapshot {
@@ -301,6 +309,8 @@ impl StateStore {
             force: self.get("last.force").as_deref() == Some("1"),
             restore_config: self.get("last.restore_config").as_deref() == Some("1"),
             no_upgrade: self.get("last.no_upgrade").as_deref() == Some("1"),
+            purge: self.get("last.purge").as_deref() == Some("1"),
+            cli_users_explicit: self.get("last.cli_users_explicit").as_deref() == Some("1"),
         })
     }
 }

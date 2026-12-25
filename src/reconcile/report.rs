@@ -41,14 +41,16 @@ pub enum ModuleStatus {
     Failed,
     Skipped,
     NotRun,
+    PendingRemoval,
+    Removed,
 }
 
 impl ModuleStatus {
     pub fn desired_state(self) -> &'static str {
-        if self == ModuleStatus::Skipped {
-            "not_managed"
-        } else {
-            "managed"
+        match self {
+            ModuleStatus::Skipped => "not_managed",
+            ModuleStatus::PendingRemoval | ModuleStatus::Removed => "absent",
+            _ => "managed",
         }
     }
 
@@ -58,6 +60,8 @@ impl ModuleStatus {
             ModuleStatus::Warned => "warnings",
             ModuleStatus::NeedsAction => "needs_action",
             ModuleStatus::Failed => "drifted",
+            ModuleStatus::PendingRemoval => "present",
+            ModuleStatus::Removed => "absent",
             ModuleStatus::Skipped | ModuleStatus::NotRun => "not_checked",
         }
     }
@@ -70,6 +74,7 @@ pub struct ModuleReportInput {
     pub detail: String,
     pub elapsed_seconds: f64,
     pub last_outcome: String,
+    pub desired_state_override: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,7 +187,10 @@ pub fn build_status_json(
             detail: entry.detail.clone(),
             elapsed_seconds: entry.elapsed_seconds,
             last_outcome: entry.last_outcome.clone(),
-            desired_state: entry.status.desired_state().to_string(),
+            desired_state: entry
+                .desired_state_override
+                .clone()
+                .unwrap_or_else(|| entry.status.desired_state().to_string()),
             observed_state: entry.status.observed_state().to_string(),
             configuration: reconciler.module_summary(entry.module),
         })
@@ -199,9 +207,13 @@ pub fn build_status_json(
     }
 }
 
+pub fn has_failure_for_mode(status: &StatusJson, include_pending_removal: bool) -> bool {
+    status.modules.iter().any(|m| {
+        matches!(m.status, ModuleStatus::Failed | ModuleStatus::NotRun)
+            || (include_pending_removal && m.status == ModuleStatus::PendingRemoval)
+    })
+}
+
 pub fn has_failure(status: &StatusJson) -> bool {
-    status
-        .modules
-        .iter()
-        .any(|m| matches!(m.status, ModuleStatus::Failed | ModuleStatus::NotRun))
+    has_failure_for_mode(status, false)
 }

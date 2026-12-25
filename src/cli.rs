@@ -111,6 +111,7 @@ pub struct CliArgs {
     pub fail_fast: bool,
     pub force: bool,
     pub restore_config: bool,
+    pub purge: bool,
     pub no_upgrade: bool,
     pub progress: ProgressMode,
     pub verbose: bool,
@@ -213,6 +214,8 @@ struct RawCli {
     force: bool,
     #[arg(long = "restore-config")]
     restore_config: bool,
+    #[arg(long = "purge")]
+    purge: bool,
     #[arg(long = "no-upgrade")]
     no_upgrade: bool,
     #[arg(long = "progress", value_enum, default_value_t = ProgressMode::Auto)]
@@ -513,12 +516,19 @@ where
             "--restore-config requires apply, setup, plan, or repair failed".to_string(),
         ));
     }
+    if raw.purge && !supports_restore_config(&action) {
+        return Err(CliError::Conflict(
+            "--purge requires apply, setup, plan, or repair failed".to_string(),
+        ));
+    }
 
     let force = raw.force || env_flag_enabled(&lookup, "VM_INIT_FORCE");
     let no_upgrade = raw.no_upgrade || env_flag_enabled(&lookup, "VM_INIT_NO_UPGRADE");
     let restore_config = raw.restore_config
         || (supports_restore_config(&action)
             && env_flag_enabled(&lookup, "VM_INIT_RESTORE_CONFIG"));
+    let purge = raw.purge
+        || (supports_restore_config(&action) && env_flag_enabled(&lookup, "VM_INIT_PURGE"));
 
     if raw.json && action != Action::Status {
         return Err(CliError::Conflict(
@@ -547,6 +557,7 @@ where
         fail_fast: raw.fail_fast,
         force,
         restore_config,
+        purge,
         no_upgrade,
         progress: raw.progress,
         verbose: raw.verbose,
@@ -606,6 +617,7 @@ fn empty_args(action: Action, raw: &RawCli) -> CliArgs {
         fail_fast: raw.fail_fast,
         force: raw.force,
         restore_config: raw.restore_config,
+        purge: raw.purge,
         no_upgrade: raw.no_upgrade,
         progress: raw.progress,
         verbose: raw.verbose,
@@ -873,6 +885,12 @@ pub fn render_help(use_color: bool, use_unicode: bool) -> String {
     push_opt(
         &mut out,
         &p,
+        "--purge",
+        "Purge packages and managed service data when removing disabled items",
+    );
+    push_opt(
+        &mut out,
+        &p,
         "--no-upgrade",
         "Skip update checks for already-installed tools (default is upgrade-aware)",
     );
@@ -1002,7 +1020,7 @@ pub fn render_help(use_color: bool, use_unicode: bool) -> String {
 
     let _ = writeln!(
         out,
-        "\n{}Environment: NO_COLOR / VM_INIT_NO_COLOR disable color, VM_INIT_FORCE_COLOR=1 forces it, VM_INIT_THEME sets theme, VM_INIT_FORGE_URL overrides forge base URL.{}\n",
+        "\n{}Environment: NO_COLOR / VM_INIT_NO_COLOR disable color, VM_INIT_FORCE_COLOR=1 forces it, VM_INIT_PURGE=1 enables purge, VM_INIT_THEME sets theme, VM_INIT_FORGE_URL overrides forge base URL.{}\n",
         p.dim, p.reset
     );
 
