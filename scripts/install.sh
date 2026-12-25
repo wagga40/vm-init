@@ -375,20 +375,155 @@ compute_sha256() {
   printf '\n'
 }
 
+_extract_api_asset_url_awk() {
+  local json="$1"
+  local asset_name="$2"
+  local field="$3"
+  printf '%s\n' "$json" | awk -v target="$asset_name" -v field="$field" '
+    function handle_str(s) {
+      if (in_asset && obj_depth == asset_base_depth) {
+        if (asset_key != "") {
+          if (asset_key == "name") a_name = s
+          else if (asset_key == field) a_val = s
+          asset_key = ""
+          last_str = ""
+        } else {
+          last_str = s
+        }
+      } else if (!in_assets && obj_depth == 1 && arr_depth == 0) {
+        if (top_key == "assets") {
+          top_key = ""
+          last_str = ""
+        } else {
+          last_str = s
+        }
+      } else {
+        last_str = ""
+      }
+    }
+    {
+      len = length($0)
+      for (i = 1; i <= len; i++) {
+        c = substr($0, i, 1)
+        if (in_str) {
+          if (esc) {
+            if (c == "n") str_buf = str_buf "\n"
+            else if (c == "r") str_buf = str_buf "\r"
+            else if (c == "t") str_buf = str_buf "\t"
+            else str_buf = str_buf c
+            esc = 0
+          } else if (c == "\\") {
+            esc = 1
+          } else if (c == "\"") {
+            in_str = 0
+            handle_str(str_buf)
+            str_buf = ""
+          } else {
+            str_buf = str_buf c
+          }
+          continue
+        }
+        if (c == " " || c == "\t" || c == "\r") continue
+        if (c == "\"") {
+          in_str = 1
+          str_buf = ""
+          esc = 0
+        } else if (c == ":") {
+          if (in_asset && obj_depth == asset_base_depth && last_str != "") {
+            asset_key = last_str
+            last_str = ""
+          } else if (!in_assets && obj_depth == 1 && arr_depth == 0 && last_str != "") {
+            top_key = last_str
+            last_str = ""
+          }
+        } else if (c == "{") {
+          if (in_assets && !in_asset && arr_depth == assets_arr_depth) {
+            obj_depth++
+            in_asset = 1
+            asset_base_depth = obj_depth
+            a_name = ""
+            a_val = ""
+            asset_key = ""
+            last_str = ""
+          } else {
+            obj_depth++
+            asset_key = ""
+            top_key = ""
+            last_str = ""
+          }
+        } else if (c == "}") {
+          if (in_asset && obj_depth == asset_base_depth) {
+            if (a_name == target && a_val != "") {
+              print a_val
+              found = 1
+              exit 0
+            }
+            in_asset = 0
+            asset_key = ""
+            last_str = ""
+          }
+          if (obj_depth > 0) obj_depth--
+        } else if (c == "[") {
+          arr_depth++
+          if (!in_assets && obj_depth == 1 && top_key == "assets") {
+            in_assets = 1
+            assets_arr_depth = arr_depth
+            top_key = ""
+          } else {
+            asset_key = ""
+            top_key = ""
+          }
+          last_str = ""
+        } else if (c == "]") {
+          if (in_assets && !in_asset && arr_depth == assets_arr_depth) {
+            in_assets = 0
+          }
+          if (arr_depth > 0) arr_depth--
+          asset_key = ""
+          top_key = ""
+          last_str = ""
+        } else if (c == ",") {
+          asset_key = ""
+          top_key = ""
+          last_str = ""
+        } else {
+          if (in_asset && obj_depth == asset_base_depth) asset_key = ""
+          if (!in_assets && obj_depth == 1) top_key = ""
+          last_str = ""
+        }
+      }
+    }
+  '
+}
+
 extract_api_asset_url() {
   local json="$1"
   local asset_name="$2"
   local prefer_api_url="${3:-0}"
-  local flat field
-  flat="$(printf '%s' "$json" | tr '\n' ' ' | sed -E 's/\}[[:space:]]*,[[:space:]]*\{/}\n{/g')"
+  local field
   if [[ "$prefer_api_url" == "1" ]]; then
     field="url"
   else
     field="browser_download_url"
   fi
-  printf '%s\n' "$flat" | grep -F -e "\"name\":\"${asset_name}\"" -e "\"name\": \"${asset_name}\"" \
-    | sed -nE "s/.*\"${field}\"[[:space:]]*:[[:space:]]*\"([^\"]+)\".*/\1/p" \
-    | head -n 1
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s' "$json" | jq -r --arg name "$asset_name" --arg field "$field" \
+      '.assets[]? | select(.name == $name) | .[$field] // empty' | head -n 1
+  elif command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$json" | python3 -c '
+import json, sys
+name, field = sys.argv[1], sys.argv[2]
+data = json.load(sys.stdin)
+for asset in data.get("assets", []):
+    if asset.get("name") == name:
+        val = asset.get(field)
+        if isinstance(val, str) and val:
+            print(val)
+            break
+' "$asset_name" "$field"
+  else
+    _extract_api_asset_url_awk "$json" "$asset_name" "$field"
+  fi
 }
 
 download_release_file() {
@@ -530,16 +665,41 @@ install_binary_atomically() {
     log_warn "Restored previous binary from an interrupted update."
   fi
 
+  local local_stage=""
+  local_stage="$(mktemp "${bin_root}/.vm-init.stage.XXXXXX")" ||
+    { err "Failed to create staging file in ${bin_root}" || return 1; }
+  if ! cp "$staged" "$local_stage" || ! chmod 0755 "$local_stage"; then
+    rm -f "$local_stage"
+    err "Failed to stage binary in ${bin_root}" || return 1
+  fi
+  if [[ "$EUID" -eq 0 ]]; then
+    if ! chown 0:0 "$local_stage"; then
+      rm -f "$local_stage"
+      err "Failed to set ownership on staged binary" || return 1
+    fi
+  fi
+
   local had_previous=0
   if [[ -f "$target" && ! -L "$target" ]]; then
     local copy_tmp=""
-    copy_tmp="$(mktemp "${VM_INIT_PREFIX}/.bin-old.XXXXXX")"
-    cp -p "$target" "$copy_tmp"
-    mv -f "$copy_tmp" "$pending"
+    copy_tmp="$(mktemp "${VM_INIT_PREFIX}/.bin-old.XXXXXX")" || {
+      rm -f "$local_stage"
+      err "Failed to create backup staging file in ${VM_INIT_PREFIX}" || return 1
+    }
+    if ! cp -p "$target" "$copy_tmp" || ! mv -f "$copy_tmp" "$pending"; then
+      rm -f "$copy_tmp" "$local_stage"
+      err "Failed to back up existing binary" || return 1
+    fi
     had_previous=1
   fi
 
-  mv -f "$staged" "$target"
+  if ! mv -f "$local_stage" "$target"; then
+    rm -f "$local_stage"
+    if (( had_previous )); then
+      mv -f "$pending" "$target"
+    fi
+    err "Failed to activate staged binary" || return 1
+  fi
 
   if ! validate_binary "$target" "$expected_version"; then
     if (( had_previous )); then
@@ -556,7 +716,15 @@ install_binary_atomically() {
 
   if ! create_command_symlink; then
     if (( had_previous )) && [[ -f "$previous" ]]; then
-      cp -p "$previous" "$target"
+      local rollback_tmp=""
+      if rollback_tmp="$(mktemp "${bin_root}/.vm-init.rollback.XXXXXX")" \
+         && cp -p "$previous" "$rollback_tmp" \
+         && mv -f "$rollback_tmp" "$target"; then
+        :
+      else
+        [[ -z "$rollback_tmp" ]] || rm -f "$rollback_tmp"
+        err "Failed to restore previous binary after symlink error" || return 1
+      fi
     elif (( ! had_previous )); then
       rm -f "$target"
     fi

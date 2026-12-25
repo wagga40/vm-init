@@ -321,3 +321,215 @@ write_managed_meta
     assert_eq!(parsed.forge_url, base_url);
     assert_eq!(parsed.repo, "owner/repo");
 }
+
+#[test]
+fn install_sh_extracts_github_asset_url_ignoring_uploader_and_release_urls() {
+    let script = script_path();
+    let payload = b"private-github-binary-bytes".to_vec();
+
+    // Realistic GitHub API release JSON on a single line so the first asset shares
+    // the line with release-level "url" and "author.url", plus nested "uploader.url"
+    // appearing after the asset's own "url" and a decoy "assets" snippet inside "body".
+    let server = Server::http("127.0.0.1:0").expect("bind mock GitHub API server");
+    let addr = server.server_addr().to_ip().expect("tcp socket addr");
+    let base_url = format!("http://{addr}");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let release_json = format!(
+        r#"{{"url":"{base_url}/repos/owner/repo/releases/1","author":{{"login":"relbot","url":"{base_url}/users/relbot"}},"body":"decoy \"assets\":[{{\"name\":\"vm-init-linux-amd64\",\"url\":\"{base_url}/evil\"}}]","tag_name":"v2.0.0","assets":[{{"url":"{base_url}/repos/owner/repo/releases/assets/101","id":101,"name":"vm-init-linux-amd64","uploader":{{"login":"bot","id":7,"url":"{base_url}/users/bot"}},"browser_download_url":"{base_url}/owner/repo/releases/download/v2.0.0/vm-init-linux-amd64"}},{{"url":"{base_url}/repos/owner/repo/releases/assets/102","id":102,"name":"vm-init-linux-arm64","uploader":{{"login":"bot","id":7,"url":"{base_url}/users/bot"}},"browser_download_url":"{base_url}/owner/repo/releases/download/v2.0.0/vm-init-linux-arm64"}}]}}"#
+    );
+    let release_json_for_thread = release_json.clone();
+    let payload_for_thread = payload.clone();
+
+    let handle = thread::spawn(move || {
+        while !stop_flag.load(Ordering::Acquire) {
+            let Ok(Some(req)) = server.recv_timeout(std::time::Duration::from_millis(50)) else {
+                continue;
+            };
+            let path = req.url().to_string();
+            let has_bearer = req.headers().iter().any(|h| {
+                h.field.equiv("Authorization") && h.value.as_str() == "Bearer gh-secret-tok"
+            });
+            match path.as_str() {
+                "/owner/repo/releases/download/v2.0.0/vm-init-linux-amd64" => {
+                    let _ = req.respond(Response::empty(StatusCode(404)));
+                }
+                "/repos/owner/repo/releases/tags/v2.0.0" if has_bearer => {
+                    let ct =
+                        Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+                    let _ = req.respond(
+                        Response::from_string(release_json_for_thread.clone())
+                            .with_status_code(200)
+                            .with_header(ct),
+                    );
+                }
+                "/repos/owner/repo/releases/assets/101" => {
+                    let wants_octet = req.headers().iter().any(|h| {
+                        h.field.equiv("Accept") && h.value.as_str() == "application/octet-stream"
+                    });
+                    if has_bearer && wants_octet {
+                        let resp = Response::new(
+                            StatusCode(200),
+                            vec![],
+                            Cursor::new(payload_for_thread.clone()),
+                            Some(payload_for_thread.len()),
+                            None,
+                        );
+                        let _ = req.respond(resp);
+                    } else {
+                        let _ = req.respond(Response::empty(StatusCode(401)));
+                    }
+                }
+                "/users/bot" | "/users/relbot" | "/repos/owner/repo/releases/1" | "/evil" => {
+                    let _ = req.respond(Response::empty(StatusCode(500)));
+                }
+                _ => {
+                    let _ = req.respond(Response::empty(StatusCode(404)));
+                }
+            }
+        }
+    });
+
+    let tmp = tempdir().unwrap();
+    let dest = tmp.path().join("private-bin");
+    let json_file = tmp.path().join("release.json");
+    fs::write(&json_file, &release_json).unwrap();
+
+    let snippet = format!(
+        r#"
+json="$(cat "{json_file}")"
+test "$(extract_api_asset_url "$json" "vm-init-linux-amd64" 1)" = "{base_url}/repos/owner/repo/releases/assets/101"
+test "$(extract_api_asset_url "$json" "vm-init-linux-arm64" 1)" = "{base_url}/repos/owner/repo/releases/assets/102"
+test "$(extract_api_asset_url "$json" "vm-init-linux-amd64" 0)" = "{base_url}/owner/repo/releases/download/v2.0.0/vm-init-linux-amd64"
+test -z "$(extract_api_asset_url "$json" "missing-asset" 1)"
+
+test "$(_extract_api_asset_url_awk "$json" "vm-init-linux-amd64" "url")" = "{base_url}/repos/owner/repo/releases/assets/101"
+test "$(_extract_api_asset_url_awk "$json" "vm-init-linux-arm64" "url")" = "{base_url}/repos/owner/repo/releases/assets/102"
+test "$(_extract_api_asset_url_awk "$json" "vm-init-linux-amd64" "browser_download_url")" = "{base_url}/owner/repo/releases/download/v2.0.0/vm-init-linux-amd64"
+test -z "$(_extract_api_asset_url_awk "$json" "missing-asset" "url")"
+
+# Exercise download_release_file() private GitHub API fallback end-to-end.
+is_github_forge() {{ return 0; }}
+release_api_tag_url() {{ printf '%s/repos/%s/releases/tags/%s\n' "{base_url}" "$2" "$3"; }}
+GH_TOKEN="gh-secret-tok" download_release_file "{base_url}" "owner/repo" "v2.0.0" "vm-init-linux-amd64" "{dest}"
+"#,
+        json_file = json_file.display(),
+        dest = dest.display(),
+    );
+
+    let out = source_and_run(&script, &snippet, &[]);
+    stop.store(true, Ordering::Release);
+    handle.join().unwrap();
+
+    assert!(
+        out.status.success(),
+        "private GitHub API fallback failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(&dest).unwrap(), payload);
+}
+
+#[test]
+fn install_sh_stages_on_target_fs_and_rolls_back_atomically_on_symlink_failure() {
+    let script = script_path();
+    let content = fs::read_to_string(&script).expect("read install.sh");
+    assert!(content.contains(r#"mktemp "${bin_root}/.vm-init.stage.XXXXXX""#));
+    assert!(content.contains(r#"mktemp "${bin_root}/.vm-init.rollback.XXXXXX""#));
+    assert!(content.contains("chown 0:0"));
+    assert!(!content.contains(r#"mv -f "$staged" "$target""#));
+    assert!(!content.contains(r#"cp -p "$previous" "$target""#));
+
+    let tmp = tempdir().unwrap();
+    let prefix = tmp.path().join("opt-vm-init");
+    let stage_dir = tmp.path().join("other-fs-stage");
+    let bad_bin_dir = tmp.path().join("bin-dir-is-a-file");
+    let ok_bin_dir = tmp.path().join("usr-local-bin");
+    fs::create_dir_all(&stage_dir).unwrap();
+    fs::write(&bad_bin_dir, "blocking-file").unwrap();
+
+    let v1 = stage_dir.join("vm-init-1.0.0");
+    let v2 = stage_dir.join("vm-init-2.0.0");
+    fs::write(
+        &v1,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'vm-init 1.0.0'; fi\nexit 0\n",
+    )
+    .unwrap();
+    fs::write(
+        &v2,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'vm-init 2.0.0'; fi\nexit 0\n",
+    )
+    .unwrap();
+
+    // 1. Fresh install of v1.0.0 with symlink failure cleans up target and staging files.
+    let fresh_fail = source_and_run(
+        &script,
+        &format!(
+            r#"
+VM_INIT_PREFIX="{prefix}"
+VM_INIT_BIN_DIR="{bad_bin_dir}"
+VM_INIT_NO_SYMLINK="0"
+VM_INIT_FORGE_URL="https://github.com"
+VM_INIT_REPO="wagga40/vm-init"
+if install_binary_atomically "{v1}" "1.0.0" >/dev/null 2>&1; then
+  echo "expected symlink failure on fresh install" >&2
+  exit 1
+fi
+"#,
+            prefix = prefix.display(),
+            bad_bin_dir = bad_bin_dir.display(),
+            v1 = v1.display(),
+        ),
+        &[],
+    );
+    assert!(
+        fresh_fail.status.success(),
+        "fresh symlink-failure check failed: stderr={}",
+        String::from_utf8_lossy(&fresh_fail.stderr)
+    );
+    assert!(!prefix.join("bin/vm-init").exists());
+
+    // 2. Successful install of v1.0.0, then failing upgrade to v2.0.0 atomically restores v1.0.0.
+    let upgrade_rollback = source_and_run(
+        &script,
+        &format!(
+            r#"
+VM_INIT_PREFIX="{prefix}"
+VM_INIT_BIN_DIR="{ok_bin_dir}"
+VM_INIT_NO_SYMLINK="0"
+VM_INIT_FORGE_URL="https://github.com"
+VM_INIT_REPO="wagga40/vm-init"
+install_binary_atomically "{v1}" "1.0.0"
+test "$("{prefix}/bin/vm-init" --version)" = "vm-init 1.0.0"
+test -L "{ok_bin_dir}/vm-init"
+
+VM_INIT_BIN_DIR="{bad_bin_dir}"
+if install_binary_atomically "{v2}" "2.0.0" >/dev/null 2>&1; then
+  echo "expected symlink failure on upgrade" >&2
+  exit 1
+fi
+test "$("{prefix}/bin/vm-init" --version)" = "vm-init 1.0.0"
+test -f "{prefix}/.bin-previous"
+"#,
+            prefix = prefix.display(),
+            ok_bin_dir = ok_bin_dir.display(),
+            bad_bin_dir = bad_bin_dir.display(),
+            v1 = v1.display(),
+            v2 = v2.display(),
+        ),
+        &[],
+    );
+    assert!(
+        upgrade_rollback.status.success(),
+        "upgrade rollback check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&upgrade_rollback.stdout),
+        String::from_utf8_lossy(&upgrade_rollback.stderr)
+    );
+
+    // Ensure no leftover staging or rollback temp files remain in <prefix>/bin/.
+    let entries: Vec<String> = fs::read_dir(prefix.join("bin"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["vm-init".to_string()]);
+}
