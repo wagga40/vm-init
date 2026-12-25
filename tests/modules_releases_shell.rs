@@ -2211,3 +2211,197 @@ fn github_releases_removes_binary_and_deb_items_and_persists_partial_progress_on
     assert_eq!(state.get("github_release.somo"), None);
     assert!(!inv.github_releases.managed);
 }
+
+#[test]
+fn github_releases_propagates_dpkg_query_errors_requires_it_for_verify_and_skips_protected_deb() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_dir.join("state"));
+
+    let mut inv = Inventory::default();
+    inv.github_releases.managed = true;
+    inv.github_releases.items.insert(
+        "somo".to_string(),
+        ManagedReleaseItem {
+            kind: ReleaseInstallKind::Deb {
+                package: "somo".to_string(),
+            },
+            source: "custom:somo".to_string(),
+        },
+    );
+
+    let cfg_enabled_empty = load_and_validate("github_releases:\n  enabled: true\n").expect("cfg");
+    let cfg_off = load_and_validate("github_releases:\n  enabled: false\n").expect("cfg");
+
+    // 1. Missing dpkg-query fails verify() when an unprotected dropped Deb exists.
+    let sys_no_dpkg = FakeSystem::new(&[]);
+    {
+        let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_enabled_empty,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys_no_dpkg,
+            None,
+            &[],
+            ModuleFlags {
+                verify: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let err = GithubReleasesModule
+            .verify(&mut ctx)
+            .expect_err("verify must require dpkg-query for dropped deb");
+        assert!(err.to_string().contains("dpkg-query"));
+    }
+
+    // 2. dpkg-query runtime errors propagate in inspect, verify, inspect_remove, and verify_absent.
+    let sys_err = FakeSystem::new(&["dpkg-query"]).with_probe(|prog, _| {
+        if prog == "dpkg-query" {
+            return Err(RuntimeError::CommandFailed {
+                command: "dpkg-query".to_string(),
+                status: 127,
+                message: "dpkg-query spawn failed".to_string(),
+            });
+        }
+        ok_out("")
+    });
+    {
+        let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_enabled_empty,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys_err,
+            None,
+            &[],
+            ModuleFlags {
+                dry_run: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert!(GithubReleasesModule
+            .inspect(&mut ctx)
+            .expect_err("inspect must propagate dpkg-query error")
+            .to_string()
+            .contains("dpkg-query spawn failed"));
+        assert!(GithubReleasesModule
+            .verify(&mut ctx)
+            .expect_err("verify must propagate dpkg-query error")
+            .to_string()
+            .contains("dpkg-query spawn failed"));
+    }
+    {
+        let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys_err,
+            None,
+            &[],
+            ModuleFlags {
+                dry_run: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert!(GithubReleasesModule
+            .inspect_remove(&mut ctx)
+            .expect_err("inspect_remove must propagate dpkg-query error")
+            .to_string()
+            .contains("dpkg-query spawn failed"));
+        assert!(GithubReleasesModule
+            .verify_absent(&mut ctx)
+            .expect_err("verify_absent must propagate dpkg-query error")
+            .to_string()
+            .contains("dpkg-query spawn failed"));
+    }
+
+    // 3. Directly protected Deb package is skipped even without dpkg-query.
+    let cfg_protected_on = load_and_validate(
+        r#"
+apt:
+  enabled: true
+  packages:
+    extra: [somo]
+github_releases:
+  enabled: true
+"#,
+    )
+    .expect("cfg");
+    let cfg_protected_off = load_and_validate(
+        r#"
+apt:
+  enabled: true
+  packages:
+    extra: [somo]
+github_releases:
+  enabled: false
+"#,
+    )
+    .expect("cfg");
+    {
+        let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_protected_on,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys_no_dpkg,
+            None,
+            &[],
+            ModuleFlags {
+                verify: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        GithubReleasesModule
+            .inspect(&mut ctx)
+            .expect("inspect skips protected");
+        assert!(ctx.reconciler.rows().is_empty());
+        assert!(GithubReleasesModule
+            .verify(&mut ctx)
+            .expect("verify skips protected"));
+    }
+    {
+        let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_protected_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys_no_dpkg,
+            None,
+            &[],
+            ModuleFlags {
+                verify: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        GithubReleasesModule
+            .inspect_remove(&mut ctx)
+            .expect("inspect_remove skips protected");
+        assert!(ctx.reconciler.rows().is_empty());
+        assert!(GithubReleasesModule
+            .verify_absent(&mut ctx)
+            .expect("verify_absent skips protected"));
+    }
+}

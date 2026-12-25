@@ -2701,3 +2701,338 @@ github_tools:
     assert!(!act_path.exists());
     assert!(!inv.github_tools.managed);
 }
+
+#[test]
+fn apt_plan_and_plan_remove_propagate_dpkg_query_errors() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let apt_mod = module_by_id(ModuleId::Apt);
+
+    let sys = FakeSystem::new(&["dpkg-query"]).with_probe(|prog, _| {
+        if prog == "dpkg-query" {
+            return Err(RuntimeError::CommandFailed {
+                command: "dpkg-query".to_string(),
+                status: 127,
+                message: "dpkg-query spawn failed".to_string(),
+            });
+        }
+        ok_out("")
+    });
+
+    let mut inv = Inventory::default();
+    inv.apt.managed = true;
+    inv.apt.installed_packages = BTreeSet::from(["btop".to_string()]);
+    let cfg_on = load_and_validate("apt:\n  enabled: true\n  packages: {}\n").expect("cfg");
+    let cfg_off = load_and_validate("apt:\n  enabled: false\n").expect("cfg");
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+
+    {
+        let mut ctx = make_ctx(
+            &cfg_on,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                dry_run: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let err = apt_mod
+            .plan(&mut ctx)
+            .expect_err("apt plan must propagate dpkg-query error");
+        assert!(err.to_string().contains("dpkg-query spawn failed"));
+    }
+    {
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                dry_run: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let err = apt_mod
+            .plan_remove(&mut ctx)
+            .expect_err("apt plan_remove must propagate dpkg-query error");
+        assert!(err.to_string().contains("dpkg-query spawn failed"));
+    }
+}
+
+#[test]
+fn python_plan_remove_omits_opt_pipx_when_directory_absent() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let python_mod = module_by_id(ModuleId::Python);
+    let sys = FakeSystem::new(&[]);
+    let cfg_off = load_and_validate("python:\n  enabled: false\n").expect("cfg");
+    let mut inv = Inventory::default();
+    inv.python.managed = true;
+
+    for purge in [false, true] {
+        let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                dry_run: true,
+                purge,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let lines = python_mod.plan_remove(&mut ctx).expect("plan_remove");
+        assert_eq!(lines, vec!["No tracked pipx tools to remove".to_string()]);
+    }
+}
+
+#[test]
+fn yazi_and_github_tools_skip_protected_packages_and_preserve_repo_when_kept() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let yazi_mod = module_by_id(ModuleId::Yazi);
+    let gh_mod = module_by_id(ModuleId::GithubTools);
+
+    let yazi_list = tmp.path().join("etc/apt/sources.list.d/yazi.list");
+    let yazi_key = tmp.path().join("usr/share/keyrings/yazi-keyring.gpg");
+    let gh_list = tmp.path().join("etc/apt/sources.list.d/github-cli.list");
+    let gh_key = tmp
+        .path()
+        .join("usr/share/keyrings/githubcli-archive-keyring.gpg");
+    fs::create_dir_all(yazi_list.parent().expect("parent")).expect("mkdir list");
+    fs::create_dir_all(yazi_key.parent().expect("parent")).expect("mkdir key");
+    fs::write(
+        &yazi_list,
+        "deb https://yazi-rs.github.io/builds/ stable main\n",
+    )
+    .expect("yazi list");
+    fs::write(&yazi_key, b"FAKE-YAZI-KEY").expect("yazi key");
+    fs::write(
+        &gh_list,
+        "deb https://cli.github.com/packages stable main\n",
+    )
+    .expect("gh list");
+    fs::write(&gh_key, b"FAKE-GH-KEY").expect("gh key");
+
+    // Seed clean baselines matching the repo files so drift does not fire.
+    let mut seed_rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let yazi_key_hash = sha256_hex(b"FAKE-YAZI-KEY");
+    let gh_key_hash = sha256_hex(b"FAKE-GH-KEY");
+    let yazi_obs = format!(
+        r#"{{"key":"{yazi_key_hash}","source":"deb https://yazi-rs.github.io/builds/ stable main"}}"#
+    );
+    let gh_obs = format!(
+        r#"{{"key":"{gh_key_hash}","source":"deb https://cli.github.com/packages stable main"}}"#
+    );
+    seed_rec
+        .accept(
+            ModuleId::Yazi,
+            "yazi.repository",
+            None,
+            &yazi_obs,
+            &yazi_obs,
+            true,
+        )
+        .expect("seed yazi baseline");
+    seed_rec
+        .accept(
+            ModuleId::GithubTools,
+            "github_tools.repository",
+            None,
+            &gh_obs,
+            &gh_obs,
+            true,
+        )
+        .expect("seed gh baseline");
+
+    let mut inv = Inventory::default();
+    inv.yazi.managed = true;
+    inv.yazi.installed_package = true;
+    inv.yazi.repo_managed = true;
+    inv.github_tools.managed = true;
+    inv.github_tools.gh_managed = true;
+    inv.github_tools.gh_installed_package = true;
+
+    let sys_installed =
+        FakeSystem::new(&["apt-get", "dpkg-query", "gpg"]).with_probe(|prog, args| match prog {
+            "dpkg-query" => ok_out("install ok installed"),
+            "apt-get" if args.first() == Some(&"-s") => {
+                ok_out("Remv yazi [0.4.0]\nRemv gh [2.60.0]\n")
+            }
+            _ => ok_out(""),
+        });
+
+    // 1. Directly protected via enabled apt.packages: [yazi, gh].
+    let cfg_protected = load_and_validate(
+        r#"
+apt:
+  enabled: true
+  packages:
+    extra: [yazi, gh]
+yazi:
+  enabled: false
+github_tools:
+  enabled: false
+"#,
+    )
+    .expect("cfg");
+    {
+        let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_protected,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys_installed,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        yazi_mod
+            .inspect_remove(&mut ctx)
+            .expect("yazi inspect_remove");
+        gh_mod.inspect_remove(&mut ctx).expect("gh inspect_remove");
+        assert!(
+            ctx.reconciler.rows().is_empty(),
+            "protected yazi/gh should not emit pending or drifted rows: {:?}",
+            ctx.reconciler.rows()
+        );
+        assert!(yazi_mod
+            .verify_absent(&mut ctx)
+            .expect("yazi verify_absent"));
+        assert!(gh_mod.verify_absent(&mut ctx).expect("gh verify_absent"));
+        assert_eq!(
+            yazi_mod.remove(&mut ctx).expect("yazi remove"),
+            ModuleOutcome::Warned
+        );
+        assert_eq!(
+            gh_mod.remove(&mut ctx).expect("gh remove"),
+            ModuleOutcome::Warned
+        );
+    }
+    assert!(yazi_list.is_file());
+    assert!(yazi_key.is_file());
+    assert!(gh_list.is_file());
+    assert!(gh_key.is_file());
+    assert!(inv.yazi.installed_package && inv.yazi.repo_managed && inv.yazi.managed);
+    assert!(
+        inv.github_tools.gh_installed_package
+            && inv.github_tools.gh_managed
+            && inv.github_tools.managed
+    );
+    assert!(!sys_installed.recorded().iter().any(|c| c.kind == "run_apt"));
+
+    // Forward verify on github_tools with gh disabled but directly protected returns true.
+    let cfg_gh_forward = load_and_validate(
+        r#"
+apt:
+  enabled: true
+  packages:
+    extra: [gh]
+github_tools:
+  enabled: true
+  gh: false
+  act: false
+"#,
+    )
+    .expect("cfg");
+    {
+        let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_gh_forward,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys_installed,
+            &[],
+            ModuleFlags {
+                verify: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert!(gh_mod
+            .verify(&mut ctx)
+            .expect("gh forward verify skips protected"));
+    }
+
+    // 2. Cascade-blocked (not directly protected) also preserves both repos and inventory flags.
+    let cfg_cascade = load_and_validate(
+        r#"
+python:
+  enabled: true
+yazi:
+  enabled: false
+github_tools:
+  enabled: false
+"#,
+    )
+    .expect("cfg");
+    let sys_cascade =
+        FakeSystem::new(&["apt-get", "dpkg-query", "gpg"]).with_probe(|prog, args| match prog {
+            "dpkg-query" => ok_out("install ok installed"),
+            "apt-get" if args.first() == Some(&"-s") => {
+                let pkg = args.last().copied().unwrap_or("");
+                ok_out(&format!("Remv {pkg} [1.0]\nRemv pipx [1.4.3]\n"))
+            }
+            _ => ok_out(""),
+        });
+    {
+        let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_cascade,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys_cascade,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            yazi_mod.remove(&mut ctx).expect("yazi cascade remove"),
+            ModuleOutcome::Warned
+        );
+        assert_eq!(
+            gh_mod.remove(&mut ctx).expect("gh cascade remove"),
+            ModuleOutcome::Warned
+        );
+    }
+    assert!(yazi_list.is_file());
+    assert!(yazi_key.is_file());
+    assert!(gh_list.is_file());
+    assert!(gh_key.is_file());
+    assert!(inv.yazi.installed_package && inv.yazi.repo_managed && inv.yazi.managed);
+    assert!(
+        inv.github_tools.gh_installed_package
+            && inv.github_tools.gh_managed
+            && inv.github_tools.managed
+    );
+    assert!(!sys_cascade.recorded().iter().any(|c| c.kind == "run_apt"));
+}

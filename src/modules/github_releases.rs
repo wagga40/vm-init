@@ -12,8 +12,8 @@ use crate::events::LogLevel;
 use crate::forge::{sha256_file, ChecksumOutcome, ForgeClient};
 use crate::inventory::{ManagedReleaseItem, ReleaseInstallKind};
 use crate::modules::{
-    apt_is_installed, apt_remove_packages, protected_apt_packages, require_commands, Module,
-    ModuleCtx, ModuleError, ModuleOutcome,
+    apt_is_installed, apt_remove_packages, is_pkg_protected, protected_apt_packages,
+    require_commands, Module, ModuleCtx, ModuleError, ModuleOutcome,
 };
 use crate::reconcile::ResourceState;
 
@@ -41,8 +41,7 @@ impl Module for GithubReleasesModule {
 
     fn inspect(&self, ctx: &mut ModuleCtx<'_>) -> Result<()> {
         let desired = desired_release_keys(ctx.config);
-        inspect_dropped_items(ctx, &desired);
-        Ok(())
+        inspect_dropped_items(ctx, &desired)
     }
 
     fn plan(&self, ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
@@ -117,7 +116,11 @@ impl Module for GithubReleasesModule {
         }
 
         let desired = desired_release_keys(ctx.config);
-        let stale = stale_release_keys(ctx, &desired);
+        let protected = protected_apt_packages(ctx.config);
+        if has_unprotected_dropped_deb(ctx, &desired, &protected) {
+            require_commands(ctx, ModuleId::GithubReleases, &["dpkg-query"])?;
+        }
+        let stale = stale_release_keys(ctx, &desired, &protected)?;
         let mut ok = true;
 
         if !missing.is_empty() {
@@ -167,8 +170,7 @@ impl Module for GithubReleasesModule {
 
     fn inspect_remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<()> {
         let desired = BTreeSet::new();
-        inspect_dropped_items(ctx, &desired);
-        Ok(())
+        inspect_dropped_items(ctx, &desired)
     }
 
     fn plan_remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
@@ -196,17 +198,12 @@ impl Module for GithubReleasesModule {
     }
 
     fn verify_absent(&self, ctx: &mut ModuleCtx<'_>) -> Result<bool> {
-        let has_deb = ctx
-            .inventory
-            .github_releases
-            .items
-            .values()
-            .any(|item| matches!(item.kind, ReleaseInstallKind::Deb { .. }));
-        if has_deb {
+        let desired = BTreeSet::new();
+        let protected = protected_apt_packages(ctx.config);
+        if has_unprotected_dropped_deb(ctx, &desired, &protected) {
             require_commands(ctx, ModuleId::GithubReleases, &["dpkg-query"])?;
         }
-        let desired = BTreeSet::new();
-        let stale = stale_release_keys(ctx, &desired);
+        let stale = stale_release_keys(ctx, &desired, &protected)?;
         if !stale.is_empty() {
             ctx.emit_log(
                 Some(ModuleId::GithubReleases),
@@ -502,28 +499,76 @@ fn record_release_if_state_present(
     }
 }
 
-fn release_item_present(ctx: &ModuleCtx<'_>, item: &ManagedReleaseItem) -> bool {
-    match &item.kind {
-        ReleaseInstallKind::Binary { path } => fs::symlink_metadata(ctx.system_path(path)).is_ok(),
-        ReleaseInstallKind::Deb { package } => {
-            ctx.runner.is_installed("dpkg-query")
-                && apt_is_installed(ctx.runner, package).unwrap_or(false)
-        }
-    }
-}
-
-fn stale_release_keys(ctx: &ModuleCtx<'_>, desired: &BTreeSet<String>) -> Vec<String> {
+fn has_unprotected_dropped_deb(
+    ctx: &ModuleCtx<'_>,
+    desired: &BTreeSet<String>,
+    protected: &BTreeSet<String>,
+) -> bool {
     ctx.inventory
         .github_releases
         .items
         .iter()
-        .filter(|(key, item)| !desired.contains(*key) && release_item_present(ctx, item))
-        .map(|(key, _)| key.clone())
-        .collect()
+        .any(|(key, item)| {
+            !desired.contains(key)
+                && matches!(
+                    &item.kind,
+                    ReleaseInstallKind::Deb { package } if !is_pkg_protected(package, protected)
+                )
+        })
 }
 
-fn inspect_dropped_items(ctx: &mut ModuleCtx<'_>, desired: &BTreeSet<String>) {
-    for key in stale_release_keys(ctx, desired) {
+fn release_item_present(
+    ctx: &ModuleCtx<'_>,
+    item: &ManagedReleaseItem,
+    protected: &BTreeSet<String>,
+) -> Result<bool> {
+    match &item.kind {
+        ReleaseInstallKind::Binary { path } => {
+            Ok(fs::symlink_metadata(ctx.system_path(path)).is_ok())
+        }
+        ReleaseInstallKind::Deb { package } => {
+            if is_pkg_protected(package, protected) {
+                Ok(false)
+            } else {
+                apt_is_installed(ctx.runner, package)
+            }
+        }
+    }
+}
+
+fn stale_release_keys(
+    ctx: &ModuleCtx<'_>,
+    desired: &BTreeSet<String>,
+    protected: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    let mut stale = Vec::new();
+    for (key, item) in &ctx.inventory.github_releases.items {
+        if desired.contains(key) {
+            continue;
+        }
+        if release_item_present(ctx, item, protected)? {
+            stale.push(key.clone());
+        }
+    }
+    Ok(stale)
+}
+
+fn inspect_dropped_items(ctx: &mut ModuleCtx<'_>, desired: &BTreeSet<String>) -> Result<()> {
+    let protected = protected_apt_packages(ctx.config);
+    let has_dpkg_query = ctx.runner.is_installed("dpkg-query");
+    let mut pending = Vec::new();
+    for (key, item) in &ctx.inventory.github_releases.items {
+        if desired.contains(key) {
+            continue;
+        }
+        if matches!(item.kind, ReleaseInstallKind::Deb { .. }) && !has_dpkg_query {
+            continue;
+        }
+        if release_item_present(ctx, item, &protected)? {
+            pending.push(key.clone());
+        }
+    }
+    for key in pending {
         ctx.reconciler.report(
             ModuleId::GithubReleases,
             &format!("github_release.{key}"),
@@ -535,9 +580,11 @@ fn inspect_dropped_items(ctx: &mut ModuleCtx<'_>, desired: &BTreeSet<String>) {
             false,
         );
     }
+    Ok(())
 }
 
 fn dropped_plan_lines(ctx: &ModuleCtx<'_>, desired: &BTreeSet<String>) -> Vec<String> {
+    let protected = protected_apt_packages(ctx.config);
     let deb_verb = if ctx.flags.purge { "Purge" } else { "Remove" };
     let mut lines = Vec::new();
     for (key, item) in &ctx.inventory.github_releases.items {
@@ -549,7 +596,13 @@ fn dropped_plan_lines(ctx: &ModuleCtx<'_>, desired: &BTreeSet<String>) -> Vec<St
                 lines.push(format!("- Remove binary: {key} ({path})"));
             }
             ReleaseInstallKind::Deb { package } => {
-                lines.push(format!("- {deb_verb} package: {key} ({package})"));
+                if is_pkg_protected(package, &protected) {
+                    lines.push(format!(
+                        "Would keep protected package {package} (required by system or enabled module)"
+                    ));
+                } else {
+                    lines.push(format!("- {deb_verb} package: {key} ({package})"));
+                }
             }
         }
     }

@@ -9,8 +9,8 @@ use crate::events::LogLevel;
 use crate::forge::sha256_file;
 use crate::modules::{
     apt_install_with_report, apt_installed_version, apt_is_installed, apt_remove_packages,
-    ensure_apt_packages, protected_apt_packages, require_commands, Module, ModuleCtx, ModuleError,
-    ModuleOutcome,
+    ensure_apt_packages, is_pkg_protected, protected_apt_packages, require_commands, Module,
+    ModuleCtx, ModuleError, ModuleOutcome,
 };
 use crate::reconcile::repository::{
     remove_repository, RepositoryMode, RepositoryRemoveSpec, RepositorySpec,
@@ -318,15 +318,37 @@ fn act_rel_path(ctx: &ModuleCtx<'_>) -> String {
         .unwrap_or_else(|| format!("{ACT_BIN_DIR}/act"))
 }
 
+fn gh_is_protected(ctx: &ModuleCtx<'_>) -> bool {
+    if !ctx.inventory.github_tools.gh_installed_package {
+        return false;
+    }
+    let protected = protected_apt_packages(ctx.config);
+    is_pkg_protected("gh", &protected)
+}
+
 fn gh_remove_plan_lines(ctx: &ModuleCtx<'_>) -> Vec<String> {
     let mut lines = Vec::new();
+    let gh_protected = gh_is_protected(ctx);
     let verb = if ctx.flags.purge { "Purge" } else { "Remove" };
     if ctx.inventory.github_tools.gh_installed_package {
-        lines.push(format!("- {verb} package: gh"));
+        if gh_protected {
+            lines.push(
+                "Would keep protected package gh (required by system or enabled module)"
+                    .to_string(),
+            );
+        } else {
+            lines.push(format!("- {verb} package: gh"));
+        }
     }
-    lines.push(format!(
-        "- Remove APT repository: {GH_LIST_PATH} and {GH_KEYRING_PATH}"
-    ));
+    if gh_protected {
+        lines.push(format!(
+            "Would keep APT repository {GH_LIST_PATH} because package gh is protected"
+        ));
+    } else {
+        lines.push(format!(
+            "- Remove APT repository: {GH_LIST_PATH} and {GH_KEYRING_PATH}"
+        ));
+    }
     lines
 }
 
@@ -335,6 +357,9 @@ fn act_remove_plan_line(ctx: &ModuleCtx<'_>) -> String {
 }
 
 fn inspect_dropped_gh(ctx: &mut ModuleCtx<'_>) -> Result<()> {
+    if gh_is_protected(ctx) {
+        return Ok(());
+    }
     if ctx.inventory.github_tools.gh_installed_package
         && ctx.runner.is_installed("dpkg-query")
         && apt_is_installed(ctx.runner, "gh")?
@@ -373,6 +398,9 @@ fn inspect_dropped_act(ctx: &mut ModuleCtx<'_>) {
 }
 
 fn verify_dropped_gh_absent(ctx: &mut ModuleCtx<'_>, require_dpkg_query: bool) -> Result<bool> {
+    if gh_is_protected(ctx) {
+        return Ok(true);
+    }
     let mut ok = true;
     if ctx.inventory.github_tools.gh_installed_package {
         let check = if require_dpkg_query {
@@ -418,19 +446,29 @@ fn verify_dropped_act_absent(ctx: &ModuleCtx<'_>) -> bool {
 }
 
 fn remove_gh(ctx: &mut ModuleCtx<'_>) -> Result<bool> {
-    match gh_remove_repository(ctx, RepositoryMode::Inspect) {
-        Ok(_) => {}
-        Err(ReconcileError::Drift { .. }) => return Ok(true),
-        Err(err) => return Err(err.into()),
+    let protected = protected_apt_packages(ctx.config);
+    let gh_protected =
+        ctx.inventory.github_tools.gh_installed_package && is_pkg_protected("gh", &protected);
+    if !gh_protected {
+        match gh_remove_repository(ctx, RepositoryMode::Inspect) {
+            Ok(_) => {}
+            Err(ReconcileError::Drift { .. }) => return Ok(true),
+            Err(err) => return Err(err.into()),
+        }
     }
 
     if ctx.inventory.github_tools.gh_installed_package {
         require_commands(ctx, ModuleId::GithubTools, &["apt-get", "dpkg-query"])?;
-        let protected = protected_apt_packages(ctx.config);
         let report =
             apt_remove_packages(ctx, ModuleId::GithubTools, &["gh".to_string()], &protected)?;
         if report.protected_blocked.is_empty() && report.cascade_blocked.is_empty() {
             ctx.inventory.github_tools.gh_installed_package = false;
+        } else {
+            ctx.emit_warn(
+                ModuleId::GithubTools,
+                "Keeping gh APT repository because package gh was retained",
+            );
+            return Ok(false);
         }
     }
 
@@ -440,9 +478,7 @@ fn remove_gh(ctx: &mut ModuleCtx<'_>) -> Result<bool> {
         Err(err) => return Err(err.into()),
     }
 
-    if !ctx.inventory.github_tools.gh_installed_package {
-        ctx.inventory.github_tools.gh_managed = false;
-    }
+    ctx.inventory.github_tools.gh_managed = false;
     Ok(false)
 }
 

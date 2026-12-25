@@ -5,8 +5,9 @@ use anyhow::Result;
 use crate::config::{Config, ModuleId};
 use crate::events::LogLevel;
 use crate::modules::{
-    apt_installed_version, apt_is_installed, apt_remove_packages, plan_apt_packages,
-    protected_apt_packages, require_commands, Module, ModuleCtx, ModuleError, ModuleOutcome,
+    apt_installed_version, apt_is_installed, apt_remove_packages, is_pkg_protected,
+    plan_apt_packages, protected_apt_packages, require_commands, Module, ModuleCtx, ModuleError,
+    ModuleOutcome,
 };
 use crate::reconcile::ResourceState;
 use crate::runtime::apt::{apt_available, apt_candidates};
@@ -52,7 +53,7 @@ impl Module for AptModule {
             let refs: Vec<&str> = packages.iter().map(String::as_str).collect();
             lines.extend(plan_apt_packages(ctx, &refs)?);
         }
-        lines.extend(dropped_plan_lines(ctx, &configured));
+        lines.extend(dropped_plan_lines(ctx, &configured)?);
         Ok(lines)
     }
 
@@ -338,7 +339,7 @@ impl Module for AptModule {
 
     fn plan_remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
         let configured = BTreeSet::new();
-        let mut lines = dropped_plan_lines(ctx, &configured);
+        let mut lines = dropped_plan_lines(ctx, &configured)?;
         if ctx.inventory.apt.legacy_untracked {
             lines.push(
                 "Warning: pre-inventory APT packages were not tracked and must be removed manually if desired"
@@ -404,13 +405,6 @@ impl Module for AptModule {
     }
 }
 
-fn is_pkg_protected(pkg: &str, protected: &BTreeSet<String>) -> bool {
-    protected.contains(pkg)
-        || pkg
-            .split_once(':')
-            .is_some_and(|(base, _)| protected.contains(base))
-}
-
 fn dropped_packages(ctx: &ModuleCtx<'_>, configured: &BTreeSet<String>) -> Vec<String> {
     ctx.inventory
         .apt
@@ -456,10 +450,10 @@ fn inspect_dropped_packages(ctx: &mut ModuleCtx<'_>, configured: &BTreeSet<Strin
     Ok(())
 }
 
-fn dropped_plan_lines(ctx: &ModuleCtx<'_>, configured: &BTreeSet<String>) -> Vec<String> {
+fn dropped_plan_lines(ctx: &ModuleCtx<'_>, configured: &BTreeSet<String>) -> Result<Vec<String>> {
     let dropped = dropped_packages(ctx, configured);
     if dropped.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let protected = protected_apt_packages(ctx.config);
     let has_dpkg_query = ctx.runner.is_installed("dpkg-query");
@@ -467,7 +461,7 @@ fn dropped_plan_lines(ctx: &ModuleCtx<'_>, configured: &BTreeSet<String>) -> Vec
     let mut lines = Vec::new();
     for pkg in dropped {
         let installed = if has_dpkg_query {
-            apt_is_installed(ctx.runner, &pkg).unwrap_or(false)
+            apt_is_installed(ctx.runner, &pkg)?
         } else {
             true
         };
@@ -482,7 +476,7 @@ fn dropped_plan_lines(ctx: &ModuleCtx<'_>, configured: &BTreeSet<String>) -> Vec
             lines.push(format!("- {verb} package: {pkg}"));
         }
     }
-    lines
+    Ok(lines)
 }
 
 fn remove_tracked_packages(

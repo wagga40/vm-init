@@ -217,7 +217,9 @@ impl Module for PythonModule {
         let configured = BTreeSet::new();
         let mut lines = dropped_plan_lines(ctx, &configured);
         let pipx_dir = ctx.system_path(PIPX_HOME);
-        if ctx.flags.purge || opt_pipx_venvs_empty(&pipx_dir) {
+        if fs::symlink_metadata(&pipx_dir).is_ok()
+            && (ctx.flags.purge || opt_pipx_venvs_empty(&pipx_dir))
+        {
             lines.push(format!("- Remove {PIPX_HOME}"));
         }
         if lines.is_empty() {

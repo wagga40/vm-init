@@ -1074,7 +1074,7 @@ pub fn parse_apt_simulated_removals(stdout: &str) -> Vec<String> {
     out
 }
 
-fn is_pkg_protected(pkg: &str, protected: &BTreeSet<String>) -> bool {
+pub(crate) fn is_pkg_protected(pkg: &str, protected: &BTreeSet<String>) -> bool {
     protected.contains(pkg)
         || pkg
             .split_once(':')

@@ -6,8 +6,8 @@ use crate::config::ModuleId;
 use crate::events::LogLevel;
 use crate::modules::{
     apt_install_with_report, apt_installed_version, apt_is_installed, apt_remove_packages,
-    ensure_apt_packages, plan_apt_packages, protected_apt_packages, require_commands, Module,
-    ModuleCtx, ModuleOutcome,
+    ensure_apt_packages, is_pkg_protected, plan_apt_packages, protected_apt_packages,
+    require_commands, Module, ModuleCtx, ModuleOutcome,
 };
 use crate::reconcile::repository::{
     remove_repository, RepositoryMode, RepositoryRemoveSpec, RepositorySpec,
@@ -103,7 +103,11 @@ impl Module for YaziModule {
     }
 
     fn inspect_remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<()> {
+        let protected = protected_apt_packages(ctx.config);
+        let yazi_protected =
+            ctx.inventory.yazi.installed_package && is_pkg_protected("yazi", &protected);
         if ctx.inventory.yazi.installed_package
+            && !yazi_protected
             && ctx.runner.is_installed("dpkg-query")
             && apt_is_installed(ctx.runner, "yazi")?
         {
@@ -118,7 +122,7 @@ impl Module for YaziModule {
                 false,
             );
         }
-        if ctx.inventory.yazi.repo_managed {
+        if ctx.inventory.yazi.repo_managed && !yazi_protected {
             match yazi_remove_repository(ctx, RepositoryMode::Inspect) {
                 Ok(_) | Err(ReconcileError::Drift { .. }) => {}
                 Err(err) => return Err(err.into()),
@@ -129,14 +133,30 @@ impl Module for YaziModule {
 
     fn plan_remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
         let mut lines = Vec::new();
+        let protected = protected_apt_packages(ctx.config);
+        let yazi_protected =
+            ctx.inventory.yazi.installed_package && is_pkg_protected("yazi", &protected);
         let verb = if ctx.flags.purge { "Purge" } else { "Remove" };
         if ctx.inventory.yazi.installed_package {
-            lines.push(format!("- {verb} package: yazi"));
+            if yazi_protected {
+                lines.push(
+                    "Would keep protected package yazi (required by system or enabled module)"
+                        .to_string(),
+                );
+            } else {
+                lines.push(format!("- {verb} package: yazi"));
+            }
         }
         if ctx.inventory.yazi.repo_managed {
-            lines.push(format!(
-                "- Remove APT repository: {YAZI_LIST_PATH} and {YAZI_KEYRING_PATH}"
-            ));
+            if yazi_protected {
+                lines.push(format!(
+                    "Would keep APT repository {YAZI_LIST_PATH} because package yazi is protected"
+                ));
+            } else {
+                lines.push(format!(
+                    "- Remove APT repository: {YAZI_LIST_PATH} and {YAZI_KEYRING_PATH}"
+                ));
+            }
         }
         if lines.is_empty() {
             lines.push("Nothing to remove for yazi".to_string());
@@ -146,7 +166,11 @@ impl Module for YaziModule {
 
     fn remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome> {
         let note_start = ctx.notes.len();
-        if ctx.inventory.yazi.repo_managed {
+        let protected = protected_apt_packages(ctx.config);
+        let yazi_protected =
+            ctx.inventory.yazi.installed_package && is_pkg_protected("yazi", &protected);
+
+        if ctx.inventory.yazi.repo_managed && !yazi_protected {
             match yazi_remove_repository(ctx, RepositoryMode::Inspect) {
                 Ok(_) => {}
                 Err(ReconcileError::Drift { .. }) => return Ok(ModuleOutcome::Drift),
@@ -156,7 +180,6 @@ impl Module for YaziModule {
 
         if ctx.inventory.yazi.installed_package {
             require_commands(ctx, ModuleId::Yazi, &["apt-get", "dpkg-query"])?;
-            let protected = protected_apt_packages(ctx.config);
             let report =
                 apt_remove_packages(ctx, ModuleId::Yazi, &["yazi".to_string()], &protected)?;
             if report.protected_blocked.is_empty() && report.cascade_blocked.is_empty() {
@@ -165,10 +188,17 @@ impl Module for YaziModule {
         }
 
         if ctx.inventory.yazi.repo_managed {
-            match yazi_remove_repository(ctx, RepositoryMode::Apply) {
-                Ok(_) => ctx.inventory.yazi.repo_managed = false,
-                Err(ReconcileError::Drift { .. }) => return Ok(ModuleOutcome::Drift),
-                Err(err) => return Err(err.into()),
+            if ctx.inventory.yazi.installed_package {
+                ctx.emit_warn(
+                    ModuleId::Yazi,
+                    "Keeping yazi APT repository because package yazi was retained",
+                );
+            } else {
+                match yazi_remove_repository(ctx, RepositoryMode::Apply) {
+                    Ok(_) => ctx.inventory.yazi.repo_managed = false,
+                    Err(ReconcileError::Drift { .. }) => return Ok(ModuleOutcome::Drift),
+                    Err(err) => return Err(err.into()),
+                }
             }
         }
 
@@ -179,7 +209,10 @@ impl Module for YaziModule {
 
     fn verify_absent(&self, ctx: &mut ModuleCtx<'_>) -> Result<bool> {
         let mut ok = true;
-        if ctx.inventory.yazi.installed_package {
+        let protected = protected_apt_packages(ctx.config);
+        let yazi_protected =
+            ctx.inventory.yazi.installed_package && is_pkg_protected("yazi", &protected);
+        if ctx.inventory.yazi.installed_package && !yazi_protected {
             require_commands(ctx, ModuleId::Yazi, &["dpkg-query"])?;
             if apt_is_installed(ctx.runner, "yazi")? {
                 ctx.emit_log(
@@ -191,6 +224,7 @@ impl Module for YaziModule {
             }
         }
         if ctx.inventory.yazi.repo_managed
+            && !yazi_protected
             && (fs::symlink_metadata(ctx.system_path(YAZI_LIST_PATH)).is_ok()
                 || fs::symlink_metadata(ctx.system_path(YAZI_KEYRING_PATH)).is_ok())
         {
