@@ -5,11 +5,11 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::Frame;
 
 use crate::cli::VERSION;
-use crate::events::NoteKind;
-use crate::tui::state::{AppState, FinishOutcome, ModuleVisualStatus, RunPhase, TuiMode};
+use crate::tui::state::{AppState, FinishOutcome, RunPhase, TuiMode};
 use crate::tui::theme::Theme;
 use crate::tui::widgets::{
-    fill_rect_bg, finish_bar_spans, format_mm_ss, outcome_color, shimmer_bar_spans, truncate_right,
+    classify_finish_attention, fill_rect_bg, finish_bar_spans, format_mm_ss, outcome_color,
+    shimmer_bar_spans, truncate_right, FinishAttentionKind,
 };
 
 pub fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
@@ -200,23 +200,11 @@ fn status_pill(state: &AppState, theme: &Theme) -> (String, Color) {
     if state.is_finished() {
         return match state.finish_outcome() {
             FinishOutcome::Failed => (" ✘ FAILED ".to_string(), theme.err),
-            FinishOutcome::Attention => {
-                if unacked_drifts > 0 {
-                    (format!(" ▲ DONE · {unacked_drifts} DRIFT "), theme.warn)
-                } else {
-                    let has_action = state.firewall_countdown.is_some()
-                        || state
-                            .modules
-                            .iter()
-                            .any(|m| m.status == ModuleVisualStatus::NeedsAction)
-                        || state.notes.iter().any(|n| n.kind == NoteKind::Action);
-                    if has_action {
-                        (" ▲ DONE · ACTION ".to_string(), theme.warn)
-                    } else {
-                        (" ▲ DONE · WARN ".to_string(), theme.warn)
-                    }
-                }
-            }
+            FinishOutcome::Attention => match classify_finish_attention(state) {
+                FinishAttentionKind::Drift(n) => (format!(" ▲ DONE · {n} DRIFT "), theme.warn),
+                FinishAttentionKind::Action => (" ▲ DONE · ACTION ".to_string(), theme.warn),
+                FinishAttentionKind::Warn => (" ▲ DONE · WARN ".to_string(), theme.warn),
+            },
             FinishOutcome::Success => {
                 if state.mode == TuiMode::Plan {
                     (" ✔ PLAN DONE ".to_string(), theme.ok)

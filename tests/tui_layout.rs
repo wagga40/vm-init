@@ -2410,7 +2410,6 @@ fn finished_state_renders_banner_header_pill_run_log_and_pinned_quit_across_outc
             let (s_sweep, buf_sweep) = render_with_buffer(&sweep_state, &test_theme, w, h);
             assert_eq!(buf_sweep.area.width, w);
             assert_eq!(buf_sweep.area.height, h);
-            assert!(!s_sweep.is_empty());
 
             let mut settled_state = make_finished_clean_state(TuiMode::Apply);
             settled_state.tick(Duration::from_millis(1600));
@@ -2418,7 +2417,45 @@ fn finished_state_renders_banner_header_pill_run_log_and_pinned_quit_across_outc
             let (s_settled, buf_settled) = render_with_buffer(&settled_state, &test_theme, w, h);
             assert_eq!(buf_settled.area.width, w);
             assert_eq!(buf_settled.area.height, h);
-            assert!(!s_settled.is_empty());
+
+            if test_theme.is_no_color {
+                for y in 0..h {
+                    for x in 0..w {
+                        assert_eq!(
+                            buf_sweep[(x, y)].fg,
+                            Color::Reset,
+                            "NoColor sweep cell ({x},{y}) fg must be Reset"
+                        );
+                        assert_eq!(
+                            buf_sweep[(x, y)].bg,
+                            Color::Reset,
+                            "NoColor sweep cell ({x},{y}) bg must be Reset"
+                        );
+                        assert_eq!(
+                            buf_settled[(x, y)].fg,
+                            Color::Reset,
+                            "NoColor settled cell ({x},{y}) fg must be Reset"
+                        );
+                        assert_eq!(
+                            buf_settled[(x, y)].bg,
+                            Color::Reset,
+                            "NoColor settled cell ({x},{y}) bg must be Reset"
+                        );
+                    }
+                }
+            }
+            if (w, h) == (40, 12) {
+                assert!(
+                    s_settled.contains("APPLY DONE") && s_settled.contains("q Quit"),
+                    "40x12 settled Inspector must show 1-row Finish Banner:\n{s_settled}"
+                );
+            }
+            assert_ne!(
+                buf_sweep, buf_settled,
+                "{:?} {w}x{h} sweep (t=0.4) must differ visibly from settled buffer",
+                test_theme.id
+            );
+            assert!(!s_sweep.is_empty() && !s_settled.is_empty());
         }
     }
 }
@@ -2482,5 +2519,212 @@ fn inspector_scroll_clamps_to_exact_rendered_height() {
         "PageDown must clamp inspector_scroll ({}) <= max_scroll ({})",
         state.inspector_scroll,
         state.last_inspector_max_scroll.get()
+    );
+}
+
+#[test]
+fn finish_bar_spans_and_glyph_animate_deterministically_across_themes() {
+    use ratatui::style::Modifier;
+    use vm_init::tui::widgets::{finish_bar_spans, finish_glyph};
+
+    // finish_glyph: spinner frames for p < 0.20, settled outcome glyph afterward.
+    assert_eq!(finish_glyph(FinishOutcome::Success, Some(0.0), 0), "⠹");
+    assert_eq!(finish_glyph(FinishOutcome::Success, Some(0.10), 0), "⠼");
+    assert_eq!(finish_glyph(FinishOutcome::Success, Some(0.18), 0), "⠦");
+    assert_eq!(finish_glyph(FinishOutcome::Success, Some(0.20), 0), "✔");
+    assert_eq!(finish_glyph(FinishOutcome::Attention, Some(0.20), 0), "▲");
+    assert_eq!(finish_glyph(FinishOutcome::Failed, Some(0.20), 0), "✘");
+    assert_eq!(finish_glyph(FinishOutcome::Success, None, 0), "✔");
+    assert_eq!(finish_glyph(FinishOutcome::Attention, None, 0), "▲");
+    assert_eq!(finish_glyph(FinishOutcome::Failed, None, 0), "✘");
+
+    // finish_bar_spans (truecolor): wave progresses left-to-right from p=0.2 to p=0.6.
+    let tc = Theme::midnight_cobalt();
+    let p_early = finish_bar_spans(20, 100, tc.ok, Some(0.2), &tc);
+    let p_late = finish_bar_spans(20, 100, tc.ok, Some(0.6), &tc);
+    let settled_none = finish_bar_spans(20, 100, tc.ok, None, &tc);
+    let settled_done = finish_bar_spans(20, 100, tc.ok, Some(0.80), &tc);
+
+    let peak_idx = |spans: &[ratatui::text::Span<'static>]| -> usize {
+        spans
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, s)| match s.style.fg {
+                Some(Color::Rgb(r, g, b)) => u16::from(r) + u16::from(g) + u16::from(b),
+                _ => 0,
+            })
+            .map(|(i, _)| i)
+            .expect("non-empty spans")
+    };
+    let early_peak = peak_idx(&p_early);
+    let late_peak = peak_idx(&p_late);
+    assert!(
+        late_peak > early_peak,
+        "wave peak must move right from p=0.2 ({early_peak}) to p=0.6 ({late_peak})"
+    );
+    assert_ne!(p_early[early_peak].style.fg, Some(tc.ok));
+    assert!(settled_none
+        .iter()
+        .all(|s| s.content == "█" && s.style.fg == Some(tc.ok)));
+    assert_eq!(settled_none, settled_done);
+
+    // Partial fill leaves unfilled tail cells as `░` with border fg.
+    let partial = finish_bar_spans(20, 50, tc.err, None, &tc);
+    assert!(partial[..10]
+        .iter()
+        .all(|s| s.content == "█" && s.style.fg == Some(tc.err)));
+    assert!(partial[10..]
+        .iter()
+        .all(|s| s.content == "░" && s.style.fg == Some(tc.border)));
+
+    // Ansi16: wave cells use Color::White + BOLD; settled cells use outcome_color.
+    let ansi = Theme::ansi16();
+    let ansi_sweep = finish_bar_spans(20, 100, ansi.ok, Some(0.4), &ansi);
+    assert!(ansi_sweep.iter().any(|s| {
+        s.content == "█"
+            && s.style.fg == Some(Color::White)
+            && s.style.add_modifier.contains(Modifier::BOLD)
+    }));
+    let ansi_settled = finish_bar_spans(20, 100, ansi.ok, None, &ansi);
+    assert!(ansi_settled
+        .iter()
+        .all(|s| s.content == "█" && s.style.fg == Some(ansi.ok)));
+
+    // NoColor: wave cells use ▓ + REVERSED; settled cells use █ + BOLD; unfilled use ░ + DIM.
+    let nc = Theme::no_color();
+    let nc_sweep = finish_bar_spans(20, 50, nc.ok, Some(0.4), &nc);
+    assert!(nc_sweep[..10]
+        .iter()
+        .any(|s| s.content == "▓" && s.style.add_modifier.contains(Modifier::REVERSED)));
+    assert!(nc_sweep[10..]
+        .iter()
+        .all(|s| s.content == "░" && s.style.add_modifier.contains(Modifier::DIM)));
+    let nc_settled = finish_bar_spans(20, 50, nc.ok, Some(0.85), &nc);
+    assert!(nc_settled[..10]
+        .iter()
+        .all(|s| s.content == "█" && s.style.add_modifier.contains(Modifier::BOLD)));
+    assert!(nc_settled[10..]
+        .iter()
+        .all(|s| s.content == "░" && s.style.add_modifier.contains(Modifier::DIM)));
+}
+
+#[test]
+fn wrap_line_exact_and_layout_chip_lines_preserve_bounds_styles_and_hit_rects() {
+    use ratatui::style::Style;
+    use ratatui::text::{Line, Span};
+    use vm_init::tui::widgets::{layout_chip_lines, wrap_line_exact, ChipSpec};
+
+    // wrap_line_exact: hard newlines preserve empty middle line.
+    let hard = wrap_line_exact(Line::from(Span::raw("a\n\nb")), 10);
+    let hard_texts: Vec<String> = hard.iter().map(ToString::to_string).collect();
+    assert_eq!(hard_texts, vec!["a", "", "b"]);
+
+    // wrap_line_exact: overlong single word splits character-by-character within width.
+    let long = wrap_line_exact(Line::from(Span::raw("abcdefghijkl")), 5);
+    let long_texts: Vec<String> = long.iter().map(ToString::to_string).collect();
+    assert_eq!(long_texts, vec!["abcde", "fghij", "kl"]);
+    assert!(long_texts.iter().all(|l| l.chars().count() <= 5));
+
+    // wrap_line_exact: multi-span word wrap preserves per-span styles.
+    let s1 = Style::default().fg(Color::Green);
+    let s2 = Style::default().fg(Color::Yellow);
+    let styled = wrap_line_exact(
+        Line::from(vec![Span::styled("alpha ", s1), Span::styled("beta", s2)]),
+        6,
+    );
+    assert_eq!(styled.len(), 2);
+    assert_eq!(styled[0].spans[0].content.as_ref(), "alpha");
+    assert_eq!(styled[0].spans[0].style, s1);
+    assert_eq!(styled[1].spans[0].content.as_ref(), "beta");
+    assert_eq!(styled[1].spans[0].style, s2);
+    assert!(styled.iter().all(|l| l.to_string().chars().count() <= 6));
+
+    // layout_chip_lines: wraps whole chips, respects gap_after, chunks oversized chips, emits exact Rects.
+    let (chip_lines, hits) = layout_chip_lines(
+        Some(("P: ".to_string(), s1)),
+        vec![
+            ChipSpec {
+                label: "[one]".to_string(),
+                style: s1,
+                gap_after: 2,
+                hit: Some(HitTarget::ToggleAccount("one".to_string())),
+            },
+            ChipSpec {
+                label: "[two]".to_string(),
+                style: s2,
+                gap_after: 1,
+                hit: Some(HitTarget::ToggleAccount("two".to_string())),
+            },
+            ChipSpec {
+                label: "OVERLONGCHIP".to_string(),
+                style: s1,
+                gap_after: 0,
+                hit: Some(HitTarget::TriggerKey(KeyAction::Quit)),
+            },
+        ],
+        10,
+        5,
+        2,
+    );
+    let rendered: Vec<String> = chip_lines.iter().map(ToString::to_string).collect();
+    assert_eq!(rendered, vec!["P: [one]", "[two]", "OVERLONGCH", "IP"]);
+    assert!(rendered.iter().all(|l| l.chars().count() <= 10));
+    assert_eq!(
+        hits,
+        vec![
+            (
+                Rect::new(5, 5, 5, 1),
+                HitTarget::ToggleAccount("one".to_string())
+            ),
+            (
+                Rect::new(2, 6, 5, 1),
+                HitTarget::ToggleAccount("two".to_string())
+            ),
+            (
+                Rect::new(2, 7, 10, 1),
+                HitTarget::TriggerKey(KeyAction::Quit)
+            ),
+            (
+                Rect::new(2, 8, 2, 1),
+                HitTarget::TriggerKey(KeyAction::Quit)
+            ),
+        ]
+    );
+
+    // Same-line gap_after shifts the following chip's Rect.x by gap_after columns.
+    let (gap_lines, gap_hits) = layout_chip_lines(
+        None,
+        vec![
+            ChipSpec {
+                label: "[a]".to_string(),
+                style: s1,
+                gap_after: 2,
+                hit: Some(HitTarget::ToggleAccount("a".to_string())),
+            },
+            ChipSpec {
+                label: "[b]".to_string(),
+                style: s2,
+                gap_after: 0,
+                hit: Some(HitTarget::ToggleAccount("b".to_string())),
+            },
+        ],
+        10,
+        3,
+        1,
+    );
+    assert_eq!(gap_lines.len(), 1);
+    assert_eq!(gap_lines[0].to_string(), "[a]  [b]");
+    assert_eq!(
+        gap_hits,
+        vec![
+            (
+                Rect::new(1, 3, 3, 1),
+                HitTarget::ToggleAccount("a".to_string())
+            ),
+            (
+                Rect::new(6, 3, 3, 1),
+                HitTarget::ToggleAccount("b".to_string())
+            ),
+        ]
     );
 }

@@ -17,9 +17,9 @@ use crate::tui::state::{
 };
 use crate::tui::theme::Theme;
 use crate::tui::widgets::{
-    braille_spinner, fill_rect_bg, finish_bar_spans, finish_glyph, format_mm_ss,
-    format_rate_and_eta, format_short_elapsed, layout_chip_lines, outcome_color, shimmer_bar_spans,
-    truncate_right, wrap_line_exact, ChipSpec,
+    braille_spinner, classify_finish_attention, fill_rect_bg, finish_bar_spans, finish_glyph,
+    format_mm_ss, format_rate_and_eta, format_short_elapsed, layout_chip_lines, outcome_color,
+    shimmer_bar_spans, truncate_right, wrap_line_exact, ChipSpec, FinishAttentionKind,
 };
 
 pub fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
@@ -274,23 +274,11 @@ fn render_finish_banner(
 
     let status_word = match outcome {
         FinishOutcome::Failed => "FAILED",
-        FinishOutcome::Attention => {
-            if state.unacknowledged_drift_count() > 0 {
-                "COMPLETE (DRIFT)"
-            } else {
-                let has_action = state.firewall_countdown.is_some()
-                    || state
-                        .modules
-                        .iter()
-                        .any(|m| m.status == ModuleVisualStatus::NeedsAction)
-                    || state.notes.iter().any(|n| n.kind == NoteKind::Action);
-                if has_action {
-                    "COMPLETE (ACTION)"
-                } else {
-                    "COMPLETE (WARNINGS)"
-                }
-            }
-        }
+        FinishOutcome::Attention => match classify_finish_attention(state) {
+            FinishAttentionKind::Drift(_) => "COMPLETE (DRIFT)",
+            FinishAttentionKind::Action => "COMPLETE (ACTION)",
+            FinishAttentionKind::Warn => "COMPLETE (WARNINGS)",
+        },
         FinishOutcome::Success => "COMPLETE",
     };
 

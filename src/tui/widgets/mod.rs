@@ -11,8 +11,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::Frame;
 
+use crate::events::NoteKind;
 use crate::tui::hit_map::HitTarget;
-use crate::tui::state::FinishOutcome;
+use crate::tui::state::{AppState, FinishOutcome, ModuleVisualStatus};
 use crate::tui::theme::{Theme, ThemeId};
 
 const BRAILLE_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -176,6 +177,33 @@ pub fn shimmer_bar_spans(
         }
     }
     spans
+}
+
+/// Sub-classification of [`FinishOutcome::Attention`] shared across header and banner widgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishAttentionKind {
+    Drift(usize),
+    Action,
+    Warn,
+}
+
+/// Classify why a finished run requires attention so header pill and banner stay in sync.
+pub fn classify_finish_attention(state: &AppState) -> FinishAttentionKind {
+    let unacked_drifts = state.unacknowledged_drift_count();
+    if unacked_drifts > 0 {
+        return FinishAttentionKind::Drift(unacked_drifts);
+    }
+    let has_action = state.firewall_countdown.is_some()
+        || state
+            .modules
+            .iter()
+            .any(|m| m.status == ModuleVisualStatus::NeedsAction)
+        || state.notes.iter().any(|n| n.kind == NoteKind::Action);
+    if has_action {
+        FinishAttentionKind::Action
+    } else {
+        FinishAttentionKind::Warn
+    }
 }
 
 /// Return the semantic theme color for a finished run outcome.
