@@ -2,10 +2,11 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Local;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
 
 use crate::config::accounts::TargetAccount;
 use crate::config::{Config, ModuleId};
@@ -16,12 +17,13 @@ use crate::orchestrator::{RunMode, RunSummary};
 use crate::output::strip_ansi;
 use crate::reconcile::report::ModuleStatus;
 use crate::runtime::Redactor;
-use crate::tui::hit_map::HitMap;
+use crate::tui::hit_map::{HitMap, HitTarget, KeyAction};
 
 const MAX_ACTIVITY_ENTRIES: usize = 5000;
 const PROMPT_WARNING_WINDOW: Duration = Duration::from_secs(60);
 pub const FINISH_ANIM_DURATION: Duration = Duration::from_millis(1500);
 pub const SETUP_PLAN_ANIM_DURATION: Duration = Duration::from_millis(1000);
+pub const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiMode {
@@ -265,6 +267,7 @@ pub struct AppState {
     pub last_inspector_max_scroll: Cell<u16>,
     pub mouse_enabled: bool,
     pub hit_map: RefCell<HitMap>,
+    last_module_click: Option<(Instant, usize)>,
 
     pub active_module: Option<ModuleId>,
     pub active_only_override: Option<Vec<ModuleId>>,
@@ -403,6 +406,7 @@ impl AppState {
             last_inspector_max_scroll: Cell::new(u16::MAX),
             mouse_enabled: true,
             hit_map: RefCell::new(HitMap::default()),
+            last_module_click: None,
             active_module: None,
             active_only_override: None,
             partial_run_base_tally: None,
@@ -962,6 +966,48 @@ impl AppState {
         self.selected_users = presets[self.account_cycle_index].clone();
         self.config.users = self.selected_users.clone();
         self.config_dirty = true;
+    }
+
+    /// Toggle a specific target account during Setup, preserving `available_accounts`
+    /// order and refusing to deselect the last remaining account.
+    pub fn toggle_account_direct(&mut self, name: &str) -> bool {
+        if !self.is_setup_editable() {
+            return false;
+        }
+        if self.selected_users.iter().any(|u| u == name) {
+            if self.selected_users.len() <= 1 {
+                self.set_banner(
+                    BannerTone::Info,
+                    "At least one target account must stay selected",
+                );
+                return false;
+            }
+            self.selected_users.retain(|u| u != name);
+        } else {
+            if !self.available_accounts.is_empty()
+                && !self.available_accounts.iter().any(|a| a.name == name)
+            {
+                return false;
+            }
+            let mut next: Vec<String> = self
+                .available_accounts
+                .iter()
+                .filter(|a| a.name == name || self.selected_users.iter().any(|u| u == &a.name))
+                .map(|a| a.name.clone())
+                .collect();
+            for existing in &self.selected_users {
+                if !next.iter().any(|u| u == existing) {
+                    next.push(existing.clone());
+                }
+            }
+            if !next.iter().any(|u| u == name) {
+                next.push(name.to_string());
+            }
+            self.selected_users = next;
+        }
+        self.config.users = self.selected_users.clone();
+        self.config_dirty = true;
+        true
     }
 
     fn account_presets(&self) -> Vec<Vec<String>> {
@@ -1664,25 +1710,15 @@ impl AppState {
         // Global Ctrl+C handling.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             if self.is_running() {
-                self.phase = RunPhase::Stopping;
-                self.push_system_log(None, LogLevel::Warn, "Stopping — cleaning up active work…");
-                return UserAction::CancelRun;
+                return self.action_cancel_run();
             }
-            return UserAction::Quit(if self.phase == RunPhase::Setup {
-                0
-            } else {
-                self.exit_code
-            });
+            return self.action_quit();
         }
 
         // Inline activity log filter editing captures character keys cleanly.
         if self.filter_input_active {
             match key.code {
-                KeyCode::Esc => {
-                    self.filter_text.clear();
-                    self.filter_input_active = false;
-                    self.activity_follow = true;
-                }
+                KeyCode::Esc => self.clear_filter(),
                 KeyCode::Enter => {
                     self.filter_input_active = false;
                 }
@@ -1698,40 +1734,13 @@ impl AppState {
         }
 
         match key.code {
-            KeyCode::Char('q') => {
-                if !self.is_running() {
-                    return UserAction::Quit(if self.phase == RunPhase::Setup {
-                        0
-                    } else {
-                        self.exit_code
-                    });
-                }
-            }
-            KeyCode::Char('i') => {
-                self.inspector_collapse.toggle_manual();
-                if !self.inspector_collapse.is_expanded() && self.focus == FocusPane::Inspector {
-                    self.focus = FocusPane::Modules;
-                }
-            }
-            KeyCode::Char('l') => {
-                self.activity_collapse.toggle_manual();
-                if !self.activity_collapse.is_expanded() && self.focus == FocusPane::ActivityLog {
-                    self.focus = FocusPane::Modules;
-                }
-            }
+            KeyCode::Char('q') => return self.action_quit(),
+            KeyCode::Char('i') => self.toggle_inspector_collapse(),
+            KeyCode::Char('l') => self.toggle_activity_collapse(),
             KeyCode::Char('m') => {
                 self.show_compact_modules_overlay = !self.show_compact_modules_overlay;
             }
-            KeyCode::Char('M') => {
-                self.mouse_enabled = !self.mouse_enabled;
-                let msg = if self.mouse_enabled {
-                    "Mouse capture enabled (press M to pause for text selection)"
-                } else {
-                    "Mouse capture paused — drag to select text (press M to re-enable)"
-                };
-                self.set_banner(BannerTone::Info, msg);
-                return UserAction::SetMouseCapture(self.mouse_enabled);
-            }
+            KeyCode::Char('M') => return self.toggle_mouse_capture(),
             KeyCode::Esc => {
                 if self.show_compact_modules_overlay {
                     self.show_compact_modules_overlay = false;
@@ -1748,19 +1757,8 @@ impl AppState {
             KeyCode::BackTab => {
                 self.cycle_focus(false);
             }
-            KeyCode::Char('/') => {
-                if !self.activity_collapse.is_expanded() {
-                    self.activity_collapse = CollapseState::PinnedExpanded;
-                }
-                self.focus = FocusPane::ActivityLog;
-                self.filter_input_active = true;
-            }
-            KeyCode::Char('f') => {
-                self.activity_follow = !self.activity_follow;
-                if self.activity_follow {
-                    self.activity_scroll = self.filtered_activity_indices().len();
-                }
-            }
+            KeyCode::Char('/') => self.start_filter_input(),
+            KeyCode::Char('f') => self.toggle_activity_follow(),
             KeyCode::Up => self.handle_up(),
             KeyCode::Down => self.handle_down(),
             KeyCode::PageUp => {
@@ -1819,26 +1817,11 @@ impl AppState {
                 if !self.is_running()
                     && (self.phase == RunPhase::Setup || self.mode == TuiMode::Plan)
                 {
-                    let idx = self.selected_module_idx;
-                    let toggled = if let Some(entry) = self.modules.get_mut(idx) {
-                        if !entry.excluded {
-                            entry.enabled = !entry.enabled;
-                            self.config.set_enabled(entry.id, entry.enabled);
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if toggled {
-                        self.config_dirty = true;
-                        self.refresh_setup_statuses();
-                    }
+                    self.toggle_module_at(self.selected_module_idx);
                 }
             }
             KeyCode::Char('u') => {
-                if !self.is_running() && self.phase == RunPhase::Setup {
+                if self.is_setup_editable() {
                     self.cycle_accounts_inline();
                 }
             }
@@ -1869,82 +1852,449 @@ impl AppState {
             KeyCode::Char('d') => {
                 self.focus_drift_diff();
             }
-            KeyCode::Char('p') => {
-                if !self.is_running() {
-                    return UserAction::RunPlan;
-                }
-            }
-            KeyCode::Enter => {
-                if self.is_running() {
-                    return UserAction::None;
-                }
-                if self.mode.is_readonly() {
-                    let hint = self.format_apply_hint();
-                    self.set_banner(
-                        BannerTone::Warn,
-                        format!("Read-only mode — apply changes with: {hint}"),
-                    );
-                    return UserAction::None;
-                }
-                if self.phase == RunPhase::Setup {
-                    return UserAction::SaveAndApply;
-                }
-            }
-            KeyCode::Char('r') => {
-                if self.is_running() {
-                    return UserAction::None;
-                }
-                let mid = self.selected_module_id();
-                if self.mode.is_readonly() {
-                    let hint = self.format_restore_hint(mid);
-                    self.set_banner(
-                        BannerTone::Warn,
-                        format!("Read-only mode — restore config with: {hint}"),
-                    );
-                    return UserAction::None;
-                }
-                if !self.drifts_for_module(mid).is_empty() {
-                    return UserAction::RestoreModule(mid);
-                }
-            }
-            KeyCode::Char('R') => {
-                if self.is_running() {
-                    return UserAction::None;
-                }
-                if self.mode.is_readonly() {
-                    self.set_banner(
-                        BannerTone::Warn,
-                        format!(
-                            "Read-only mode — retry failed modules with: sudo {} repair failed",
-                            self.executable
-                        ),
-                    );
-                    return UserAction::None;
-                }
-                if !self.failed_modules.is_empty() {
-                    return UserAction::RepairFailed;
-                }
-            }
-            KeyCode::Char('e') => {
-                if self.is_running() {
-                    return UserAction::None;
-                }
-                if self.mode.is_readonly() {
-                    self.set_banner(
-                        BannerTone::Warn,
-                        format!(
-                            "Read-only mode — edit configuration with: sudo {} setup",
-                            self.executable
-                        ),
-                    );
-                    return UserAction::None;
-                }
-                return UserAction::OpenEditor;
-            }
+            KeyCode::Char('p') => return self.action_run_plan(),
+            KeyCode::Enter => return self.action_save_and_apply(),
+            KeyCode::Char('r') => return self.action_restore_module(),
+            KeyCode::Char('R') => return self.action_repair_failed(),
+            KeyCode::Char('e') => return self.action_open_editor(),
             _ => {}
         }
 
         UserAction::None
+    }
+
+    /// Dispatch a terminal mouse event using the current wall-clock time for double-click detection.
+    pub fn handle_mouse(&mut self, ev: MouseEvent) -> UserAction {
+        self.handle_mouse_at(ev, Instant::now())
+    }
+
+    /// Dispatch a terminal mouse event with an explicit timestamp for deterministic double-click tests.
+    pub fn handle_mouse_at(&mut self, ev: MouseEvent, now: Instant) -> UserAction {
+        match ev.kind {
+            MouseEventKind::Moved
+            | MouseEventKind::Drag(_)
+            | MouseEventKind::Up(_)
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight => return UserAction::None,
+            MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {}
+        }
+
+        self.idle_elapsed = Duration::ZERO;
+
+        match ev.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let scroll_up = matches!(ev.kind, MouseEventKind::ScrollUp);
+                let areas = self.hit_map.borrow().areas.clone();
+                if let Some(areas) = areas {
+                    if let Some(overlay) = areas.modules_overlay {
+                        if rect_contains(overlay, ev.column, ev.row) {
+                            self.step_module_clamped(scroll_up);
+                        }
+                    } else if areas
+                        .modules_rail
+                        .is_some_and(|rail| rect_contains(rail, ev.column, ev.row))
+                    {
+                        self.step_module_clamped(scroll_up);
+                    } else if rect_contains(areas.activity_log, ev.column, ev.row)
+                        && self.activity_collapse.is_expanded()
+                    {
+                        if scroll_up {
+                            self.scroll_activity_up(3);
+                        } else {
+                            self.scroll_activity_down(3);
+                        }
+                    } else if rect_contains(areas.inspector, ev.column, ev.row)
+                        && self.inspector_collapse.is_expanded()
+                    {
+                        let max_scroll = self.last_inspector_max_scroll.get();
+                        self.inspector_scroll = if scroll_up {
+                            self.inspector_scroll.min(max_scroll).saturating_sub(3)
+                        } else {
+                            self.inspector_scroll.saturating_add(3).min(max_scroll)
+                        };
+                    }
+                }
+                UserAction::None
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let target = self.hit_map.borrow().hit_test(ev.column, ev.row).cloned();
+                if self.filter_input_active && !matches!(target, Some(HitTarget::FocusFilterInput))
+                {
+                    self.filter_input_active = false;
+                }
+                if !matches!(target, Some(HitTarget::ModuleRow { .. })) {
+                    self.last_module_click = None;
+                }
+                let Some(target) = target else {
+                    return UserAction::None;
+                };
+                match target {
+                    HitTarget::DismissOverlay => {
+                        self.show_compact_modules_overlay = false;
+                        UserAction::None
+                    }
+                    HitTarget::FocusPane(pane) => {
+                        let expanded = match pane {
+                            FocusPane::Modules => true,
+                            FocusPane::Inspector => self.inspector_collapse.is_expanded(),
+                            FocusPane::ActivityLog => self.activity_collapse.is_expanded(),
+                        };
+                        if expanded {
+                            self.focus = pane;
+                        }
+                        UserAction::None
+                    }
+                    HitTarget::ToggleInspectorCollapse => {
+                        self.toggle_inspector_collapse();
+                        UserAction::None
+                    }
+                    HitTarget::ToggleActivityCollapse => {
+                        self.toggle_activity_collapse();
+                        UserAction::None
+                    }
+                    HitTarget::ToggleActivityFollow => {
+                        self.toggle_activity_follow();
+                        UserAction::None
+                    }
+                    HitTarget::ToggleModulesOverlay => {
+                        self.show_compact_modules_overlay = !self.show_compact_modules_overlay;
+                        UserAction::None
+                    }
+                    HitTarget::FocusFilterInput => {
+                        self.start_filter_input();
+                        UserAction::None
+                    }
+                    HitTarget::ClearFilter => {
+                        self.clear_filter();
+                        UserAction::None
+                    }
+                    HitTarget::ModuleRow { index } => {
+                        if index >= self.modules.len() {
+                            self.last_module_click = None;
+                            return UserAction::None;
+                        }
+                        self.focus = FocusPane::Modules;
+                        self.follow_active_module = false;
+                        let is_double = matches!(
+                            self.last_module_click,
+                            Some((prev_at, prev_idx))
+                                if prev_idx == index
+                                    && now
+                                        .checked_duration_since(prev_at)
+                                        .is_some_and(|d| d <= DOUBLE_CLICK_WINDOW)
+                        );
+                        if is_double {
+                            self.last_module_click = None;
+                            self.select_module_index(index);
+                            self.toggle_module_enabled_setup_only(index);
+                        } else {
+                            self.last_module_click = Some((now, index));
+                            self.select_module_index(index);
+                        }
+                        UserAction::None
+                    }
+                    HitTarget::CycleAccounts => {
+                        if self.is_setup_editable() {
+                            self.cycle_accounts_inline();
+                        }
+                        UserAction::None
+                    }
+                    HitTarget::ToggleAccount(name) => {
+                        self.toggle_account_direct(&name);
+                        UserAction::None
+                    }
+                    HitTarget::ToggleSelectedModule => {
+                        self.toggle_module_enabled_setup_only(self.selected_module_idx);
+                        UserAction::None
+                    }
+                    HitTarget::ToggleQuickOption(opt_idx) => {
+                        self.toggle_quick_option_setup_only(opt_idx);
+                        UserAction::None
+                    }
+                    HitTarget::ShowSummary => {
+                        self.drift_view_active = false;
+                        self.drift_view_dismissed = true;
+                        UserAction::None
+                    }
+                    HitTarget::TriggerKey(action) => self.trigger_key_action(action),
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                self.last_module_click = None;
+                let target = self.hit_map.borrow().hit_test(ev.column, ev.row).cloned();
+                if let Some(HitTarget::ModuleRow { index }) = target {
+                    if index < self.modules.len() {
+                        self.focus = FocusPane::Modules;
+                        self.follow_active_module = false;
+                        self.select_module_index(index);
+                        self.toggle_module_enabled_setup_only(index);
+                    }
+                }
+                UserAction::None
+            }
+            _ => UserAction::None,
+        }
+    }
+
+    fn is_setup_editable(&self) -> bool {
+        !self.is_running() && self.phase == RunPhase::Setup
+    }
+
+    fn toggle_inspector_collapse(&mut self) {
+        self.inspector_collapse.toggle_manual();
+        if !self.inspector_collapse.is_expanded() && self.focus == FocusPane::Inspector {
+            self.focus = FocusPane::Modules;
+        }
+    }
+
+    fn toggle_activity_collapse(&mut self) {
+        self.activity_collapse.toggle_manual();
+        if !self.activity_collapse.is_expanded() && self.focus == FocusPane::ActivityLog {
+            self.focus = FocusPane::Modules;
+        }
+    }
+
+    fn toggle_activity_follow(&mut self) {
+        self.activity_follow = !self.activity_follow;
+        if self.activity_follow {
+            self.activity_scroll = self.filtered_activity_indices().len();
+        }
+    }
+
+    fn toggle_mouse_capture(&mut self) -> UserAction {
+        self.mouse_enabled = !self.mouse_enabled;
+        let msg = if self.mouse_enabled {
+            "Mouse capture enabled (press M to pause for text selection)"
+        } else {
+            "Mouse capture paused — drag to select text (press M to re-enable)"
+        };
+        self.set_banner(BannerTone::Info, msg);
+        UserAction::SetMouseCapture(self.mouse_enabled)
+    }
+
+    fn start_filter_input(&mut self) {
+        if !self.activity_collapse.is_expanded() {
+            self.activity_collapse = CollapseState::PinnedExpanded;
+        }
+        self.focus = FocusPane::ActivityLog;
+        self.filter_input_active = true;
+    }
+
+    fn clear_filter(&mut self) {
+        self.filter_text.clear();
+        self.filter_input_active = false;
+        self.activity_follow = true;
+    }
+
+    fn select_module_index(&mut self, index: usize) {
+        if index >= self.modules.len() {
+            return;
+        }
+        if self.selected_module_idx != index {
+            self.selected_module_idx = index;
+            self.selected_option_idx = 0;
+            self.inspector_scroll = 0;
+            self.drift_view_dismissed = false;
+        }
+    }
+
+    fn step_module_clamped(&mut self, up: bool) {
+        if self.modules.is_empty() {
+            return;
+        }
+        self.follow_active_module = false;
+        let next = if up {
+            self.selected_module_idx.saturating_sub(1)
+        } else {
+            self.selected_module_idx
+                .saturating_add(1)
+                .min(self.modules.len() - 1)
+        };
+        self.select_module_index(next);
+    }
+
+    fn toggle_module_at(&mut self, idx: usize) {
+        let toggled = if let Some(entry) = self.modules.get_mut(idx) {
+            if !entry.excluded {
+                entry.enabled = !entry.enabled;
+                self.config.set_enabled(entry.id, entry.enabled);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if toggled {
+            self.config_dirty = true;
+            self.refresh_setup_statuses();
+        }
+    }
+
+    fn toggle_module_enabled_setup_only(&mut self, idx: usize) {
+        if self.is_setup_editable() {
+            self.toggle_module_at(idx);
+        }
+    }
+
+    fn toggle_quick_option_setup_only(&mut self, opt_idx: usize) {
+        if self.is_setup_editable() {
+            let mid = self.selected_module_id();
+            if opt_idx < self.quick_options_for(mid).len() {
+                self.selected_option_idx = opt_idx;
+                self.toggle_quick_option(mid, opt_idx);
+            }
+        }
+    }
+
+    fn action_cancel_run(&mut self) -> UserAction {
+        if !self.is_running() {
+            return UserAction::None;
+        }
+        self.phase = RunPhase::Stopping;
+        self.push_system_log(None, LogLevel::Warn, "Stopping — cleaning up active work…");
+        UserAction::CancelRun
+    }
+
+    fn action_quit(&self) -> UserAction {
+        if self.is_running() {
+            return UserAction::None;
+        }
+        UserAction::Quit(if self.phase == RunPhase::Setup {
+            0
+        } else {
+            self.exit_code
+        })
+    }
+
+    fn action_run_plan(&self) -> UserAction {
+        if self.is_running() {
+            UserAction::None
+        } else {
+            UserAction::RunPlan
+        }
+    }
+
+    fn action_save_and_apply(&mut self) -> UserAction {
+        if self.is_running() {
+            return UserAction::None;
+        }
+        if self.mode.is_readonly() {
+            let hint = self.format_apply_hint();
+            self.set_banner(
+                BannerTone::Warn,
+                format!("Read-only mode — apply changes with: {hint}"),
+            );
+            return UserAction::None;
+        }
+        if self.phase == RunPhase::Setup {
+            return UserAction::SaveAndApply;
+        }
+        UserAction::None
+    }
+
+    fn action_restore_module(&mut self) -> UserAction {
+        if self.is_running() {
+            return UserAction::None;
+        }
+        let mid = self.selected_module_id();
+        if self.mode.is_readonly() {
+            let hint = self.format_restore_hint(mid);
+            self.set_banner(
+                BannerTone::Warn,
+                format!("Read-only mode — restore config with: {hint}"),
+            );
+            return UserAction::None;
+        }
+        if !self.drifts_for_module(mid).is_empty() {
+            return UserAction::RestoreModule(mid);
+        }
+        UserAction::None
+    }
+
+    fn action_repair_failed(&mut self) -> UserAction {
+        if self.is_running() {
+            return UserAction::None;
+        }
+        if self.mode.is_readonly() {
+            self.set_banner(
+                BannerTone::Warn,
+                format!(
+                    "Read-only mode — retry failed modules with: sudo {} repair failed",
+                    self.executable
+                ),
+            );
+            return UserAction::None;
+        }
+        if !self.failed_modules.is_empty() {
+            return UserAction::RepairFailed;
+        }
+        UserAction::None
+    }
+
+    fn action_open_editor(&mut self) -> UserAction {
+        if self.is_running() {
+            return UserAction::None;
+        }
+        if self.mode.is_readonly() {
+            self.set_banner(
+                BannerTone::Warn,
+                format!(
+                    "Read-only mode — edit configuration with: sudo {} setup",
+                    self.executable
+                ),
+            );
+            return UserAction::None;
+        }
+        UserAction::OpenEditor
+    }
+
+    fn trigger_key_action(&mut self, action: KeyAction) -> UserAction {
+        match action {
+            KeyAction::RunPlan => self.action_run_plan(),
+            KeyAction::SaveAndApply => self.action_save_and_apply(),
+            KeyAction::OpenEditor => self.action_open_editor(),
+            KeyAction::FocusDrift => {
+                self.focus_drift_diff();
+                UserAction::None
+            }
+            KeyAction::KeepDrift => {
+                self.acknowledge_selected_drift_session_only();
+                UserAction::None
+            }
+            KeyAction::RestoreModule => self.action_restore_module(),
+            KeyAction::RepairFailed => self.action_repair_failed(),
+            KeyAction::Quit => self.action_quit(),
+            KeyAction::CancelRun => self.action_cancel_run(),
+            KeyAction::ToggleMouse => self.toggle_mouse_capture(),
+            KeyAction::CycleFocus => {
+                self.cycle_focus(true);
+                UserAction::None
+            }
+            KeyAction::ToggleSelectedModule => {
+                self.toggle_module_enabled_setup_only(self.selected_module_idx);
+                UserAction::None
+            }
+            KeyAction::CycleAccounts => {
+                if self.is_setup_editable() {
+                    self.cycle_accounts_inline();
+                }
+                UserAction::None
+            }
+            KeyAction::ToggleQuickOption => {
+                if self.is_setup_editable() {
+                    let count = self.quick_options_for(self.selected_module_id()).len();
+                    if count > 0 {
+                        self.toggle_quick_option_setup_only(self.selected_option_idx % count);
+                    }
+                }
+                UserAction::None
+            }
+            KeyAction::StartFilter => {
+                self.start_filter_input();
+                UserAction::None
+            }
+        }
     }
 
     fn handle_up(&mut self) {
@@ -2085,6 +2435,15 @@ impl AppState {
         }
         acknowledged_any
     }
+}
+
+fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
+    rect.width > 0
+        && rect.height > 0
+        && col >= rect.x
+        && col < rect.right()
+        && row >= rect.y
+        && row < rect.bottom()
 }
 
 fn on_off(val: bool) -> &'static str {

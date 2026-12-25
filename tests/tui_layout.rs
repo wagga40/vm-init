@@ -4,10 +4,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::unbounded;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
@@ -29,7 +29,7 @@ use vm_init::tui::hit_map::{HitMap, HitTarget, KeyAction};
 use vm_init::tui::layout::{compute_layout, LayoutTier, UiAreas};
 use vm_init::tui::state::{
     AppState, BannerTone, CollapseState, FinishOutcome, FocusPane, ModuleVisualStatus, RunPhase,
-    TuiMode, UserAction, FINISH_ANIM_DURATION, SETUP_PLAN_ANIM_DURATION,
+    TuiMode, UserAction, DOUBLE_CLICK_WINDOW, FINISH_ANIM_DURATION, SETUP_PLAN_ANIM_DURATION,
 };
 use vm_init::tui::theme::{Theme, ThemeId};
 use vm_init::tui::{
@@ -3295,4 +3295,646 @@ fn hit_map_compact_overlay_occludes_underlying_panes_and_handles_scrolled_rows()
         ),
         Some(&HitTarget::ToggleModulesOverlay)
     );
+}
+
+fn mouse_event(kind: MouseEventKind, col: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column: col,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+fn left_click(col: u16, row: u16) -> MouseEvent {
+    mouse_event(MouseEventKind::Down(MouseButton::Left), col, row)
+}
+
+fn right_click(col: u16, row: u16) -> MouseEvent {
+    mouse_event(MouseEventKind::Down(MouseButton::Right), col, row)
+}
+
+fn rect_center(r: Rect) -> (u16, u16) {
+    (r.x + r.width / 2, r.y + r.height / 2)
+}
+
+fn find_rect(state: &AppState, predicate: impl Fn(&HitTarget) -> bool, label: &str) -> Rect {
+    let hm = state.hit_map.borrow();
+    hm.rects_for(predicate)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("expected hit rect for {label}"))
+}
+
+#[test]
+fn mouse_setup_select_double_click_right_click_accounts_options_and_actions() {
+    assert_eq!(DOUBLE_CLICK_WINDOW, Duration::from_millis(400));
+
+    let theme = Theme::midnight_cobalt();
+    let mut state = make_state(TuiMode::Setup);
+    let _ = render_with_buffer(&state, &theme, 130, 36);
+
+    let docker_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::Docker)
+        .expect("docker index");
+    let yazi_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::Yazi)
+        .expect("yazi index");
+    let shell_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::Shell)
+        .expect("shell index");
+
+    assert!(!state.config.docker.enabled);
+    assert!(!state.config.yazi.enabled);
+    assert!(!state.config.shell.fisher);
+
+    let docker_row = find_rect(
+        &state,
+        |t| *t == HitTarget::ModuleRow { index: docker_idx },
+        "docker row",
+    );
+    let (dx, dy) = rect_center(docker_row);
+    let t0 = Instant::now();
+
+    // Single-click unselected `docker` rail row: selects without toggling.
+    assert_eq!(
+        state.handle_mouse_at(left_click(dx, dy), t0),
+        UserAction::None
+    );
+    assert_eq!(state.selected_module_id(), ModuleId::Docker);
+    assert!(!state.follow_active_module);
+    assert!(!state.config.docker.enabled);
+    assert!(!state.modules[docker_idx].enabled);
+
+    // Second click within 200ms (same row): toggles `docker.enabled` to true and clears state.
+    let t1 = t0 + Duration::from_millis(200);
+    assert_eq!(
+        state.handle_mouse_at(left_click(dx, dy), t1),
+        UserAction::None
+    );
+    assert!(state.config.docker.enabled);
+    assert!(state.modules[docker_idx].enabled);
+    assert!(state.config_dirty);
+
+    // Third click within 200ms of the second click must NOT double-toggle immediately.
+    let t2 = t1 + Duration::from_millis(150);
+    assert_eq!(
+        state.handle_mouse_at(left_click(dx, dy), t2),
+        UserAction::None
+    );
+    assert!(state.config.docker.enabled);
+
+    // Click after 500ms (past 400ms window): selects without toggling.
+    let t3 = t2 + Duration::from_millis(500);
+    assert_eq!(
+        state.handle_mouse_at(left_click(dx, dy), t3),
+        UserAction::None
+    );
+    assert!(state.config.docker.enabled);
+
+    // Right-click `yazi` rail row: selects and toggles `yazi.enabled` immediately.
+    let yazi_row = find_rect(
+        &state,
+        |t| *t == HitTarget::ModuleRow { index: yazi_idx },
+        "yazi row",
+    );
+    let (yx, yy) = rect_center(yazi_row);
+    assert_eq!(
+        state.handle_mouse_at(right_click(yx, yy), t3),
+        UserAction::None
+    );
+    assert_eq!(state.selected_module_id(), ModuleId::Yazi);
+    assert!(state.config.yazi.enabled);
+    assert!(state.modules[yazi_idx].enabled);
+
+    // Re-render and click Inspector ON/OFF badge (`ToggleSelectedModule`).
+    let _ = render_with_buffer(&state, &theme, 130, 36);
+    let insp_areas = state.hit_map.borrow().areas.clone().expect("areas");
+    let badge_rect = find_rect(
+        &state,
+        |t| *t == HitTarget::ToggleSelectedModule,
+        "inspector ON/OFF badge",
+    );
+    assert_contained(insp_areas.inspector, badge_rect, "inspector badge");
+    let (bx, by) = rect_center(badge_rect);
+    assert_eq!(
+        state.handle_mouse_at(left_click(bx, by), t3),
+        UserAction::None
+    );
+    assert!(!state.config.yazi.enabled);
+    assert!(!state.modules[yazi_idx].enabled);
+
+    // Click `root` account chip: adds "root" alongside "alice" preserving order.
+    let _ = render_with_buffer(&state, &theme, 130, 36);
+    let root_chip = find_rect(
+        &state,
+        |t| *t == HitTarget::ToggleAccount("root".to_string()),
+        "root chip",
+    );
+    let (rx, ry) = rect_center(root_chip);
+    assert_eq!(
+        state.handle_mouse_at(left_click(rx, ry), t3),
+        UserAction::None
+    );
+    assert_eq!(state.selected_users, vec!["alice", "root"]);
+    assert_eq!(state.config.users, vec!["alice", "root"]);
+
+    // Click `alice` account chip: removes "alice".
+    let _ = render_with_buffer(&state, &theme, 130, 36);
+    let alice_chip = find_rect(
+        &state,
+        |t| *t == HitTarget::ToggleAccount("alice".to_string()),
+        "alice chip",
+    );
+    let (ax, ay) = rect_center(alice_chip);
+    assert_eq!(
+        state.handle_mouse_at(left_click(ax, ay), t3),
+        UserAction::None
+    );
+    assert_eq!(state.selected_users, vec!["root"]);
+    assert_eq!(state.config.users, vec!["root"]);
+
+    // Click `root` (last remaining account): refuses removal and sets info banner.
+    let _ = render_with_buffer(&state, &theme, 130, 36);
+    let root_chip = find_rect(
+        &state,
+        |t| *t == HitTarget::ToggleAccount("root".to_string()),
+        "root chip last",
+    );
+    let (rx, ry) = rect_center(root_chip);
+    assert_eq!(
+        state.handle_mouse_at(left_click(rx, ry), t3),
+        UserAction::None
+    );
+    assert_eq!(state.selected_users, vec!["root"]);
+    let banner = state.banner.as_ref().expect("info banner must be set");
+    assert_eq!(banner.tone, BannerTone::Info);
+    assert_eq!(
+        banner.message,
+        "At least one target account must stay selected"
+    );
+
+    // Re-adding "alice" via direct helper preserves `available_accounts` order.
+    assert!(state.toggle_account_direct("alice"));
+    assert_eq!(state.selected_users, vec!["alice", "root"]);
+
+    // Select `shell` and click quick option chip `[2]` (`fisher`).
+    let shell_row = find_rect(
+        &state,
+        |t| *t == HitTarget::ModuleRow { index: shell_idx },
+        "shell row",
+    );
+    let (sx, sy) = rect_center(shell_row);
+    state.handle_mouse_at(left_click(sx, sy), t3);
+    assert_eq!(state.selected_module_id(), ModuleId::Shell);
+    let _ = render_with_buffer(&state, &theme, 130, 36);
+    let fisher_chip = find_rect(
+        &state,
+        |t| *t == HitTarget::ToggleQuickOption(1),
+        "fisher option chip",
+    );
+    let (fx, fy) = rect_center(fisher_chip);
+    assert_eq!(
+        state.handle_mouse_at(left_click(fx, fy), t3),
+        UserAction::None
+    );
+    assert!(state.config.shell.fisher);
+    assert_eq!(state.selected_option_idx, 1);
+
+    // Click Setup action buttons (`Plan`, `Save & Apply`, `Edit YAML`).
+    let _ = render_with_buffer(&state, &theme, 130, 36);
+    let footer_y = state
+        .hit_map
+        .borrow()
+        .areas
+        .clone()
+        .expect("areas")
+        .footer
+        .y;
+    for (action, expected) in [
+        (KeyAction::RunPlan, UserAction::RunPlan),
+        (KeyAction::SaveAndApply, UserAction::SaveAndApply),
+        (KeyAction::OpenEditor, UserAction::OpenEditor),
+    ] {
+        let btn = {
+            let hm = state.hit_map.borrow();
+            hm.rects_for(|t| *t == HitTarget::TriggerKey(action))
+                .into_iter()
+                .find(|r| r.y < footer_y)
+                .unwrap_or_else(|| panic!("expected inspector button for {action:?}"))
+        };
+        let (bx, by) = rect_center(btn);
+        assert_eq!(state.handle_mouse_at(left_click(bx, by), t3), expected);
+    }
+}
+
+#[test]
+fn mouse_hover_scroll_folding_follow_filter_and_compact_overlay() {
+    let theme = Theme::midnight_cobalt();
+    let mut state = make_finished_clean_state(TuiMode::Apply);
+    state.tick(Duration::from_millis(1600));
+    state.activity_collapse = CollapseState::PinnedExpanded;
+    state.focus = FocusPane::Modules;
+    for i in 0..40 {
+        state.apply_event(&AppEvent::LogLine {
+            module: Some(ModuleId::Apt),
+            level: LogLevel::Info,
+            message: format!("log entry {i}"),
+        });
+    }
+    // Add long drift diff so Inspector overflows vertically even with Activity expanded.
+    let exp: Vec<String> = (1..=30).map(|i| format!("key_{i}=expected")).collect();
+    let obs: Vec<String> = (1..=30).map(|i| format!("key_{i}=observed")).collect();
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Ufw,
+        resource: "/etc/ufw/long.conf".to_string(),
+        expected: exp.join("\n"),
+        observed: obs.join("\n"),
+        reason: "local change".to_string(),
+    });
+    state.selected_module_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::Ufw)
+        .expect("ufw index");
+    state.activity_follow = true;
+    state.log_path = None;
+
+    let _ = render_with_buffer(&state, &theme, 130, 36);
+    let areas = state.hit_map.borrow().areas.clone().expect("areas");
+    let rail = areas.modules_rail.expect("wide rail");
+    let insp_max = state.last_inspector_max_scroll.get();
+    let act_vp = state.last_activity_viewport_h.get();
+    let act_max = state
+        .filtered_activity_indices()
+        .len()
+        .saturating_sub(act_vp);
+    assert!(insp_max >= 6, "expected scrollable inspector ({insp_max})");
+    assert!(act_max >= 6, "expected scrollable activity ({act_max})");
+
+    let t0 = Instant::now();
+    // Hover-scroll Activity Log: scrolls by 3 lines, pauses follow, re-enables at bottom, no focus steal.
+    let (ax, ay) = rect_center(areas.activity_log);
+    state.handle_mouse_at(mouse_event(MouseEventKind::ScrollUp, ax, ay), t0);
+    assert!(!state.activity_follow);
+    assert_eq!(state.activity_scroll, act_max - 3);
+    assert_eq!(state.focus, FocusPane::Modules);
+    state.handle_mouse_at(mouse_event(MouseEventKind::ScrollDown, ax, ay), t0);
+    assert!(state.activity_follow);
+    assert_eq!(state.activity_scroll, act_max);
+    assert_eq!(state.focus, FocusPane::Modules);
+
+    // Hover-scroll Inspector: clamped to 0..=last_inspector_max_scroll, no focus steal.
+    let (ix, iy) = rect_center(areas.inspector);
+    state.handle_mouse_at(mouse_event(MouseEventKind::ScrollUp, ix, iy), t0);
+    assert_eq!(state.inspector_scroll, 0);
+    state.handle_mouse_at(mouse_event(MouseEventKind::ScrollDown, ix, iy), t0);
+    assert_eq!(state.inspector_scroll, 3);
+    for _ in 0..50 {
+        state.handle_mouse_at(mouse_event(MouseEventKind::ScrollDown, ix, iy), t0);
+    }
+    assert_eq!(state.inspector_scroll, insp_max);
+    assert_eq!(state.focus, FocusPane::Modules);
+
+    // Hover-scroll Modules rail: clamped 0..=modules.len()-1 (no wrap-around).
+    let (rx, ry) = rect_center(rail);
+    state.selected_module_idx = 0;
+    state.handle_mouse_at(mouse_event(MouseEventKind::ScrollUp, rx, ry), t0);
+    assert_eq!(state.selected_module_idx, 0);
+    assert!(!state.follow_active_module);
+    state.handle_mouse_at(mouse_event(MouseEventKind::ScrollDown, rx, ry), t0);
+    assert_eq!(state.selected_module_idx, 1);
+    state.selected_module_idx = state.modules.len() - 1;
+    state.handle_mouse_at(mouse_event(MouseEventKind::ScrollDown, rx, ry), t0);
+    assert_eq!(state.selected_module_idx, state.modules.len() - 1);
+
+    // Click `[FOLLOW]` badge toggles `activity_follow`.
+    let _ = render_with_buffer(&state, &theme, 130, 36);
+    let follow_rect = find_rect(
+        &state,
+        |t| *t == HitTarget::ToggleActivityFollow,
+        "FOLLOW badge",
+    );
+    let (fx, fy) = rect_center(follow_rect);
+    assert!(state.activity_follow);
+    state.handle_mouse_at(left_click(fx, fy), t0);
+    assert!(!state.activity_follow);
+    state.handle_mouse_at(left_click(fx, fy), t0);
+    assert!(state.activity_follow);
+
+    // Click footer `/` Filter pill to activate `filter_input_active`, click filter bar to keep it
+    // active, type filter, click outside to exit filter input and execute target click,
+    // then click `Esc clear` to clear filter.
+    let start_filter_rect = find_rect(
+        &state,
+        |t| *t == HitTarget::TriggerKey(KeyAction::StartFilter),
+        "footer / Filter pill",
+    );
+    let (sfx, sfy) = rect_center(start_filter_rect);
+    state.handle_mouse_at(left_click(sfx, sfy), t0);
+    assert!(state.filter_input_active);
+    assert_eq!(state.focus, FocusPane::ActivityLog);
+    let _ = render_with_buffer(&state, &theme, 130, 36);
+    let filter_rect = find_rect(&state, |t| *t == HitTarget::FocusFilterInput, "filter bar");
+    state.handle_mouse_at(left_click(filter_rect.x + 1, filter_rect.y), t0);
+    assert!(state.filter_input_active);
+    for ch in "entry 1".chars() {
+        state.handle_key(key(KeyCode::Char(ch)));
+    }
+    assert_eq!(state.filter_text, "entry 1");
+
+    // Clicking a rail row exits `filter_input_active` AND selects that row.
+    let apt_row = find_rect(
+        &state,
+        |t| *t == HitTarget::ModuleRow { index: 0 },
+        "apt row",
+    );
+    let (aptx, apty) = rect_center(apt_row);
+    state.handle_mouse_at(left_click(aptx, apty), t0);
+    assert!(!state.filter_input_active);
+    assert_eq!(state.selected_module_idx, 0);
+    assert_eq!(state.focus, FocusPane::Modules);
+
+    // Re-render with non-empty filter so `Esc clear` is registered, then click it.
+    let _ = render_with_buffer(&state, &theme, 130, 36);
+    let clear_rect = find_rect(&state, |t| *t == HitTarget::ClearFilter, "Esc clear");
+    let (cx, cy) = rect_center(clear_rect);
+    state.handle_mouse_at(left_click(cx, cy), t0);
+    assert!(state.filter_text.is_empty());
+    assert!(!state.filter_input_active);
+    assert!(state.activity_follow);
+
+    // Click Inspector header collapses and re-expands.
+    let insp_header = {
+        let hm = state.hit_map.borrow();
+        let a = hm.areas.clone().expect("areas");
+        hm.rects_for(|t| *t == HitTarget::ToggleInspectorCollapse)
+            .into_iter()
+            .find(|r| r.y == a.inspector.y)
+            .expect("inspector header")
+    };
+    let (ihx, ihy) = rect_center(insp_header);
+    state.handle_mouse_at(left_click(ihx, ihy), t0);
+    assert!(!state.inspector_collapse.is_expanded());
+    let _ = render_with_buffer(&state, &theme, 130, 36);
+    let insp_collapsed = find_rect(
+        &state,
+        |t| *t == HitTarget::ToggleInspectorCollapse,
+        "collapsed inspector bar",
+    );
+    let (icx, icy) = rect_center(insp_collapsed);
+    state.handle_mouse_at(left_click(icx, icy), t0);
+    assert!(state.inspector_collapse.is_expanded());
+
+    // Click Activity header collapses and re-expands.
+    let _ = render_with_buffer(&state, &theme, 130, 36);
+    let act_header = {
+        let hm = state.hit_map.borrow();
+        let a = hm.areas.clone().expect("areas");
+        hm.rects_for(|t| *t == HitTarget::ToggleActivityCollapse)
+            .into_iter()
+            .find(|r| r.y == a.activity_log.y)
+            .expect("activity header")
+    };
+    let (ahx, ahy) = rect_center(act_header);
+    state.handle_mouse_at(left_click(ahx, ahy), t0);
+    assert!(!state.activity_collapse.is_expanded());
+    let _ = render_with_buffer(&state, &theme, 130, 36);
+    let act_collapsed = find_rect(
+        &state,
+        |t| *t == HitTarget::ToggleActivityCollapse,
+        "collapsed activity bar",
+    );
+    let (acx, acy) = rect_center(act_collapsed);
+    state.handle_mouse_at(left_click(acx, acy), t0);
+    assert!(state.activity_collapse.is_expanded());
+
+    // Compact 40x12 with overlay open: hover-scroll outside overlay does NOT scroll Inspector/Activity;
+    // click outside overlay dismisses `show_compact_modules_overlay`.
+    state.show_compact_modules_overlay = true;
+    state.inspector_scroll = 2;
+    state.activity_follow = false;
+    state.activity_scroll = 5;
+    let _ = render_with_buffer(&state, &theme, 40, 12);
+    let c_areas = state.hit_map.borrow().areas.clone().expect("compact areas");
+    let overlay = c_areas.modules_overlay.expect("overlay active");
+    assert!(overlay.x > 0);
+
+    // Outside overlay (left edge inside inspector/activity area).
+    let outside_x = 0;
+    let outside_y = c_areas.inspector.y + 1;
+    state.handle_mouse_at(
+        mouse_event(MouseEventKind::ScrollDown, outside_x, outside_y),
+        t0,
+    );
+    state.handle_mouse_at(
+        mouse_event(MouseEventKind::ScrollUp, outside_x, c_areas.activity_log.y),
+        t0,
+    );
+    assert_eq!(state.inspector_scroll, 2);
+    assert_eq!(state.activity_scroll, 5);
+    assert!(!state.activity_follow);
+
+    // Inside overlay: hover-scroll steps `selected_module_idx` clamped.
+    let (ox, oy) = rect_center(overlay);
+    state.selected_module_idx = 0;
+    state.handle_mouse_at(mouse_event(MouseEventKind::ScrollUp, ox, oy), t0);
+    assert_eq!(state.selected_module_idx, 0);
+    state.handle_mouse_at(mouse_event(MouseEventKind::ScrollDown, ox, oy), t0);
+    assert_eq!(state.selected_module_idx, 1);
+
+    // Click outside overlay dismisses it.
+    state.handle_mouse_at(left_click(outside_x, outside_y), t0);
+    assert!(!state.show_compact_modules_overlay);
+}
+
+#[test]
+fn mouse_readonly_finished_and_motion_safety() {
+    let theme = Theme::midnight_cobalt();
+    let t0 = Instant::now();
+
+    for mode in [TuiMode::Plan, TuiMode::Status] {
+        let mut state = make_state(mode);
+        let ufw_idx = ModuleId::ALL
+            .iter()
+            .position(|&m| m == ModuleId::Ufw)
+            .expect("ufw index");
+        state.selected_module_idx = ufw_idx;
+        state.apply_event(&AppEvent::ReconcileDiff {
+            module: ModuleId::Ufw,
+            resource: "/etc/ufw/ufw.conf".to_string(),
+            expected: "IPV6=yes".to_string(),
+            observed: "IPV6=no".to_string(),
+            reason: "local change".to_string(),
+        });
+        state.apply_event(&AppEvent::Finished {
+            exit_code: 0,
+            summary: "Done".to_string(),
+        });
+        assert!(!state.config.ufw.enabled);
+
+        let _ = render_with_buffer(&state, &theme, 130, 36);
+        let ufw_row = find_rect(
+            &state,
+            |t| *t == HitTarget::ModuleRow { index: ufw_idx },
+            "ufw row",
+        );
+        let (ux, uy) = rect_center(ufw_row);
+
+        // Double-click and right-click on ModuleRow NEVER toggle enabled or mutate config.
+        assert_eq!(
+            state.handle_mouse_at(left_click(ux, uy), t0),
+            UserAction::None
+        );
+        assert_eq!(
+            state.handle_mouse_at(left_click(ux, uy), t0 + Duration::from_millis(150)),
+            UserAction::None
+        );
+        assert_eq!(
+            state.handle_mouse_at(right_click(ux, uy), t0 + Duration::from_millis(300)),
+            UserAction::None
+        );
+        assert!(!state.config.ufw.enabled);
+        assert!(!state.config_dirty);
+
+        // Clicking `[ Esc Summary ]` switches drift view to summary and `[ d Drift ]` switches back.
+        assert!(state.is_showing_selected_drift());
+        let esc_sum = find_rect(&state, |t| *t == HitTarget::ShowSummary, "Esc Summary");
+        let (ex, ey) = rect_center(esc_sum);
+        assert_eq!(
+            state.handle_mouse_at(left_click(ex, ey), t0),
+            UserAction::None
+        );
+        assert!(!state.is_showing_selected_drift());
+        assert!(state.drift_view_dismissed);
+
+        let _ = render_with_buffer(&state, &theme, 130, 36);
+        let drift_btn = find_rect(
+            &state,
+            |t| *t == HitTarget::TriggerKey(KeyAction::FocusDrift),
+            "d Drift",
+        );
+        let (dx, dy) = rect_center(drift_btn);
+        assert_eq!(
+            state.handle_mouse_at(left_click(dx, dy), t0),
+            UserAction::None
+        );
+        assert!(state.is_showing_selected_drift());
+        assert!(!state.drift_view_dismissed);
+
+        // Clicking `[ q Quit ]` returns UserAction::Quit(exit_code).
+        let _ = render_with_buffer(&state, &theme, 130, 36);
+        let quit_btn = find_rect(
+            &state,
+            |t| *t == HitTarget::TriggerKey(KeyAction::Quit),
+            "q Quit",
+        );
+        let (qx, qy) = rect_center(quit_btn);
+        assert_eq!(
+            state.handle_mouse_at(left_click(qx, qy), t0),
+            UserAction::Quit(0)
+        );
+
+        // Clicking `[ M Mouse ]` returns UserAction::SetMouseCapture(false).
+        let mouse_btn = find_rect(
+            &state,
+            |t| *t == HitTarget::TriggerKey(KeyAction::ToggleMouse),
+            "M Mouse",
+        );
+        let (mx, my) = rect_center(mouse_btn);
+        assert_eq!(
+            state.handle_mouse_at(left_click(mx, my), t0),
+            UserAction::SetMouseCapture(false)
+        );
+        assert!(!state.mouse_enabled);
+
+        // Clicking Restore or Apply (even if directly dispatched) shows read-only warning banner
+        // and returns UserAction::None without mutating config.
+        for (target, needle) in [
+            (
+                HitTarget::TriggerKey(KeyAction::RestoreModule),
+                "Read-only mode",
+            ),
+            (
+                HitTarget::TriggerKey(KeyAction::SaveAndApply),
+                "Read-only mode",
+            ),
+        ] {
+            state.banner = None;
+            state
+                .hit_map
+                .borrow_mut()
+                .push(Rect::new(0, 0, 1, 1), target);
+            assert_eq!(
+                state.handle_mouse_at(left_click(0, 0), t0),
+                UserAction::None
+            );
+            let banner = state.banner.as_ref().expect("read-only warning banner");
+            assert_eq!(banner.tone, BannerTone::Warn);
+            assert!(banner.message.contains(needle), "{:?}", banner.message);
+        }
+
+        // Direct toggle HitTargets must also refuse to mutate in finished read-only modes.
+        state
+            .hit_map
+            .borrow_mut()
+            .push(Rect::new(0, 0, 1, 1), HitTarget::ToggleSelectedModule);
+        state.handle_mouse_at(left_click(0, 0), t0);
+        assert!(!state.config.ufw.enabled);
+        assert!(!state.config_dirty);
+    }
+
+    // Motion / Drag / Up in Setup must NOT reset `idle_elapsed` or mutate state.
+    let mut setup = make_state(TuiMode::Setup);
+    let _ = render_with_buffer(&setup, &theme, 130, 36);
+    setup.tick(Duration::from_secs(80));
+    assert_eq!(setup.idle_elapsed, Duration::from_secs(80));
+    let before_mod = setup.selected_module_idx;
+    for kind in [
+        MouseEventKind::Moved,
+        MouseEventKind::Drag(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        assert_eq!(
+            setup.handle_mouse_at(mouse_event(kind, 10, 10), t0),
+            UserAction::None
+        );
+        assert_eq!(setup.idle_elapsed, Duration::from_secs(80));
+        assert_eq!(setup.selected_module_idx, before_mod);
+    }
+    setup.handle_mouse_at(mouse_event(MouseEventKind::ScrollDown, 10, 10), t0);
+    assert_eq!(setup.idle_elapsed, Duration::ZERO);
+    setup.tick(Duration::from_secs(80));
+    setup.handle_mouse_at(left_click(10, 10), t0);
+    assert_eq!(setup.idle_elapsed, Duration::ZERO);
+
+    // While `is_running()`: clicking Quit returns None; clicking `Ctrl+C Stop` cancels run.
+    let mut running = make_state(TuiMode::Apply);
+    running.apply_event(&AppEvent::ModuleStarted {
+        module: ModuleId::Apt,
+        index: 1,
+        total: 3,
+    });
+    let _ = render_with_buffer(&running, &theme, 130, 36);
+    running.hit_map.borrow_mut().push(
+        Rect::new(0, 0, 1, 1),
+        HitTarget::TriggerKey(KeyAction::Quit),
+    );
+    assert_eq!(
+        running.handle_mouse_at(left_click(0, 0), t0),
+        UserAction::None
+    );
+    let stop_btn = find_rect(
+        &running,
+        |t| *t == HitTarget::TriggerKey(KeyAction::CancelRun),
+        "Ctrl+C Stop",
+    );
+    let (sx, sy) = rect_center(stop_btn);
+    assert_eq!(
+        running.handle_mouse_at(left_click(sx, sy), t0),
+        UserAction::CancelRun
+    );
+    assert_eq!(running.phase, RunPhase::Stopping);
 }
