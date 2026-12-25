@@ -125,6 +125,7 @@ Live Activity auto-collapses while idle and expands automatically when a run sta
 | `PgUp`/`PgDn`, `Home`/`End` | Scroll Live Activity or Inspector |
 | `i` / `l` | Fold or expand Inspector / Live Activity |
 | `m` | Toggle Modules Rail overlay (compact terminals) |
+| `M` | Pause or resume mouse capture for terminal text selection |
 | `/` | Filter Live Activity lines (`Esc` clears) |
 | `f` | Toggle Live Activity follow mode |
 | `Space` | Enable or disable selected module (setup / plan) |
@@ -143,6 +144,23 @@ Live Activity auto-collapses while idle and expands automatically when a run sta
 Select a theme with `--theme midnight|catppuccin|nord|ansi`, `VM_INIT_THEME`, or
 `ui.theme`. Truecolor terminals default to Midnight Cobalt and degrade cleanly to
 ANSI-16 or `NO_COLOR`.
+
+When a run finishes, the TUI plays a brief one-shot completion sweep, settles into a
+persistent Finish Banner pinned at the top of the Inspector (with outcome-colored
+header chrome, retitled `Run Log (finished)`, and `[ q Quit ]` pinned first in the
+footer), and prints a concise post-exit shell recap (outcome, elapsed time, counts,
+log path, and next command) after restoring the normal screen buffer.
+
+### Mouse navigation
+
+Mouse capture is enabled by default in the TUI: click panes to focus, click panel
+headers to collapse/expand, click module rows to select, double-click or right-click
+a module row to toggle it in setup mode, click inline account/option/action/footer
+pills, click outside the compact Modules overlay to dismiss it, and hover-scroll
+over Modules, Inspector, or Live Activity with the mouse wheel. Press `M` (or click
+the footer `M Mouse` pill) to pause mouse capture for normal terminal click-drag
+text selection, or start with `--no-mouse` / `VM_INIT_NO_MOUSE=1`. Mouse capture is
+unconditionally disabled on normal exit, `Ctrl+C`, `$EDITOR` suspend, and panics.
 
 ## Automation and diagnostics
 
@@ -243,3 +261,4 @@ sudo vm-init status                  # exits 1 if pending removals remain
 | `VM_INIT_FORCE` / `VM_INIT_NO_UPGRADE` / `VM_INIT_RESTORE_CONFIG` / `VM_INIT_PURGE` | `0`; set `1` as default for matching CLI flags |
 | `GH_TOKEN` / `GITHUB_TOKEN` | Token for private GitHub repositories |
 | `NO_COLOR` / `VM_INIT_NO_COLOR` / `VM_INIT_FORCE_COLOR` | Color overrides |
+| `VM_INIT_NO_MOUSE` | `0`; set `1` to disable TUI mouse capture (same as `--no-mouse`) |

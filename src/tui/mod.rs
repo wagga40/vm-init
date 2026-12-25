@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, Receiver, TryRecvError};
 use crossterm::cursor::{Hide, Show};
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -30,22 +30,26 @@ use crate::inventory::{Inventory, InventoryLoadState};
 use crate::layout::{ConfigOrigin, Layout};
 use crate::modules::ModuleFlags;
 use crate::orchestrator::{save_setup_config, Orchestrator, RunMode, RunSummary};
-use crate::output::{EventSink, LogFileSink};
+use crate::output::{detect_unicode, EventSink, LogFileSink};
 use crate::runtime::{Cancellation, EnvConfig, RealSystem, Redactor};
 use crate::state::StateStore;
 use crate::update::install_self_if_standalone;
 
 use crate::tui::hit_map::HitTarget;
 use crate::tui::layout::compute_layout;
-use crate::tui::state::{AppState, BannerTone, RunPhase, TuiMode, UserAction};
+use crate::tui::state::{
+    AppState, BannerTone, FinishOutcome, ModuleVisualStatus, RunPhase, TuiMode, UserAction,
+};
 use crate::tui::theme::Theme;
 use crate::tui::widgets::{
     activity_log::render_activity_log,
-    fill_rect_bg,
+    classify_finish_attention, fill_rect_bg,
     footer::render_footer,
+    format_mm_ss,
     header::{render_compact_progress, render_header},
     inspector::render_inspector,
     modules_rail::render_modules_rail,
+    FinishAttentionKind,
 };
 
 static PANIC_HOOK_ONCE: Once = Once::new();
@@ -64,10 +68,20 @@ pub enum TuiError {
 pub trait TerminalOps: Send {
     fn enter(&mut self) -> io::Result<()>;
     fn leave(&mut self) -> io::Result<()>;
+    fn set_mouse_capture(&mut self, enabled: bool) -> io::Result<()>;
+    fn set_mouse_preference(&mut self, _enabled: bool) {}
 }
 
-/// Real terminal operations using `crossterm` raw mode and alternate screen.
-pub struct CrosstermTerminalOps;
+/// Real terminal operations using `crossterm` raw mode, alternate screen, and optional mouse capture.
+pub struct CrosstermTerminalOps {
+    mouse_enabled: bool,
+}
+
+impl CrosstermTerminalOps {
+    pub fn new(mouse_enabled: bool) -> Self {
+        Self { mouse_enabled }
+    }
+}
 
 impl TerminalOps for CrosstermTerminalOps {
     fn enter(&mut self) -> io::Result<()> {
@@ -76,9 +90,14 @@ impl TerminalOps for CrosstermTerminalOps {
             TERMINAL_RAW_ACTIVE.store(false, Ordering::SeqCst);
             return Err(err);
         }
-        if let Err(err) = crossterm::execute!(io::stdout(), EnterAlternateScreen, Hide) {
-            let _ = disable_raw_mode();
+        let enter_res = if self.mouse_enabled {
+            crossterm::execute!(io::stdout(), EnterAlternateScreen, Hide, EnableMouseCapture)
+        } else {
+            crossterm::execute!(io::stdout(), EnterAlternateScreen, Hide)
+        };
+        if let Err(err) = enter_res {
             TERMINAL_RAW_ACTIVE.store(false, Ordering::SeqCst);
+            let _ = restore_crossterm_best_effort();
             return Err(err);
         }
         Ok(())
@@ -88,12 +107,31 @@ impl TerminalOps for CrosstermTerminalOps {
         TERMINAL_RAW_ACTIVE.store(false, Ordering::SeqCst);
         restore_crossterm_best_effort()
     }
+
+    fn set_mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
+        self.mouse_enabled = enabled;
+        if enabled {
+            crossterm::execute!(io::stdout(), EnableMouseCapture)
+        } else {
+            crossterm::execute!(io::stdout(), DisableMouseCapture)
+        }
+    }
+
+    fn set_mouse_preference(&mut self, enabled: bool) {
+        self.mouse_enabled = enabled;
+    }
 }
 
-/// Unconditionally attempt to restore cooked mode, leave alternate screen, and show cursor.
+/// Unconditionally attempt to restore cooked mode, disable mouse capture, leave alternate screen,
+/// and show cursor.
 pub fn restore_crossterm_best_effort() -> io::Result<()> {
     let r1 = disable_raw_mode();
-    let r2 = crossterm::execute!(io::stdout(), LeaveAlternateScreen, Show);
+    let r2 = crossterm::execute!(
+        io::stdout(),
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        Show
+    );
     let r3 = io::stdout().flush();
     r1.and(r2).and(r3)
 }
@@ -167,6 +205,14 @@ impl<O: TerminalOps> TerminalGuard<O> {
         if !self.active {
             self.ops.enter()?;
             self.active = true;
+        }
+        Ok(())
+    }
+
+    pub fn set_mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
+        self.ops.set_mouse_preference(enabled);
+        if self.active {
+            self.ops.set_mouse_capture(enabled)?;
         }
         Ok(())
     }
@@ -259,6 +305,7 @@ pub struct TuiLaunchContext {
     pub deferred_log: Option<DeferredLogConfig>,
     pub deferred_self_install: Option<DeferredSelfInstall>,
     pub update_notice: Option<String>,
+    pub mouse_enabled: bool,
 }
 
 /// Validate `state.config` (serializing + schema checking via `load_and_validate`) BEFORE
@@ -387,6 +434,136 @@ fn spawn_worker(spec: WorkerSpec) -> ActiveWorker {
     }
 }
 
+/// Format a concise post-exit shell recap after leaving the alternate screen.
+/// Returns `None` when the user exited before running (e.g. quit Setup or idle timeout).
+pub fn format_tui_exit_recap(
+    state: &AppState,
+    use_color: bool,
+    use_unicode: bool,
+) -> Option<String> {
+    let (reset, bold, dim, green, yellow, red, cyan) = if use_color {
+        (
+            "\x1b[0m", "\x1b[1m", "\x1b[2m", "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[36m",
+        )
+    } else {
+        ("", "", "", "", "", "", "")
+    };
+    let (ok_sym, warn_sym, fail_sym, dash) = if use_unicode {
+        ("✔", "▲", "✘", "—")
+    } else {
+        ("[OK]", "[!!]", "[XX]", "-")
+    };
+
+    if state.phase == RunPhase::Stopping {
+        let code = if state.exit_code != 0 {
+            state.exit_code
+        } else {
+            130
+        };
+        let mut lines = vec![format!(
+            "{bold}{yellow}{warn_sym}{reset} {bold}vm-init interrupted (exit {code}){reset}"
+        )];
+        if let Some(ref path) = state.log_path {
+            lines.push(format!(
+                "  {dim}Log:{reset} {cyan}{}{reset}",
+                path.display()
+            ));
+        }
+        return Some(lines.join("\n"));
+    }
+
+    if !state.is_finished() {
+        return None;
+    }
+
+    let (glyph, color, verdict) = match state.finish_outcome() {
+        FinishOutcome::Success => (ok_sym, green, "complete"),
+        FinishOutcome::Attention => (
+            warn_sym,
+            yellow,
+            match classify_finish_attention(state) {
+                FinishAttentionKind::Drift(_) => "complete (drift)",
+                FinishAttentionKind::Action => "complete (action required)",
+                FinishAttentionKind::Warn => "complete (warnings)",
+            },
+        ),
+        FinishOutcome::Failed => (fail_sym, red, "failed"),
+    };
+    let mode_label = state.finish_mode_verb().to_ascii_lowercase();
+    let elapsed = format_mm_ss(state.run_elapsed);
+
+    let mut ready = 0usize;
+    let mut removed = 0usize;
+    let mut warned = 0usize;
+    let mut actions = 0usize;
+    let mut failed = 0usize;
+    let mut not_run = 0usize;
+    for m in &state.modules {
+        match m.status {
+            ModuleVisualStatus::Ok => ready += 1,
+            ModuleVisualStatus::Removed => removed += 1,
+            ModuleVisualStatus::Warned | ModuleVisualStatus::Drift => warned += 1,
+            ModuleVisualStatus::NeedsAction | ModuleVisualStatus::PendingRemoval => actions += 1,
+            ModuleVisualStatus::Failed => failed += 1,
+            ModuleVisualStatus::NotRun | ModuleVisualStatus::Blocked => not_run += 1,
+            _ => {}
+        }
+    }
+
+    let counts = if state.mode == TuiMode::Plan {
+        let mut parts = vec![format!("{ready} planned")];
+        if removed > 0 {
+            parts.push(format!("{removed} removed"));
+        }
+        if warned > 0 {
+            parts.push(format!("{warned} warn"));
+        }
+        if actions > 0 {
+            parts.push(format!("{actions} action"));
+        }
+        if failed > 0 {
+            parts.push(format!("{failed} failed"));
+        }
+        parts.join(" · ")
+    } else {
+        let mut parts = vec![format!("{ready} ready")];
+        if removed > 0 {
+            parts.push(format!("{removed} removed"));
+        }
+        parts.push(format!("{warned} warn"));
+        parts.push(format!("{actions} action"));
+        parts.push(format!("{failed} failed"));
+        if not_run > 0 {
+            parts.push(format!("{not_run} not run"));
+        }
+        parts.join(" · ")
+    };
+
+    let mut lines = vec![format!(
+        "{bold}{color}{glyph}{reset} {bold}vm-init {mode_label} {verdict}{reset} ({elapsed}) {dash} {counts}"
+    )];
+    if let Some(ref path) = state.log_path {
+        lines.push(format!(
+            "  {dim}Log:{reset} {cyan}{}{reset}",
+            path.display()
+        ));
+    }
+    if state.firewall_countdown.is_some() {
+        lines.push(format!(
+            "  {yellow}Action:{reset} sudo vm-init confirm-firewall"
+        ));
+    } else if !state.failed_modules.is_empty() && !state.mode.is_readonly() {
+        lines.push(format!("  {red}Retry:{reset}  sudo vm-init repair failed"));
+    } else if state.mode.is_readonly() {
+        lines.push(format!(
+            "  {cyan}Apply:{reset}  {}",
+            state.format_apply_hint()
+        ));
+    }
+
+    Some(lines.join("\n"))
+}
+
 /// Run the full-screen `ratatui` TUI event loop with bulletproof terminal cleanup,
 /// live orchestrator event streaming, log file forwarding, `$EDITOR` integration,
 /// graceful `Ctrl+C` cancellation, and `VM_INIT_PROMPT_TIMEOUT` idle timeout.
@@ -394,7 +571,7 @@ pub fn run_tui(initial_mode: TuiMode, mut ctx: TuiLaunchContext) -> Result<i32, 
     // Install panic restoration hook BEFORE entering raw mode or alternate screen.
     install_terminal_panic_hook();
 
-    let mut guard = TerminalGuard::enter(CrosstermTerminalOps)?;
+    let mut guard = TerminalGuard::enter(CrosstermTerminalOps::new(ctx.mouse_enabled))?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
@@ -414,7 +591,8 @@ pub fn run_tui(initial_mode: TuiMode, mut ctx: TuiLaunchContext) -> Result<i32, 
         Redactor::from_env(),
     )
     .with_inventory(ctx.inventory_load_state.clone())
-    .with_purge(ctx.purge);
+    .with_purge(ctx.purge)
+    .with_mouse_enabled(ctx.mouse_enabled);
 
     if let Some(ref notice) = ctx.update_notice {
         state.push_system_log(None, LogLevel::Info, notice);
@@ -462,6 +640,15 @@ pub fn run_tui(initial_mode: TuiMode, mut ctx: TuiLaunchContext) -> Result<i32, 
 
     drop(terminal);
     drop(guard);
+
+    if loop_result.is_ok() {
+        if let Some(recap) = format_tui_exit_recap(&state, !ctx.theme.is_no_color, detect_unicode())
+        {
+            let mut stdout = io::stdout();
+            let _ = writeln!(stdout, "{recap}");
+            let _ = stdout.flush();
+        }
+    }
 
     loop_result
 }
@@ -690,132 +877,39 @@ fn run_tui_event_loop(
         // 4. Draw frame cleanly.
         terminal.draw(|frame| render_ui(frame, state, theme))?;
 
-        // 5. Poll for keyboard/resize events (33ms active / 250ms idle).
+        // 5. Poll for keyboard/mouse/resize events (33ms active / 250ms idle).
         let poll_timeout = state.poll_interval();
         if event::poll(poll_timeout)? {
-            match event::read()? {
-                Event::Key(key_ev) => {
-                    if key_ev.kind == KeyEventKind::Release {
-                        continue;
-                    }
-                    let action = state.handle_key(key_ev);
-                    match action {
-                        UserAction::None => {}
-                        UserAction::SetMouseCapture(_) => {}
-                        UserAction::Quit(code) => {
-                            return Ok(code);
-                        }
-                        UserAction::CancelRun => {
-                            cancel.cancel(130);
-                        }
-                        UserAction::RunPlan => {
-                            if worker.is_none() {
-                                last_worker_mode = Some(RunMode::Plan);
-                                *worker = start_run_worker(
-                                    state,
-                                    &spawn_ctx,
-                                    config_path.as_ref(),
-                                    *config_origin,
-                                    RunMode::Plan,
-                                    None,
-                                    false,
-                                    false,
-                                );
-                            }
-                        }
-                        UserAction::SaveAndApply => {
-                            if worker.is_none() {
-                                if let Some(yaml) =
-                                    commit_setup_config(state, save_config_path, run_id)
-                                {
-                                    *config_yaml = yaml;
-                                    *config_path = Some(save_config_path.to_path_buf());
-                                    *config_origin = ConfigOrigin::SavedConfiguration;
-                                    state.config_path = Some(save_config_path.to_path_buf());
-                                    state.config_dirty = false;
-                                    state.mode = TuiMode::Apply;
-                                    run_deferred_self_install(
-                                        deferred_self_install,
-                                        layout,
-                                        cancel,
-                                        state,
-                                    );
-                                    ensure_deferred_log_open(
-                                        layout,
-                                        run_id,
-                                        log_sink,
-                                        deferred_log,
-                                        state,
-                                    );
-                                    last_worker_mode = Some(RunMode::Apply);
-                                    *worker = start_run_worker(
-                                        state,
-                                        &spawn_ctx,
-                                        config_path.as_ref(),
-                                        *config_origin,
-                                        RunMode::Apply,
-                                        None,
-                                        false,
-                                        false,
-                                    );
-                                }
-                            }
-                        }
-                        UserAction::RestoreModule(module) => {
-                            if worker.is_none() {
-                                last_worker_mode = Some(RunMode::Apply);
-                                *worker = start_run_worker(
-                                    state,
-                                    &spawn_ctx,
-                                    config_path.as_ref(),
-                                    *config_origin,
-                                    RunMode::Apply,
-                                    Some(vec![module]),
-                                    true,
-                                    true,
-                                );
-                            }
-                        }
-                        UserAction::RepairFailed => {
-                            if worker.is_none() && !state.failed_modules.is_empty() {
-                                let failed = state.failed_modules.clone();
-                                last_worker_mode = Some(RunMode::Apply);
-                                *worker = start_run_worker(
-                                    state,
-                                    &spawn_ctx,
-                                    config_path.as_ref(),
-                                    *config_origin,
-                                    RunMode::Apply,
-                                    Some(failed),
-                                    false,
-                                    false,
-                                );
-                            }
-                        }
-                        UserAction::OpenEditor => {
-                            if worker.is_none() {
-                                let edit_res = handle_open_editor(
-                                    guard,
-                                    terminal,
-                                    state,
-                                    config_yaml,
-                                    config_path,
-                                    config_origin,
-                                    save_config_path,
-                                );
-                                // Reset tick & idle clocks unconditionally so time spent in
-                                // `$EDITOR` never counts toward `VM_INIT_PROMPT_TIMEOUT`.
-                                last_tick = Instant::now();
-                                state.reset_idle_timer();
-                                edit_res?;
-                            }
-                        }
-                    }
+            let action = match event::read()? {
+                Event::Key(key_ev) if key_ev.kind != KeyEventKind::Release => {
+                    state.handle_key(key_ev)
                 }
+                Event::Mouse(mouse_ev) => state.handle_mouse(mouse_ev),
                 Event::Resize(_, _) => {
                     // Next loop iteration recomputes responsive layout cleanly.
+                    UserAction::None
                 }
-                _ => {}
+                _ => UserAction::None,
+            };
+            if let Some(code) = dispatch_user_action(
+                action,
+                guard,
+                terminal,
+                state,
+                config_yaml,
+                config_path,
+                config_origin,
+                save_config_path,
+                &spawn_ctx,
+                run_id,
+                log_sink,
+                deferred_log,
+                deferred_self_install,
+                worker,
+                &mut last_worker_mode,
+                &mut last_tick,
+            )? {
+                return Ok(code);
             }
         }
 
@@ -831,6 +925,140 @@ fn run_tui_event_loop(
             last_fw_sync = now;
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_user_action(
+    action: UserAction,
+    guard: &mut TerminalGuard<CrosstermTerminalOps>,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    state: &mut AppState,
+    config_yaml: &mut String,
+    config_path: &mut Option<PathBuf>,
+    config_origin: &mut ConfigOrigin,
+    save_config_path: &Path,
+    spawn_ctx: &WorkerLaunchRef<'_>,
+    run_id: &str,
+    log_sink: &mut Option<LogFileSink>,
+    deferred_log: &mut Option<DeferredLogConfig>,
+    deferred_self_install: &mut Option<DeferredSelfInstall>,
+    worker: &mut Option<ActiveWorker>,
+    last_worker_mode: &mut Option<RunMode>,
+    last_tick: &mut Instant,
+) -> Result<Option<i32>, TuiError> {
+    match action {
+        UserAction::None => {}
+        UserAction::SetMouseCapture(enabled) => {
+            guard.set_mouse_capture(enabled)?;
+        }
+        UserAction::Quit(code) => {
+            return Ok(Some(code));
+        }
+        UserAction::CancelRun => {
+            spawn_ctx.cancel.cancel(130);
+        }
+        UserAction::RunPlan => {
+            if worker.is_none() {
+                *last_worker_mode = Some(RunMode::Plan);
+                *worker = start_run_worker(
+                    state,
+                    spawn_ctx,
+                    config_path.as_ref(),
+                    *config_origin,
+                    RunMode::Plan,
+                    None,
+                    false,
+                    false,
+                );
+            }
+        }
+        UserAction::SaveAndApply => {
+            if worker.is_none() {
+                if let Some(yaml) = commit_setup_config(state, save_config_path, run_id) {
+                    *config_yaml = yaml;
+                    *config_path = Some(save_config_path.to_path_buf());
+                    *config_origin = ConfigOrigin::SavedConfiguration;
+                    state.config_path = Some(save_config_path.to_path_buf());
+                    state.config_dirty = false;
+                    state.mode = TuiMode::Apply;
+                    run_deferred_self_install(
+                        deferred_self_install,
+                        spawn_ctx.layout,
+                        spawn_ctx.cancel,
+                        state,
+                    );
+                    ensure_deferred_log_open(
+                        spawn_ctx.layout,
+                        run_id,
+                        log_sink,
+                        deferred_log,
+                        state,
+                    );
+                    *last_worker_mode = Some(RunMode::Apply);
+                    *worker = start_run_worker(
+                        state,
+                        spawn_ctx,
+                        config_path.as_ref(),
+                        *config_origin,
+                        RunMode::Apply,
+                        None,
+                        false,
+                        false,
+                    );
+                }
+            }
+        }
+        UserAction::RestoreModule(module) => {
+            if worker.is_none() {
+                *last_worker_mode = Some(RunMode::Apply);
+                *worker = start_run_worker(
+                    state,
+                    spawn_ctx,
+                    config_path.as_ref(),
+                    *config_origin,
+                    RunMode::Apply,
+                    Some(vec![module]),
+                    true,
+                    true,
+                );
+            }
+        }
+        UserAction::RepairFailed => {
+            if worker.is_none() && !state.failed_modules.is_empty() {
+                let failed = state.failed_modules.clone();
+                *last_worker_mode = Some(RunMode::Apply);
+                *worker = start_run_worker(
+                    state,
+                    spawn_ctx,
+                    config_path.as_ref(),
+                    *config_origin,
+                    RunMode::Apply,
+                    Some(failed),
+                    false,
+                    false,
+                );
+            }
+        }
+        UserAction::OpenEditor => {
+            if worker.is_none() {
+                let edit_res = handle_open_editor(
+                    guard,
+                    terminal,
+                    state,
+                    config_yaml,
+                    config_path,
+                    config_origin,
+                    save_config_path,
+                );
+                // Reset tick & idle clocks unconditionally so time spent in
+                // `$EDITOR` never counts toward `VM_INIT_PROMPT_TIMEOUT`.
+                *last_tick = Instant::now();
+                state.reset_idle_timer();
+                edit_res?;
+            }
+        }
+    }
+    Ok(None)
 }
 
 struct WorkerLaunchRef<'a> {

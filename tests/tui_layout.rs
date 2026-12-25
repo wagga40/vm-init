@@ -2,7 +2,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,8 +33,9 @@ use vm_init::tui::state::{
 };
 use vm_init::tui::theme::{Theme, ThemeId};
 use vm_init::tui::{
-    commit_setup_config, install_scoped_panic_restore_hook, render_ui, run_deferred_self_install,
-    run_with_worker_cleanup, ActiveWorker, DeferredSelfInstall, TerminalGuard, TerminalOps,
+    commit_setup_config, format_tui_exit_recap, install_scoped_panic_restore_hook, render_ui,
+    run_deferred_self_install, run_with_worker_cleanup, ActiveWorker, DeferredSelfInstall,
+    TerminalGuard, TerminalOps,
 };
 
 fn sample_config() -> Config {
@@ -539,17 +540,62 @@ fn tui_renders_running_progress_ssh_countdown_and_drift_diff_cleanly() {
 struct MockTerminalOps {
     enter_calls: Arc<AtomicUsize>,
     leave_calls: Arc<AtomicUsize>,
+    mouse_enabled: bool,
+    mouse_states: Arc<Mutex<Vec<bool>>>,
+    disable_mouse_on_leave: Arc<AtomicUsize>,
+}
+
+impl MockTerminalOps {
+    fn new(
+        mouse_enabled: bool,
+        enter_calls: Arc<AtomicUsize>,
+        leave_calls: Arc<AtomicUsize>,
+        mouse_states: Arc<Mutex<Vec<bool>>>,
+        disable_mouse_on_leave: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            enter_calls,
+            leave_calls,
+            mouse_enabled,
+            mouse_states,
+            disable_mouse_on_leave,
+        }
+    }
 }
 
 impl TerminalOps for MockTerminalOps {
     fn enter(&mut self) -> io::Result<()> {
         self.enter_calls.fetch_add(1, Ordering::SeqCst);
+        if self.mouse_enabled {
+            self.mouse_states
+                .lock()
+                .expect("mouse_states mutex")
+                .push(true);
+        }
         Ok(())
     }
 
     fn leave(&mut self) -> io::Result<()> {
         self.leave_calls.fetch_add(1, Ordering::SeqCst);
+        self.disable_mouse_on_leave.fetch_add(1, Ordering::SeqCst);
+        self.mouse_states
+            .lock()
+            .expect("mouse_states mutex")
+            .push(false);
         Ok(())
+    }
+
+    fn set_mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
+        self.mouse_enabled = enabled;
+        self.mouse_states
+            .lock()
+            .expect("mouse_states mutex")
+            .push(enabled);
+        Ok(())
+    }
+
+    fn set_mouse_preference(&mut self, enabled: bool) {
+        self.mouse_enabled = enabled;
     }
 }
 
@@ -558,11 +604,16 @@ fn terminal_restore_guard_restores_on_drop_and_panic() {
     // 1. Normal drop + suspend/resume cycle.
     let enter_calls = Arc::new(AtomicUsize::new(0));
     let leave_calls = Arc::new(AtomicUsize::new(0));
+    let mouse_states = Arc::new(Mutex::new(Vec::new()));
+    let disable_mouse_on_leave = Arc::new(AtomicUsize::new(0));
     {
-        let mut guard = TerminalGuard::enter(MockTerminalOps {
-            enter_calls: Arc::clone(&enter_calls),
-            leave_calls: Arc::clone(&leave_calls),
-        })
+        let mut guard = TerminalGuard::enter(MockTerminalOps::new(
+            true,
+            Arc::clone(&enter_calls),
+            Arc::clone(&leave_calls),
+            Arc::clone(&mouse_states),
+            Arc::clone(&disable_mouse_on_leave),
+        ))
         .expect("enter must succeed");
         assert_eq!(enter_calls.load(Ordering::SeqCst), 1);
         assert_eq!(leave_calls.load(Ordering::SeqCst), 0);
@@ -582,6 +633,8 @@ fn terminal_restore_guard_restores_on_drop_and_panic() {
     // 2. Panic unwinding: BOTH panic hook AND TerminalGuard::drop restore cleanly.
     let panic_enter = Arc::new(AtomicUsize::new(0));
     let panic_leave = Arc::new(AtomicUsize::new(0));
+    let panic_mouse_states = Arc::new(Mutex::new(Vec::new()));
+    let panic_disable_mouse = Arc::new(AtomicUsize::new(0));
     let hook_fired = Arc::new(AtomicBool::new(false));
     let hook_flag = Arc::clone(&hook_fired);
 
@@ -589,10 +642,13 @@ fn terminal_restore_guard_restores_on_drop_and_panic() {
         let _panic_hook = install_scoped_panic_restore_hook(move || {
             hook_flag.store(true, Ordering::SeqCst);
         });
-        let _guard = TerminalGuard::enter(MockTerminalOps {
-            enter_calls: Arc::clone(&panic_enter),
-            leave_calls: Arc::clone(&panic_leave),
-        })
+        let _guard = TerminalGuard::enter(MockTerminalOps::new(
+            true,
+            Arc::clone(&panic_enter),
+            Arc::clone(&panic_leave),
+            Arc::clone(&panic_mouse_states),
+            Arc::clone(&panic_disable_mouse),
+        ))
         .expect("enter must succeed");
         panic!("simulated TUI panic");
     }));
@@ -606,6 +662,287 @@ fn terminal_restore_guard_restores_on_drop_and_panic() {
         panic_leave.load(Ordering::SeqCst),
         1,
         "TerminalGuard::drop must run during stack unwind on panic"
+    );
+}
+
+#[test]
+fn terminal_guard_manages_mouse_capture_across_toggle_editor_suspend_drop_and_panic() {
+    let enter_calls = Arc::new(AtomicUsize::new(0));
+    let leave_calls = Arc::new(AtomicUsize::new(0));
+    let mouse_states = Arc::new(Mutex::new(Vec::new()));
+    let disable_mouse_on_leave = Arc::new(AtomicUsize::new(0));
+
+    {
+        let mut guard = TerminalGuard::enter(MockTerminalOps::new(
+            true,
+            Arc::clone(&enter_calls),
+            Arc::clone(&leave_calls),
+            Arc::clone(&mouse_states),
+            Arc::clone(&disable_mouse_on_leave),
+        ))
+        .expect("enter must succeed");
+        assert_eq!(*mouse_states.lock().expect("lock"), vec![true]);
+
+        // Toggle off live -> disables mouse capture.
+        guard
+            .set_mouse_capture(false)
+            .expect("disable mouse capture");
+        assert_eq!(*mouse_states.lock().expect("lock"), vec![true, false]);
+
+        // Suspend (`$EDITOR`) -> leaves and unconditionally disables mouse;
+        // resume -> enters WITHOUT re-enabling mouse (honoring paused preference).
+        guard.suspend().expect("suspend");
+        assert_eq!(disable_mouse_on_leave.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *mouse_states.lock().expect("lock"),
+            vec![true, false, false]
+        );
+        guard.resume().expect("resume");
+        assert_eq!(enter_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *mouse_states.lock().expect("lock"),
+            vec![true, false, false],
+            "resume must not re-enable mouse capture when user paused it"
+        );
+
+        // Toggle on live -> enables mouse; suspend -> disables; resume -> re-enables.
+        guard.set_mouse_capture(true).expect("enable mouse capture");
+        assert_eq!(
+            *mouse_states.lock().expect("lock"),
+            vec![true, false, false, true]
+        );
+        guard.suspend().expect("suspend with mouse on");
+        assert_eq!(disable_mouse_on_leave.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *mouse_states.lock().expect("lock"),
+            vec![true, false, false, true, false]
+        );
+
+        // Updating preference while suspended must NOT emit live capture, and resume honors it.
+        guard
+            .set_mouse_capture(false)
+            .expect("pause preference while suspended");
+        assert_eq!(
+            *mouse_states.lock().expect("lock"),
+            vec![true, false, false, true, false],
+            "set_mouse_capture while suspended must not emit live mouse toggle"
+        );
+        guard.resume().expect("resume honoring suspended pause");
+        assert_eq!(
+            *mouse_states.lock().expect("lock"),
+            vec![true, false, false, true, false],
+            "resume must honor mouse preference changed while suspended"
+        );
+
+        // Re-enable while suspended, then resume -> enters WITH mouse enabled.
+        guard.suspend().expect("suspend again");
+        assert_eq!(disable_mouse_on_leave.load(Ordering::SeqCst), 3);
+        guard
+            .set_mouse_capture(true)
+            .expect("enable preference while suspended");
+        guard.resume().expect("resume with mouse enabled");
+        assert_eq!(
+            *mouse_states.lock().expect("lock"),
+            vec![true, false, false, true, false, false, true]
+        );
+    }
+
+    // Drop unconditionally leaves and disables mouse capture.
+    assert_eq!(disable_mouse_on_leave.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        *mouse_states.lock().expect("lock"),
+        vec![true, false, false, true, false, false, true, false]
+    );
+
+    // Panic unwind disables mouse capture via drop AND runs panic hook.
+    let panic_enter = Arc::new(AtomicUsize::new(0));
+    let panic_leave = Arc::new(AtomicUsize::new(0));
+    let panic_mouse = Arc::new(Mutex::new(Vec::new()));
+    let panic_disable = Arc::new(AtomicUsize::new(0));
+    let hook_fired = Arc::new(AtomicBool::new(false));
+    let hook_flag = Arc::clone(&hook_fired);
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _panic_hook = install_scoped_panic_restore_hook(move || {
+            hook_flag.store(true, Ordering::SeqCst);
+        });
+        let _guard = TerminalGuard::enter(MockTerminalOps::new(
+            true,
+            Arc::clone(&panic_enter),
+            Arc::clone(&panic_leave),
+            Arc::clone(&panic_mouse),
+            Arc::clone(&panic_disable),
+        ))
+        .expect("enter must succeed");
+        panic!("simulated mouse panic");
+    }));
+
+    assert!(res.is_err());
+    assert!(hook_fired.load(Ordering::SeqCst));
+    assert_eq!(panic_leave.load(Ordering::SeqCst), 1);
+    assert_eq!(panic_disable.load(Ordering::SeqCst), 1);
+    assert_eq!(*panic_mouse.lock().expect("lock"), vec![true, false]);
+}
+
+#[test]
+fn format_tui_exit_recap_covers_setup_clean_removed_attention_failed_and_interrupted() {
+    // 1. Setup quit before running -> None.
+    let setup = make_state(TuiMode::Setup);
+    assert_eq!(format_tui_exit_recap(&setup, false, true), None);
+    assert_eq!(format_tui_exit_recap(&setup, true, false), None);
+
+    // 2. Finished clean Apply (with removed > 0 and log_path).
+    let mut clean = make_state(TuiMode::Apply);
+    let mut clean_summary = dummy_summary(
+        RunMode::Apply,
+        vec![
+            ModuleRunRecord {
+                module: ModuleId::Apt,
+                status: ModuleStatus::Ok,
+                detail: "ready".to_string(),
+                elapsed_ms: 1000,
+                last_outcome: String::new(),
+            },
+            ModuleRunRecord {
+                module: ModuleId::Docker,
+                status: ModuleStatus::Removed,
+                detail: "removed".to_string(),
+                elapsed_ms: 500,
+                last_outcome: String::new(),
+            },
+        ],
+        0,
+    );
+    clean_summary.elapsed_ms = 65_000;
+    clean.apply_summary(&clean_summary);
+
+    let plain_ascii = format_tui_exit_recap(&clean, false, false).expect("clean recap");
+    assert!(
+        !plain_ascii.contains("\x1b["),
+        "no ANSI when use_color=false"
+    );
+    assert!(plain_ascii.contains("[OK]"), "{plain_ascii}");
+    assert!(plain_ascii.contains("complete"), "{plain_ascii}");
+    assert!(plain_ascii.contains("01:05"), "{plain_ascii}");
+    assert!(plain_ascii.contains("1 ready"), "{plain_ascii}");
+    assert!(plain_ascii.contains("1 removed"), "{plain_ascii}");
+    assert!(
+        plain_ascii.contains("Log: /opt/vm-init/logs/vm-init-test.log"),
+        "{plain_ascii}"
+    );
+
+    let colored_unicode = format_tui_exit_recap(&clean, true, true).expect("colored recap");
+    assert!(
+        colored_unicode.contains("\x1b["),
+        "ANSI escapes expected when use_color=true: {colored_unicode}"
+    );
+    assert!(colored_unicode.contains('✔'), "{colored_unicode}");
+    assert!(
+        colored_unicode.contains("01:05")
+            && colored_unicode.contains("1 ready")
+            && colored_unicode.contains("1 removed")
+            && colored_unicode.contains("/opt/vm-init/logs/vm-init-test.log"),
+        "{colored_unicode}"
+    );
+
+    // 3. Finished Apply with pending firewall countdown -> confirm-firewall hint.
+    let mut fw = make_state(TuiMode::Apply);
+    let mut fw_summary = dummy_summary(
+        RunMode::Apply,
+        vec![ModuleRunRecord {
+            module: ModuleId::Ufw,
+            status: ModuleStatus::NeedsAction,
+            detail: "confirm firewall".to_string(),
+            elapsed_ms: 800,
+            last_outcome: String::new(),
+        }],
+        0,
+    );
+    fw_summary.elapsed_ms = 12_000;
+    fw.apply_event(&AppEvent::FirewallCountdown {
+        seconds_remaining: 90,
+        total_seconds: 120,
+    });
+    fw.apply_summary(&fw_summary);
+    let fw_recap = format_tui_exit_recap(&fw, false, true).expect("firewall recap");
+    assert!(fw_recap.contains('▲'), "{fw_recap}");
+    assert!(
+        fw_recap.contains("sudo vm-init confirm-firewall"),
+        "{fw_recap}"
+    );
+    assert!(fw_recap.contains("00:12"), "{fw_recap}");
+
+    // 4. Finished Failed run -> repair failed hint.
+    let mut failed = make_state(TuiMode::Apply);
+    let mut failed_summary = dummy_summary(
+        RunMode::Apply,
+        vec![ModuleRunRecord {
+            module: ModuleId::Docker,
+            status: ModuleStatus::Failed,
+            detail: "failed".to_string(),
+            elapsed_ms: 2000,
+            last_outcome: String::new(),
+        }],
+        1,
+    );
+    failed_summary.failed_modules = vec![ModuleId::Docker];
+    failed_summary.elapsed_ms = 4_000;
+    failed.apply_summary(&failed_summary);
+    let failed_recap = format_tui_exit_recap(&failed, false, true).expect("failed recap");
+    assert!(failed_recap.contains('✘'), "{failed_recap}");
+    assert!(failed_recap.contains("failed"), "{failed_recap}");
+    assert!(
+        failed_recap.contains("sudo vm-init repair failed"),
+        "{failed_recap}"
+    );
+
+    // 5. Finished read-only Plan and Status -> copyable sudo vm-init apply hint.
+    for mode in [TuiMode::Plan, TuiMode::Status] {
+        let mut ro = make_state(mode);
+        let run_mode = mode.run_mode();
+        let ro_summary = dummy_summary(
+            run_mode,
+            vec![ModuleRunRecord {
+                module: ModuleId::Apt,
+                status: ModuleStatus::Ok,
+                detail: "ok".to_string(),
+                elapsed_ms: 300,
+                last_outcome: String::new(),
+            }],
+            0,
+        );
+        ro.apply_summary(&ro_summary);
+        let ro_recap = format_tui_exit_recap(&ro, false, false).expect("readonly recap");
+        assert!(
+            ro_recap.contains(
+                "sudo vm-init apply --config /opt/vm-init/config/vm-init.yml --user alice"
+            ),
+            "{mode:?} recap missing apply hint: {ro_recap}"
+        );
+        if mode == TuiMode::Plan {
+            assert!(ro_recap.contains("1 planned"), "{ro_recap}");
+        } else {
+            assert!(ro_recap.contains("1 ready"), "{ro_recap}");
+        }
+    }
+
+    // 6. Interrupted (RunPhase::Stopping) -> interrupted (exit 130) and log path.
+    let mut stopping = make_state(TuiMode::Apply);
+    stopping.apply_event(&AppEvent::ModuleStarted {
+        module: ModuleId::Apt,
+        index: 1,
+        total: 3,
+    });
+    assert_eq!(stopping.handle_key(ctrl_c()), UserAction::CancelRun);
+    assert_eq!(stopping.phase, RunPhase::Stopping);
+    let stop_recap = format_tui_exit_recap(&stopping, false, true).expect("stopping recap");
+    assert!(
+        stop_recap.contains("interrupted (exit 130)"),
+        "{stop_recap}"
+    );
+    assert!(
+        stop_recap.contains("Log: /opt/vm-init/logs/vm-init-test.log"),
+        "{stop_recap}"
     );
 }
 

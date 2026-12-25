@@ -557,6 +557,7 @@ fn run_readonly_command(args: &CliArgs, mode: RunMode) -> Result<i32> {
             deferred_log: None,
             deferred_self_install: None,
             update_notice,
+            mouse_enabled: !args.no_mouse,
         };
         return Ok(run_tui(tui_mode, ctx)?);
     }
@@ -873,6 +874,7 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
                 None
             },
             update_notice,
+            mouse_enabled: !args.no_mouse,
         };
         return Ok(run_tui(tui_mode, ctx)?);
     }
