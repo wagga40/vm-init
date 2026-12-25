@@ -953,7 +953,7 @@ pub fn confirm_firewall(
     }
 
     let stop_out = runner.probe("systemctl", &["stop", ROLLBACK_TIMER])?;
-    if !stop_out.success() {
+    if !stop_out.success() && !is_timer_inactive_or_not_loaded(runner, &stop_out.stderr) {
         return Err(ModuleError::CommandFailed {
             command: format!("systemctl stop {ROLLBACK_TIMER}"),
             message: stop_out.stderr.trim().to_string(),
@@ -961,11 +961,19 @@ pub fn confirm_firewall(
         .into());
     }
 
-    // Re-check pending marker after stopping the timer (shares firewall.lock with rollback).
+    // Re-check pending marker and rollback-started after stopping the timer
+    // (shares firewall.lock with rollback).
     if !pending_path.is_file() {
         return Err(ModuleError::VerificationFailed(
             "The rollback already started; check firewall status before applying again".to_string(),
         )
+        .into());
+    }
+    if snapshot.join("rollback-started").exists() {
+        return Err(ModuleError::VerificationFailed(format!(
+            "Rollback started but did not complete. Inspect ufw status; backup retained at {}",
+            snapshot.display()
+        ))
         .into());
     }
 
@@ -1198,6 +1206,24 @@ fn remove_if_exists(path: &Path) -> Result<()> {
         }
         .into()),
     }
+}
+
+fn is_timer_inactive_or_not_loaded(runner: &dyn CommandRunner, stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("not loaded")
+        || lower.contains("not found")
+        || lower.contains("does not exist")
+    {
+        return true;
+    }
+    runner
+        .probe("systemctl", &["is-active", ROLLBACK_TIMER])
+        .is_ok_and(|out| {
+            matches!(
+                out.stdout.trim(),
+                "inactive" | "dead" | "failed" | "unknown"
+            )
+        })
 }
 
 fn acquire_firewall_lock(state_dir: &Path) -> Result<FileLock> {

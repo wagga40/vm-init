@@ -171,6 +171,9 @@ impl Module for DnsModule {
             return Err(err);
         }
 
+        let orig_path = state_dir.join("dns-original");
+        let mut created_original = false;
+
         let res: Result<()> = (|| {
             if let Err(err) = install_dnsproxy_binary(ctx) {
                 ctx.emit_log(
@@ -199,19 +202,19 @@ impl Module for DnsModule {
                 &ctx.config.dns.server,
             )?;
 
-            let orig_path = state_dir.join("dns-original");
-            if !orig_path.is_dir() {
-                copy_entry_preserving(&snapshot, &orig_path).map_err(|source| ModuleError::Io {
-                    path: orig_path,
-                    source,
-                })?;
-            }
-
             if !verify_dns(ctx)? {
                 return Err(ModuleError::VerificationFailed(
                     "DNS post-apply verification failed".to_string(),
                 )
                 .into());
+            }
+
+            if !orig_path.is_dir() {
+                copy_entry_preserving(&snapshot, &orig_path).map_err(|source| ModuleError::Io {
+                    path: orig_path.clone(),
+                    source,
+                })?;
+                created_original = true;
             }
             ctx.reconciler
                 .accept(ModuleId::Dns, DNS_KEY, None, &desired, &desired, true)?;
@@ -219,6 +222,9 @@ impl Module for DnsModule {
         })();
 
         if let Err(err) = res {
+            if created_original {
+                let _ = fs::remove_dir_all(&orig_path);
+            }
             ctx.emit_log(
                 Some(ModuleId::Dns),
                 LogLevel::Warn,

@@ -1160,3 +1160,420 @@ fn recover_dns_restores_original_snapshot_and_supports_offline_fallback() {
         .collect();
     assert_eq!(reverts, vec!["eth0".to_string(), "veth1".to_string()]);
 }
+
+#[derive(Default)]
+struct CountingSendSystem {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl CmdExec for CountingSendSystem {
+    fn run_capture(&self, program: &str, args: &[&str]) -> Result<CmdOutput, ReconcileError> {
+        self.probe(program, args).map_err(Into::into)
+    }
+
+    fn run_status(&self, _program: &str, _args: &[&str]) -> Result<i32, ReconcileError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(0)
+    }
+
+    fn is_installed(&self, program: &str) -> bool {
+        program == "ufw"
+    }
+}
+
+impl CommandRunner for CountingSendSystem {
+    fn run(&self, _program: &str, _args: &[&str]) -> Result<CmdOutput, RuntimeError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ok_out("")
+    }
+
+    fn run_quiet(&self, _program: &str, _args: &[&str]) -> Result<CmdOutput, RuntimeError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ok_out("")
+    }
+
+    fn probe(&self, _program: &str, _args: &[&str]) -> Result<CmdOutput, RuntimeError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ok_out("")
+    }
+
+    fn run_apt(&self, _args: &[&str]) -> Result<CmdOutput, RuntimeError> {
+        ok_out("")
+    }
+
+    fn write_user_file(
+        &self,
+        _account: &TargetAccount,
+        _dest: &Path,
+        _content: &[u8],
+    ) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    fn run_as_user(
+        &self,
+        _account: &TargetAccount,
+        _program: &str,
+        _args: &[&str],
+    ) -> Result<CmdOutput, RuntimeError> {
+        ok_out("")
+    }
+
+    fn dpkg_arch(&self) -> Result<String, RuntimeError> {
+        Ok("amd64".to_string())
+    }
+
+    fn as_cmd_exec(&self) -> &dyn CmdExec {
+        self
+    }
+}
+
+#[test]
+fn ufw_confirm_handles_unloaded_timer_and_serializes_with_firewall_lock() {
+    let tmp = tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let snap = state_dir.join("firewall.race1");
+    fs::create_dir_all(&snap).expect("mkdir snap");
+    fs::write(snap.join("ready"), b"").expect("write ready");
+    fs::write(
+        snap.join("baseline.json"),
+        b"{\"schema_version\":1,\"desired\":\"d\",\"observed\":\"d\",\"run_id\":\"run-race\"}\n",
+    )
+    .expect("write baseline");
+    let pending_path = state_dir.join("firewall-pending");
+    let deadline_path = state_dir.join("firewall-deadline");
+    let result_path = state_dir.join("firewall-result");
+    let orig_ssh = "198.51.100.10 4000 192.0.2.1 22";
+    let new_ssh = "198.51.100.10 4001 192.0.2.1 22";
+    fs::write(
+        &pending_path,
+        format!("{}\n{orig_ssh}\nrun-race\n", snap.display()),
+    )
+    .expect("write pending");
+    fs::write(&deadline_path, "9999999999\n").expect("write deadline");
+
+    // 1. If systemctl stop fails for an unrelated error while the timer is still active,
+    // confirm_firewall must abort and keep firewall-pending intact.
+    let sys_stop_err =
+        FakeSystem::new(&["systemctl"]).with_probe(|prog, args| match (prog, args) {
+            ("systemctl", ["stop", "vm-init-firewall-rollback.timer"]) => {
+                fail_out(1, "Permission denied")
+            }
+            ("systemctl", ["is-active", "vm-init-firewall-rollback.timer"]) => ok_out("active\n"),
+            _ => ok_out(""),
+        });
+    let err = confirm_firewall(&state_dir, &sys_stop_err, Some(new_ssh), None)
+        .expect_err("stop failure with active timer must abort");
+    assert!(err.to_string().contains("Permission denied"));
+    assert!(pending_path.is_file());
+
+    // 2. If the --collect timer already unloaded right as confirm_firewall holds firewall.lock
+    // (while firewall-pending still exists and rollback-started does not), confirmation succeeds.
+    let sys_unloaded =
+        FakeSystem::new(&["systemctl"]).with_probe(|prog, args| match (prog, args) {
+            ("systemctl", ["stop", "vm-init-firewall-rollback.timer"]) => {
+                fail_out(5, "Unit vm-init-firewall-rollback.timer not loaded.")
+            }
+            _ => ok_out(""),
+        });
+    confirm_firewall(&state_dir, &sys_unloaded, Some(new_ssh), None)
+        .expect("unloaded timer must still allow confirmation");
+    assert!(!pending_path.exists());
+    assert!(!deadline_path.exists());
+    assert!(!snap.exists());
+    assert_eq!(
+        fs::read_to_string(&result_path).expect("result"),
+        "run-race confirmed\n"
+    );
+    assert!(state_dir.join("baselines/ufw.configuration.json").is_file());
+
+    // 3. Holding firewall.lock causes confirm_firewall to fail busy, causes
+    // internal_ufw_rollback to time out with LockBusy when held past its deadline,
+    // and causes a waiting rollback thread to exit cleanly as a no-op once
+    // confirmation removes firewall-pending before releasing the lock.
+    let snap2 = state_dir.join("firewall.race2");
+    fs::create_dir_all(&snap2).expect("mkdir snap2");
+    fs::write(snap2.join("ready"), b"").expect("write ready2");
+    fs::write(
+        &pending_path,
+        format!("{}\n{orig_ssh}\nrun-lock\n", snap2.display()),
+    )
+    .expect("write pending2");
+
+    let fw_lock = FileLock::try_acquire(&state_dir.join("firewall.lock")).expect("hold fw lock");
+    let busy_err = confirm_firewall(&state_dir, &sys_unloaded, Some(new_ssh), None)
+        .expect_err("confirm must fail busy while firewall.lock is held");
+    assert!(busy_err.to_string().contains("still running"));
+
+    let timeout_sys = CountingSendSystem::default();
+    let timeout_err =
+        internal_ufw_rollback(&state_dir, &snap2, &timeout_sys, Duration::from_millis(80))
+            .expect_err("rollback must time out while firewall.lock is held");
+    assert!(
+        matches!(
+            timeout_err.downcast_ref::<RuntimeError>(),
+            Some(RuntimeError::LockBusy(_))
+        ),
+        "expected LockBusy, got: {timeout_err}"
+    );
+    assert_eq!(
+        timeout_sys.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    let state_thread = state_dir.clone();
+    let snap_thread = snap2.clone();
+    let waiter_sys = std::sync::Arc::new(CountingSendSystem::default());
+    let waiter_sys_thread = waiter_sys.clone();
+    let handle = std::thread::spawn(move || {
+        internal_ufw_rollback(
+            &state_thread,
+            &snap_thread,
+            waiter_sys_thread.as_ref(),
+            Duration::from_secs(2),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    fs::remove_file(&pending_path).expect("simulate confirmation clearing pending");
+    drop(fw_lock);
+    handle
+        .join()
+        .expect("join rollback thread")
+        .expect("rollback exits cleanly as no-op after confirm");
+    assert_eq!(
+        waiter_sys.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+#[test]
+fn dns_does_not_create_dns_original_when_verify_dns_fails() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let resolv_conf = tmp.path().join("etc/resolv.conf");
+    fs::create_dir_all(resolv_conf.parent().expect("etc")).expect("mkdir etc");
+    fs::write(&resolv_conf, "nameserver 1.0.0.1\n").expect("write orig resolv.conf");
+
+    let cfg = load_and_validate(
+        r#"
+dns:
+  enabled: true
+  server: https://dns.google/dns-query
+  listen_address: "127.0.0.1"
+  listen_port: 5353
+  bootstrap: [8.8.8.8]
+"#,
+    )
+    .expect("cfg");
+
+    let active_dnsproxy = Rc::new(RefCell::new(false));
+    let proxy_probe = active_dnsproxy.clone();
+    let proxy_restart = active_dnsproxy.clone();
+    let sys = FakeSystem::new(&[
+        "dnsproxy",
+        "dpkg",
+        "systemctl",
+        "getent",
+        "ss",
+        "dig",
+        "resolvectl",
+        "ip",
+    ])
+    .with_probe(move |prog, args| match (prog, args) {
+        ("systemctl", ["is-enabled", "dnsproxy" | "vm-init-dns-pin" | "systemd-resolved"]) => {
+            ok_out("enabled\n")
+        }
+        ("systemctl", ["is-enabled", "--quiet", _]) => ok_out(""),
+        ("systemctl", ["is-active", "--quiet", "dnsproxy"]) => {
+            if *proxy_probe.borrow() {
+                ok_out("")
+            } else {
+                fail_out(3, "inactive")
+            }
+        }
+        ("systemctl", ["is-active", "--quiet", "systemd-resolved"]) => ok_out(""),
+        ("systemctl", ["restart", "dnsproxy"]) => {
+            *proxy_restart.borrow_mut() = true;
+            ok_out("")
+        }
+        ("systemctl", ["show", "dnsproxy", "--property=ExecStart", "--value"]) => ok_out(
+            "{ path=/usr/local/bin/dnsproxy ; argv[]=/usr/local/bin/dnsproxy --upstream=https://dns.google/dns-query --listen=127.0.0.1 --port=5353 --bootstrap 8.8.8.8 --cache --upstream-mode=parallel ; }\n",
+        ),
+        ("systemctl", ["list-unit-files", "systemd-resolved.service"]) => {
+            ok_out("systemd-resolved.service enabled\n")
+        }
+        ("systemctl", ["cat", "systemd-resolved.service"]) => ok_out("[Unit]\n"),
+        ("ss", ["-lunH", "sport = :5353"]) => ok_out("UNCONN 0 0 127.0.0.1:5353 0.0.0.0:*\n"),
+        ("resolvectl", ["dns"]) => ok_out("Global: 127.0.0.1:5353\nLink 2 (eth0): 127.0.0.1:5353\n"),
+        ("resolvectl", ["domain"]) => ok_out("Global:\nLink 2 (eth0): ~.\n"),
+        ("resolvectl", ["default-route"]) => ok_out("Link 2 (eth0): yes\n"),
+        ("ip", ["-4", "route", "show", "default"]) => ok_out("default via 192.0.2.1 dev eth0\n"),
+        ("ip", ["-6", "route", "show", "default"]) => ok_out(""),
+        // Routing passes, but verify_dns fails on getent!
+        ("getent", ["hosts", "example.com"]) => fail_out(2, "name resolution failed"),
+        ("dig", _) => ok_out("93.184.216.34\n"),
+        _ => ok_out(""),
+    });
+
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut ctx = make_ctx(
+        &cfg,
+        &layout,
+        &state,
+        &mut rec,
+        &sys,
+        &[],
+        ModuleFlags::default(),
+        None,
+        Some(tmp.path().to_path_buf()),
+    );
+    let err = DnsModule
+        .apply(&mut ctx)
+        .expect_err("verify_dns failure must fail and roll back");
+    assert!(
+        err.to_string()
+            .contains("DNS post-apply verification failed"),
+        "unexpected err: {err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&resolv_conf).expect("restored resolv.conf"),
+        "nameserver 1.0.0.1\n"
+    );
+    assert!(!tmp
+        .path()
+        .join("etc/systemd/system/dnsproxy.service")
+        .exists());
+    assert!(
+        !layout.state_dir.join("dns-original").exists(),
+        "dns-original must not be left behind after verify_dns fails"
+    );
+}
+
+#[test]
+fn fail2ban_active_reload_and_yaml_change_when_live_policy_matches_previous_file() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let f2b_mod = Fail2banModule;
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+
+    let cfg_v1 = load_and_validate(
+        r#"
+fail2ban:
+  enabled: true
+  bantime: 1h
+  findtime: 10m
+  maxretry: 5
+  backend: systemd
+  banaction: auto
+  ignoreip: [127.0.0.1/8, "::1"]
+  jails:
+    sshd:
+      enabled: true
+"#,
+    )
+    .expect("cfg v1");
+
+    let live_maxretry = Rc::new(RefCell::new("5".to_string()));
+    let next_maxretry = Rc::new(RefCell::new("5".to_string()));
+    let maxretry_probe = live_maxretry.clone();
+    let maxretry_reload = live_maxretry.clone();
+    let next_reload = next_maxretry.clone();
+
+    let sys = FakeSystem::new(&["apt-get", "systemctl", "ufw", "fail2ban-client"])
+        .with_probe(move |prog, args| match (prog, args) {
+            ("systemctl", ["is-enabled", "fail2ban"]) => ok_out("enabled\n"),
+            ("fail2ban-client", ["status", "sshd"]) => ok_out("Status for the jail: sshd\n"),
+            ("fail2ban-client", ["get", "sshd", "bantime"]) => ok_out("3600\n"),
+            ("fail2ban-client", ["get", "sshd", "findtime"]) => ok_out("600\n"),
+            ("fail2ban-client", ["get", "sshd", "maxretry"]) => {
+                ok_out(&format!("{}\n", maxretry_probe.borrow()))
+            }
+            ("fail2ban-client", ["get", "sshd", "actions"]) => ok_out("ufw\n"),
+            ("fail2ban-client", ["get", "sshd", "ignoreip"]) => ok_out("|- 127.0.0.1/8\n`- ::1\n"),
+            ("fail2ban-client", ["-d"]) => ok_out("['add', 'sshd', 'systemd']\n"),
+            ("fail2ban-client", ["get", "sshd", "journalmatch"]) => {
+                ok_out("_SYSTEMD_UNIT=sshd.service\n")
+            }
+            _ => ok_out(""),
+        })
+        .with_run(move |prog, args| {
+            if prog == "fail2ban-client" && args == ["reload", "--restart"] {
+                *maxretry_reload.borrow_mut() = next_reload.borrow().clone();
+            }
+            ok_out("")
+        })
+        .with_status(|_, _| 0);
+
+    // First apply with fail2ban-client installed returns Ok and checks sshd jail loaded.
+    {
+        let mut ctx = make_ctx(
+            &cfg_v1,
+            &layout,
+            &state,
+            &mut rec,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = f2b_mod.apply(&mut ctx).expect("fail2ban initial apply");
+        assert_eq!(outcome, ModuleOutcome::Ok);
+        assert!(ctx.notes.is_empty());
+    }
+    let config_path = tmp.path().join("etc/fail2ban/jail.d/vm-init.local");
+    assert!(fs::read_to_string(&config_path)
+        .expect("read v1")
+        .contains("maxretry = 5\n"));
+
+    // Reset live maxretry to 5 (matching previous generated file) and change YAML to 7.
+    *live_maxretry.borrow_mut() = "5".to_string();
+    *next_maxretry.borrow_mut() = "7".to_string();
+    let cfg_v2 = load_and_validate(
+        r#"
+fail2ban:
+  enabled: true
+  bantime: 1h
+  findtime: 10m
+  maxretry: 7
+  backend: systemd
+  banaction: auto
+  ignoreip: [127.0.0.1/8, "::1"]
+  jails:
+    sshd:
+      enabled: true
+"#,
+    )
+    .expect("cfg v2");
+
+    let before_calls = sys.recorded().len();
+    {
+        let mut ctx = make_ctx(
+            &cfg_v2,
+            &layout,
+            &state,
+            &mut rec,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        let outcome = f2b_mod
+            .apply(&mut ctx)
+            .expect("YAML change matching live previous policy must apply cleanly");
+        assert_eq!(outcome, ModuleOutcome::Ok);
+    }
+    assert!(fs::read_to_string(&config_path)
+        .expect("read v2")
+        .contains("maxretry = 7\n"));
+    let v2_calls = &sys.recorded()[before_calls..];
+    assert!(v2_calls
+        .iter()
+        .any(|c| c.program == "fail2ban-client" && c.args == ["-t"]));
+    assert!(v2_calls
+        .iter()
+        .any(|c| c.program == "fail2ban-client" && c.args == ["reload", "--restart"]));
+}
