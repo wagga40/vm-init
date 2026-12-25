@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::io::Write;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -224,7 +225,7 @@ fn forge_client_private_repo_token_fallback_strips_auth_on_cross_host_redirect()
         if path == "/org/private/releases/download/v2.1.0/tool" {
             // Direct public download fails with 404 (or 401)
             let _ = req.respond(Response::empty(StatusCode(404)));
-        } else if path == "/api/v1/repos/org/private/releases/latest" {
+        } else if path == "/api/v1/repos/org/private/releases/tags/v2.1.0" {
             if auth.as_deref() == Some("token fj-secret") {
                 let body = format!(
                     r#"{{"tag_name":"v2.1.0","assets":[{{"name":"tool","browser_download_url":"{self_base}/api/v1/repos/org/private/assets/99"}}]}}"#
@@ -255,7 +256,7 @@ fn forge_client_private_repo_token_fallback_strips_auth_on_cross_host_redirect()
             } else {
                 let _ = req.respond(Response::empty(StatusCode(403)));
             }
-        } else if path == "/repos/org/private/releases/latest" {
+        } else if path == "/repos/org/private/releases/tags/v2.1.0" {
             if auth.as_deref() == Some("Bearer gh-secret") {
                 let body = format!(
                     r#"{{"tag_name":"v2.1.0","assets":[{{"name":"tool","url":"{self_base}/repos/org/private/releases/assets/77","browser_download_url":"{self_base}/org/private/releases/download/v2.1.0/tool"}}]}}"#
@@ -545,28 +546,45 @@ fn forge_client_verifies_sha256_and_extracts_tarball_binary() {
     let mode = fs::metadata(&extracted).expect("meta").permissions().mode();
     assert_eq!(mode & 0o111, 0o111, "extracted binary must be executable");
 
-    // Reject traversal-only tar entry
+    // Reject traversal tar entry using raw USTAR header so extract_tar_gz_binary parses `..`
     let bad_archive = tmp.path().join("bad.tar.gz");
     {
-        let tar_file = File::create(&bad_archive).expect("create bad tarball");
-        let encoder = GzEncoder::new(tar_file, Compression::default());
-        let mut tar = TarBuilder::new(encoder);
-        let mut header = TarHeader::new_gnu();
         let body = b"evil";
-        header.set_size(body.len() as u64);
-        header.set_mode(0o755);
-        header.set_path("../evil").ok();
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(header.as_bytes());
-        // Write raw tar with parent dir component safely using append_data
-        drop(bytes);
-        let _ = tar.append_data(&mut header, "sub/../mytool", &body[..]);
-        let _ = tar.finish();
+        let mut header = [0u8; 512];
+        let entry_name = b"sub/../mytool";
+        header[..entry_name.len()].copy_from_slice(entry_name);
+        header[100..108].copy_from_slice(b"0000755\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size_field = format!("{:011o}\0", body.len());
+        header[124..136].copy_from_slice(size_field.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let checksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        let checksum_field = format!("{checksum:06o}\0 ");
+        header[148..156].copy_from_slice(checksum_field.as_bytes());
+
+        let mut data_block = [0u8; 512];
+        data_block[..body.len()].copy_from_slice(body);
+
+        let tar_file = File::create(&bad_archive).expect("create bad tarball");
+        let mut encoder = GzEncoder::new(tar_file, Compression::default());
+        encoder.write_all(&header).expect("write ustar header");
+        encoder.write_all(&data_block).expect("write body block");
+        encoder.write_all(&[0u8; 1024]).expect("write tar trailer");
+        encoder.finish().expect("finish gzip");
     }
     let bad_dest = tmp.path().join("should-not-exist");
-    assert!(client
+    let bad_err = client
         .extract_tar_gz_binary(&bad_archive, "mytool", &bad_dest)
-        .is_err());
+        .expect_err("traversal entry must be rejected");
+    assert!(
+        matches!(&bad_err, ForgeError::Archive(msg) if msg.contains("unsafe path")),
+        "expected unsafe path error, got: {bad_err:?}"
+    );
     assert!(!bad_dest.exists());
 }
 
@@ -1053,4 +1071,246 @@ fn self_update_upgrades_v1_symlink_and_rolls_back_post_swap_failure() {
         assert_eq!(res, InstallOutcome::SkippedByEnv);
         std::env::remove_var("VM_INIT_NO_SELF_INSTALL");
     }
+}
+
+#[test]
+fn forge_client_pinned_tag_fallback_queries_exact_tag_and_rejects_mismatch() {
+    let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let paths_srv = seen_paths.clone();
+    let holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let holder_srv = holder.clone();
+    let pinned_bytes = b"pinned-v1.5.0-bytes".to_vec();
+    let pinned_hash = sha256_hex(&pinned_bytes);
+    let pinned_payload = pinned_bytes.clone();
+    let pinned_sha = format!("{pinned_hash}  tool\n");
+
+    let server = MockServer::spawn(move |req| {
+        let path = req.url().to_string();
+        paths_srv.lock().expect("lock").push(path.clone());
+        let base = holder_srv.lock().expect("lock").clone();
+        match path.as_str() {
+            "/org/private/releases/download/v1.5.0/tool"
+            | "/org/private/releases/download/v1.5.0/tool.sha256"
+            | "/org/private/releases/download/v1.6.0/tool" => {
+                let _ = req.respond(Response::empty(StatusCode(404)));
+            }
+            "/api/v1/repos/org/private/releases/latest" => {
+                // Must NOT be used for pinned tag fallback
+                let body = format!(
+                    r#"{{"tag_name":"v2.1.0","assets":[{{"name":"tool","browser_download_url":"{base}/wrong-latest"}}]}}"#
+                );
+                let _ = req.respond(Response::from_string(body));
+            }
+            "/api/v1/repos/org/private/releases/tags/v1.5.0" => {
+                let body = format!(
+                    r#"{{"tag_name":"v1.5.0","assets":[{{"name":"tool","browser_download_url":"{base}/assets/v150-tool"}},{{"name":"tool.sha256","browser_download_url":"{base}/assets/v150-sha"}}]}}"#
+                );
+                let _ = req.respond(Response::from_string(body));
+            }
+            "/api/v1/repos/org/private/releases/tags/v1.6.0" => {
+                // API returns mismatched tag_name -> client must reject it
+                let body = format!(
+                    r#"{{"tag_name":"v2.1.0","assets":[{{"name":"tool","browser_download_url":"{base}/wrong-latest"}}]}}"#
+                );
+                let _ = req.respond(Response::from_string(body));
+            }
+            "/assets/v150-tool" => {
+                let _ = req.respond(Response::from_data(pinned_payload.clone()).with_header(
+                    make_header("Content-Length", &pinned_payload.len().to_string()),
+                ));
+            }
+            "/assets/v150-sha" => {
+                let _ = req.respond(Response::from_string(pinned_sha.clone()));
+            }
+            _ => {
+                let _ = req.respond(Response::empty(StatusCode(404)));
+            }
+        }
+    });
+    *holder.lock().expect("lock") = server.base_url.clone();
+
+    let tmp = TempDir::new().expect("tempdir");
+    let client = ForgeClient::new(fast_env(), Cancellation::new(), Redactor::default())
+        .with_tokens(None, Some("fj-secret".to_string()));
+    assert_eq!(
+        client
+            .release_by_tag_api_url("https://github.com", "org/private", "v1.5.0")
+            .expect("gh tag url"),
+        "https://api.github.com/repos/org/private/releases/tags/v1.5.0"
+    );
+    assert_eq!(
+        client
+            .release_by_tag_api_url(&server.base_url, "org/private", "v1.5.0")
+            .expect("fj tag url"),
+        format!(
+            "{}/api/v1/repos/org/private/releases/tags/v1.5.0",
+            server.base_url
+        )
+    );
+
+    let dest = tmp.path().join("staged-tool");
+    client
+        .download_release_asset(
+            &server.base_url,
+            "org/private",
+            "v1.5.0",
+            "tool",
+            &dest,
+            "tool",
+        )
+        .expect("pinned fallback download");
+    assert_eq!(fs::read(&dest).expect("read"), pinned_bytes);
+    client
+        .verify_sha256_for_release_asset(
+            &dest,
+            &server.base_url,
+            "org/private",
+            "v1.5.0",
+            "tool.sha256",
+        )
+        .expect("pinned fallback sha256");
+
+    let err = client.download_release_asset(
+        &server.base_url,
+        "org/private",
+        "v1.6.0",
+        "tool",
+        &tmp.path().join("mismatch-tool"),
+        "tool",
+    );
+    assert!(
+        matches!(&err, Err(ForgeError::InvalidName(msg)) if msg.contains("release tag mismatch")),
+        "expected tag mismatch error, got: {err:?}"
+    );
+
+    let paths = seen_paths.lock().expect("lock").clone();
+    assert!(
+        !paths.iter().any(|p| p.ends_with("/releases/latest")),
+        "pinned fallback must not query /releases/latest: {paths:?}"
+    );
+    assert!(paths
+        .iter()
+        .any(|p| p == "/api/v1/repos/org/private/releases/tags/v1.5.0"));
+}
+
+#[test]
+fn forge_client_verifies_multi_arch_checksums_by_release_asset_name() {
+    let target_bytes = b"amd64-release-binary".to_vec();
+    let target_hash = sha256_hex(&target_bytes);
+    let other_hash = "a".repeat(64);
+    let multi_sums =
+        format!("{other_hash}  vm-init-linux-arm64\n{target_hash} *vm-init-linux-amd64\n");
+    let sums_srv = multi_sums.clone();
+
+    let server = MockServer::spawn(move |req| {
+        if req.url() == "/org/repo/releases/download/v2.1.0/vm-init-linux-amd64.sha256" {
+            let _ = req.respond(Response::from_string(sums_srv.clone()));
+        } else {
+            let _ = req.respond(Response::empty(StatusCode(404)));
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    // Stage under a different local filename ("vm-init") just like self-update does.
+    let staged = tmp.path().join("vm-init");
+    fs::write(&staged, &target_bytes).expect("write staged");
+    let client = ForgeClient::new(fast_env(), Cancellation::new(), Redactor::default());
+    let outcome = client
+        .verify_sha256_for_release_asset(
+            &staged,
+            &server.base_url,
+            "org/repo",
+            "v2.1.0",
+            "vm-init-linux-amd64.sha256",
+        )
+        .expect("should match vm-init-linux-amd64 line, not line 0");
+    assert_eq!(
+        outcome,
+        ChecksumOutcome::Verified {
+            expected: target_hash.clone(),
+            actual: target_hash,
+        }
+    );
+}
+
+#[test]
+fn forge_client_rejects_redirect_without_location_header() {
+    let server = MockServer::spawn(move |req| {
+        let _ = req.respond(Response::from_string("moved body").with_status_code(StatusCode(302)));
+    });
+    let client = ForgeClient::new(fast_env(), Cancellation::new(), Redactor::default());
+    let tmp = TempDir::new().expect("tempdir");
+    let dest = tmp.path().join("never-written");
+
+    assert!(matches!(
+        client.download_to_file(&format!("{}/asset", server.base_url), &dest, "asset"),
+        Err(ForgeError::Redirect(_))
+    ));
+    assert!(!dest.exists(), "redirect body must not be written to dest");
+    assert!(matches!(
+        client.verify_sha256_from_url(&dest, &format!("{}/asset.sha256", server.base_url)),
+        Err(ForgeError::Redirect(_))
+    ));
+    assert!(matches!(
+        client.latest_release_api(&server.base_url, "org/repo"),
+        Err(ForgeError::Redirect(_))
+    ));
+    assert!(matches!(
+        client.latest_tag_via_redirect(&server.base_url, "org/repo", Duration::from_secs(2)),
+        Err(ForgeError::Redirect(_))
+    ));
+}
+
+#[test]
+#[ignore]
+fn bare_relative_pending_recovery_helper() {
+    let exe = Path::new("vm-init");
+    let history = Path::new(".vm-init.rollback");
+    fs::create_dir_all(history).expect("history dir");
+    fs::write(history.join("managed"), b"").expect("managed");
+    write_executable(exe, b"#!/bin/sh\nexit 1\n");
+    write_executable(&history.join("pending"), &stub_vm_init_script("2.0.0"));
+
+    let layout = Layout::new(
+        std::path::PathBuf::from("/nonexistent/prefix"),
+        std::path::PathBuf::from("/nonexistent/bin"),
+        true,
+        None,
+    );
+    let client = ForgeClient::new(fast_env(), Cancellation::new(), Redactor::default());
+    let err = run_update(
+        &layout,
+        &client,
+        UpdateAction::Rollback,
+        exe,
+        "2.0.0",
+        Some(("http://127.0.0.1:1", "wagga40/vm-init")),
+    );
+    assert!(
+        matches!(err, Err(UpdateError::NoPreviousVersion)),
+        "expected recovery to succeed before NoPreviousVersion, got: {err:?}"
+    );
+    assert!(!history.join("pending").exists());
+    assert_eq!(run_stub_version(Path::new("./vm-init")), "vm-init 2.0.0");
+}
+
+#[test]
+fn update_recover_pending_binary_handles_bare_relative_target() {
+    let tmp = TempDir::new().expect("tempdir");
+    let test_bin = std::env::current_exe().expect("current test exe");
+    let out = std::process::Command::new(test_bin)
+        .current_dir(tmp.path())
+        .args([
+            "--ignored",
+            "--exact",
+            "bare_relative_pending_recovery_helper",
+        ])
+        .output()
+        .expect("spawn helper");
+    assert!(
+        out.status.success(),
+        "helper failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

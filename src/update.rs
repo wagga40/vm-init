@@ -776,7 +776,7 @@ fn recover_pending_binary(
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(UpdateError::UnmanagedPath(pending.to_path_buf()));
     }
-    if let Some(parent) = target.parent() {
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|source| UpdateError::Io {
             path: parent.to_path_buf(),
             source,

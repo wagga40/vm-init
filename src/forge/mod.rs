@@ -609,6 +609,24 @@ impl ForgeClient {
         }
     }
 
+    pub fn release_by_tag_api_url(
+        &self,
+        forge_url: &str,
+        repo: &str,
+        tag: &str,
+    ) -> Result<String, ForgeError> {
+        let base = normalize_forge_url(forge_url)?;
+        let repo = validate_repo(repo)?;
+        let tag = validate_path_segment(tag)?;
+        match self.effective_forge_kind(&base)? {
+            ForgeKind::GitHub => {
+                let api_base = normalize_forge_url(&self.github_api_base)?;
+                Ok(format!("{api_base}/repos/{repo}/releases/tags/{tag}"))
+            }
+            ForgeKind::Forgejo => Ok(format!("{base}/api/v1/repos/{repo}/releases/tags/{tag}")),
+        }
+    }
+
     fn build_agent(&self, timeout: Duration) -> Agent {
         Agent::config_builder()
             .max_redirects(0)
@@ -682,13 +700,22 @@ impl ForgeClient {
             )?;
             let status = response.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                let Some(location) = response
+                let location = response
                     .headers()
                     .get("location")
-                    .and_then(|v| v.to_str().ok())
-                else {
-                    return Ok((current_url, response));
-                };
+                    .ok_or_else(|| {
+                        ForgeError::Redirect(format!(
+                            "HTTP {status} redirect missing Location header from {}",
+                            self.redactor.redact_line(&current_url)
+                        ))
+                    })?
+                    .to_str()
+                    .map_err(|_| {
+                        ForgeError::Redirect(format!(
+                            "HTTP {status} redirect has invalid Location header from {}",
+                            self.redactor.redact_line(&current_url)
+                        ))
+                    })?;
                 let next_url = resolve_redirect_url(&current_url, location)?;
                 if stop_on_release_tag && extract_tag_from_url(&next_url).is_some() {
                     return Ok((next_url, response));
@@ -779,16 +806,39 @@ impl ForgeClient {
         forge_url: &str,
         repo: &str,
     ) -> Result<ReleaseInfo, ForgeError> {
+        let api_url = self.latest_release_api_url(forge_url, repo)?;
+        self.fetch_release_api(forge_url, &api_url)
+    }
+
+    /// Fetch release metadata for an exact tag via GitHub or Forgejo REST API and verify the
+    /// returned `tag_name` matches `tag`.
+    pub fn release_by_tag_api(
+        &self,
+        forge_url: &str,
+        repo: &str,
+        tag: &str,
+    ) -> Result<ReleaseInfo, ForgeError> {
+        let api_url = self.release_by_tag_api_url(forge_url, repo, tag)?;
+        let release = self.fetch_release_api(forge_url, &api_url)?;
+        if release.tag_name != tag {
+            return Err(ForgeError::InvalidName(format!(
+                "release tag mismatch: expected '{tag}', got '{}'",
+                release.tag_name
+            )));
+        }
+        Ok(release)
+    }
+
+    fn fetch_release_api(&self, forge_url: &str, api_url: &str) -> Result<ReleaseInfo, ForgeError> {
         let kind = self.effective_forge_kind(forge_url)?;
         self.check_rate_limit(kind)?;
-        let api_url = self.latest_release_api_url(forge_url, repo)?;
         let auth = self.auth_header_for(kind);
         let accept = match kind {
             ForgeKind::GitHub => "application/vnd.github+json",
             ForgeKind::Forgejo => "application/json",
         };
         let body = self.get_bytes_with_retry(
-            &api_url,
+            api_url,
             auth.as_deref(),
             Some(accept),
             Some(kind),
@@ -832,7 +882,7 @@ impl ForgeClient {
                 if is_auth_or_missing_status(status) && self.has_token_for(forge_url)? =>
             {
                 let kind = self.effective_forge_kind(forge_url)?;
-                let release = self.latest_release_api(forge_url, repo)?;
+                let release = self.release_by_tag_api(forge_url, repo, tag)?;
                 let asset = release
                     .assets
                     .iter()
@@ -1179,7 +1229,14 @@ impl ForgeClient {
         file: &Path,
         sha_url: &str,
     ) -> Result<ChecksumOutcome, ForgeError> {
-        self.verify_sha256_with_auth(file, sha_url, None, None, None)
+        self.verify_sha256_with_auth(
+            file,
+            sha_url,
+            None,
+            None,
+            None,
+            file.file_name().and_then(|n| n.to_str()),
+        )
     }
 
     /// Verify a downloaded release asset's `.sha256` sidecar, falling back to authenticated API
@@ -1193,7 +1250,12 @@ impl ForgeClient {
         sha_asset_name: &str,
     ) -> Result<ChecksumOutcome, ForgeError> {
         let sha_url = release_download_url(forge_url, repo, tag, sha_asset_name)?;
-        let direct = self.verify_sha256_from_url(file, &sha_url);
+        let expected_asset_name = sha_asset_name
+            .strip_suffix(".sha256")
+            .filter(|s| !s.is_empty())
+            .or_else(|| file.file_name().and_then(|n| n.to_str()));
+        let direct =
+            self.verify_sha256_with_auth(file, &sha_url, None, None, None, expected_asset_name);
         let should_fallback = match &direct {
             Ok(ChecksumOutcome::Missing { .. }) => {
                 !self.is_rate_limited() && self.has_token_for(forge_url)?
@@ -1207,7 +1269,7 @@ impl ForgeClient {
             return direct;
         }
         let kind = self.effective_forge_kind(forge_url)?;
-        let release = self.latest_release_api(forge_url, repo)?;
+        let release = self.release_by_tag_api(forge_url, repo, tag)?;
         let Some(asset) = release.assets.iter().find(|a| a.name == sha_asset_name) else {
             return Ok(ChecksumOutcome::Missing {
                 url: self.redactor.redact_line(&sha_url),
@@ -1239,6 +1301,7 @@ impl ForgeClient {
             auth.as_deref(),
             Some("application/octet-stream"),
             Some(kind),
+            expected_asset_name,
         )
     }
 
@@ -1249,6 +1312,7 @@ impl ForgeClient {
         auth_header: Option<&str>,
         accept: Option<&str>,
         api_kind: Option<ForgeKind>,
+        target_file_name: Option<&str>,
     ) -> Result<ChecksumOutcome, ForgeError> {
         let fetched = self.get_bytes_with_retry(
             sha_url,
@@ -1263,8 +1327,7 @@ impl ForgeClient {
             FetchBytesOutcome::Ok(bytes) => bytes,
         };
         let text = String::from_utf8_lossy(&bytes);
-        let file_name = file.file_name().and_then(|n| n.to_str());
-        let Some(expected) = parse_checksum_text(&text, file_name)? else {
+        let Some(expected) = parse_checksum_text(&text, target_file_name)? else {
             return Ok(ChecksumOutcome::Missing {
                 url: self.redactor.redact_line(sha_url),
             });
