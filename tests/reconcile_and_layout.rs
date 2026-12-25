@@ -1545,6 +1545,154 @@ fn format_restore_command_omits_user_when_cli_users_not_explicit() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct CapUserHeader {
+    version: u32,
+    pid: i32,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CapUserData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+#[cfg(target_os = "linux")]
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+#[cfg(target_os = "linux")]
+const CAP_DAC_OVERRIDE_BIT: u32 = 1 << 1;
+
+/// Blocks unlinking `file` inside `dir` even when tests run as `root` (e.g. CI
+/// containers with `CAP_DAC_OVERRIDE`), restoring state automatically on drop.
+struct BlockUnlinkGuard {
+    dir: PathBuf,
+    dir_locked: bool,
+    #[cfg(target_os = "linux")]
+    saved_caps: Option<[CapUserData; 2]>,
+    #[cfg(target_os = "macos")]
+    immutable_file: Option<PathBuf>,
+}
+
+impl BlockUnlinkGuard {
+    fn new(dir: &Path, file: &Path) -> Self {
+        let _ = file;
+        let mut guard = Self {
+            dir: dir.to_path_buf(),
+            dir_locked: false,
+            #[cfg(target_os = "linux")]
+            saved_caps: None,
+            #[cfg(target_os = "macos")]
+            immutable_file: None,
+        };
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut header = CapUserHeader {
+                version: LINUX_CAPABILITY_VERSION_3,
+                pid: 0,
+            };
+            let mut data = [CapUserData {
+                effective: 0,
+                permitted: 0,
+                inheritable: 0,
+            }; 2];
+            // SAFETY: `capget` with version 3 and pid 0 reads the calling
+            // thread's capability sets into two `CapUserData` structs.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_capget,
+                    std::ptr::addr_of_mut!(header),
+                    data.as_mut_ptr(),
+                )
+            };
+            assert_eq!(rc, 0, "capget failed: {}", std::io::Error::last_os_error());
+            if (data[0].effective & CAP_DAC_OVERRIDE_BIT) != 0 {
+                let saved = data;
+                data[0].effective &= !CAP_DAC_OVERRIDE_BIT;
+                let set_header = CapUserHeader {
+                    version: LINUX_CAPABILITY_VERSION_3,
+                    pid: 0,
+                };
+                // SAFETY: `capset` with pid 0 drops `CAP_DAC_OVERRIDE` from the
+                // calling thread's effective set (retaining it in permitted) so
+                // `0555` directory mode is enforced on this thread only.
+                let set_rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_capset,
+                        std::ptr::addr_of!(set_header),
+                        data.as_ptr(),
+                    )
+                };
+                assert_eq!(
+                    set_rc,
+                    0,
+                    "capset failed to drop CAP_DAC_OVERRIDE: {}",
+                    std::io::Error::last_os_error()
+                );
+                guard.saved_caps = Some(saved);
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            // SAFETY: `geteuid` has no preconditions and cannot fail.
+            if unsafe { libc::geteuid() } == 0 {
+                let c_path =
+                    std::ffi::CString::new(file.as_os_str().as_bytes()).expect("valid file path");
+                // SAFETY: `c_path` is NUL-terminated; `UF_IMMUTABLE` blocks
+                // `unlink(2)` even as root on macOS.
+                let rc = unsafe { libc::chflags(c_path.as_ptr(), libc::UF_IMMUTABLE) };
+                assert_eq!(
+                    rc,
+                    0,
+                    "chflags UF_IMMUTABLE failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                guard.immutable_file = Some(file.to_path_buf());
+            }
+        }
+
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        guard.dir_locked = true;
+        guard
+    }
+}
+
+impl Drop for BlockUnlinkGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(saved) = self.saved_caps {
+            let header = CapUserHeader {
+                version: LINUX_CAPABILITY_VERSION_3,
+                pid: 0,
+            };
+            // SAFETY: Restores the calling thread's saved effective capabilities
+            // (still present in permitted).
+            let _ = unsafe {
+                libc::syscall(libc::SYS_capset, std::ptr::addr_of!(header), saved.as_ptr())
+            };
+        }
+
+        #[cfg(target_os = "macos")]
+        if let Some(ref file) = self.immutable_file {
+            use std::os::unix::ffi::OsStrExt;
+            if let Ok(c_path) = std::ffi::CString::new(file.as_os_str().as_bytes()) {
+                // SAFETY: `c_path` is NUL-terminated; clears `UF_IMMUTABLE`.
+                let _ = unsafe { libc::chflags(c_path.as_ptr(), 0) };
+            }
+        }
+
+        if self.dir_locked {
+            let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
 #[test]
 fn remove_repository_recovers_lingering_comment_list_and_mid_step_failures_and_checks_raw_toctou() {
     let tmp = TempDir::new().unwrap();
@@ -1629,12 +1777,12 @@ fn remove_repository_recovers_lingering_comment_list_and_mid_step_failures_and_c
             mode: RepositoryMode::Apply,
         };
 
-        // Block unlink in apt_dir while keeping keyrings/ writable.
-        fs::set_permissions(apt_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        // Block unlink in apt_dir while keeping keyrings/ writable (root-independent).
+        let block_unlink = BlockUnlinkGuard::new(apt_dir, &list_path);
         let mut rec1 = Reconciler::new(state_dir.clone(), default_reconcile_opts("m-1"));
         let cmd1 = FakeCmd::new(&["gpg"]);
         let res1 = remove_repository(&mut rec1, &cmd1, &spec);
-        fs::set_permissions(apt_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(block_unlink);
 
         let err = res1.expect_err("expected list unlink failure");
         assert!(
