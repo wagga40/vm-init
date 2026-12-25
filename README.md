@@ -48,23 +48,28 @@ Flags work before or after the command word; run `vm-init help` for the full ref
 ```bash
 sudo vm-init --yes --user root,alice --features shell,docker   # unattended first run
 sudo vm-init plan --config ./team.yml --only shell,docker      # targeted dry run
+sudo vm-init apply --purge                                     # remove disabled items and managed data dirs
 sudo vm-init --only shell,ufw --restore-config --no-upgrade    # restore drifted configs
 sudo vm-init status --json                                     # machine-readable status
 ```
 
 External edits are preserved and reported as drift rather than silently overwritten.
+Disabling a previously managed module (`enabled: true` -> `false`), sub-option, package,
+or account cleanly removes only resources recorded in `<state_dir>/inventory.json`
+(pass `--purge` or `VM_INIT_PURGE=1` to also purge packages and managed data directories).
 CLI `--user` overrides YAML `users: [...]` (otherwise the invoking sudo user is used;
 `--all-users` selects root and all eligible human accounts).
 
 ## Terminal UI
 
 Interactive TTYs render a responsive three-pane layout (auto-adapting across wide,
-medium, and compact terminals):
+medium, and compact terminals) with full keyboard and mouse navigation:
 
-- **Header:** mode, OS/accounts, overall status badge, and elapsed timer.
-- **Inspector (left, top — `i` to fold):** selected module options, live progress, SSH firewall countdown, and drift diff (`r` restore, `k` keep).
-- **Live Activity (left, bottom — `l` to fold):** auto-collapsed while idle, auto-expands on run, with follow (`f`) and live filter (`/`).
+- **Header:** mode, OS/accounts, outcome-tinted completion badge (`✔ DONE`, `▲ DONE · N DRIFT`, `✘ FAILED`), and elapsed timer.
+- **Inspector (left, top — `i` to fold):** selected module options, `REMOVE`/`PURGE` previews, live progress, SSH firewall countdown, drift diff (`r` restore, `k` keep, `Esc` summary), and a pinned Finish Banner with a one-shot completion sweep when a run ends.
+- **Live Activity / Run Log (left, bottom — `l` to fold):** auto-collapsed while idle, auto-expands on run, retitles to `Run Log (finished)` on completion, with follow (`f`) and live filter (`/`).
 - **Modules Rail (right — `m` overlay on compact terminals):** live status and progress for all 11 modules.
+- **Mouse & exit recap:** click panes, headers, module rows (double-click/right-click to toggle in setup), inline options, and footer buttons, or hover-scroll with the mouse wheel. Press `M` (or pass `--no-mouse` / `VM_INIT_NO_MOUSE=1`) to pause mouse capture for terminal text selection. After quitting a finished run, a concise exit recap is printed to your shell.
 
 Themes default to Midnight Cobalt (`--theme midnight|catppuccin|nord|ansi`, `VM_INIT_THEME`,
 or `ui.theme`) and degrade automatically to ANSI-16 and `NO_COLOR`. Non-TTY streams and
