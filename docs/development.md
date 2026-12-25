@@ -12,13 +12,15 @@ task build-musl
 task verify
 ```
 
-To test a local build on a machine without publishing a release:
+To build and install directly from a local checkout without publishing a release:
 
 ```bash
+sudo vm-init update --from-repo .
+# Or for a fresh install from the checkout:
+sudo bash scripts/install.sh --from-repo .
+# Or install a prebuilt binary directly:
 cargo build --release --locked
 sudo vm-init update --from-file target/release/vm-init
-# Or for a fresh install from the checkout:
-sudo bash scripts/install.sh --from-file target/release/vm-init
 ```
 
 ## Architecture

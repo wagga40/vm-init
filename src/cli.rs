@@ -58,6 +58,7 @@ pub enum UpdateAction {
     Check,
     Rollback,
     FromFile(PathBuf),
+    FromRepo(PathBuf),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +181,8 @@ struct RawCli {
     rollback: bool,
     #[arg(long = "from-file")]
     from_file: Option<PathBuf>,
+    #[arg(long = "from-repo")]
+    from_repo: Option<PathBuf>,
 
     // Selection & UI options
     #[arg(long = "config", short = 'c')]
@@ -418,21 +421,23 @@ where
         return Ok(empty_args(Action::Version, &raw));
     }
 
-    let update_mode_count =
-        usize::from(raw.check) + usize::from(raw.rollback) + usize::from(raw.from_file.is_some());
+    let update_mode_count = usize::from(raw.check)
+        + usize::from(raw.rollback)
+        + usize::from(raw.from_file.is_some())
+        + usize::from(raw.from_repo.is_some());
     if update_mode_count > 1 {
         return Err(CliError::Conflict(
-            "Choose only one of --check, --rollback, or --from-file".to_string(),
+            "Choose only one of --check, --rollback, --from-file, or --from-repo".to_string(),
         ));
     }
     if update_mode_count > 0 && command != Some(SelectedCommand::Update) {
         return Err(CliError::Conflict(
-            "--check, --rollback, and --from-file require update".to_string(),
+            "--check, --rollback, --from-file, and --from-repo require update".to_string(),
         ));
     }
-    if raw.from_file.is_some() && raw.forge_url.is_some() {
+    if (raw.from_file.is_some() || raw.from_repo.is_some()) && raw.forge_url.is_some() {
         return Err(CliError::Conflict(
-            "--from-file cannot be combined with --forge-url".to_string(),
+            "--from-file and --from-repo cannot be combined with --forge-url".to_string(),
         ));
     }
 
@@ -482,6 +487,8 @@ where
                 UpdateAction::Rollback
             } else if let Some(path) = raw.from_file {
                 UpdateAction::FromFile(path)
+            } else if let Some(path) = raw.from_repo {
+                UpdateAction::FromRepo(path)
             } else {
                 UpdateAction::Upgrade
             };
@@ -843,6 +850,12 @@ pub fn render_help(use_color: bool, use_unicode: bool) -> String {
         &p,
         "update --from-file <path>",
         "Install or upgrade offline from a local binary",
+    );
+    push_opt(
+        &mut out,
+        &p,
+        "update --from-repo <dir>",
+        "Build and install or upgrade from a local source checkout",
     );
     push_opt(
         &mut out,

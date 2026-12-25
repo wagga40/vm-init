@@ -149,6 +149,7 @@ fn install_sh_help_flags_and_missing_value_errors() {
             "--repo",
             "--version",
             "--from-file",
+            "--from-repo",
             "--prefix",
             "--no-symlink",
             "--help, -h",
@@ -156,6 +157,7 @@ fn install_sh_help_flags_and_missing_value_errors() {
             "VM_INIT_REPO",
             "VM_INIT_VERSION",
             "VM_INIT_FROM_FILE",
+            "VM_INIT_FROM_REPO",
             "VM_INIT_PREFIX",
             "VM_INIT_BIN_DIR",
             "VM_INIT_NO_SYMLINK",
@@ -177,6 +179,7 @@ fn install_sh_help_flags_and_missing_value_errors() {
         "--repo",
         "--version",
         "--from-file",
+        "--from-repo",
         "--prefix",
     ] {
         let eof = run_bash(&[script_str, opt]);
@@ -189,9 +192,21 @@ fn install_sh_help_flags_and_missing_value_errors() {
         );
     }
 
-    // --from-file and --version are mutually exclusive
-    let conflict = run_bash(&[script_str, "--from-file", "/tmp/bin", "--version", "v2.0.0"]);
-    assert_eq!(conflict.status.code(), Some(1));
+    // Mutually exclusive source options exit 1
+    for bad in [
+        &["--from-file", "/tmp/bin", "--version", "v2.0.0"][..],
+        &["--from-repo", ".", "--version", "v2.0.0"][..],
+        &["--from-file", "/tmp/bin", "--from-repo", "."][..],
+    ] {
+        let mut args = vec![script_str];
+        args.extend_from_slice(bad);
+        let conflict = run_bash(&args);
+        assert_eq!(
+            conflict.status.code(),
+            Some(1),
+            "expected exit 1 for conflicting options {bad:?}"
+        );
+    }
 
     // Invalid forge URL rejected
     for bad_url in [
@@ -657,6 +672,87 @@ rm -rf "$tmp5"
     assert!(
         out.status.success(),
         "offline install.sh checks failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn install_sh_from_repo_builds_validates_and_installs_atomically() {
+    let script = script_path();
+    let tmp = tempdir().unwrap();
+    let prefix = tmp.path().join("opt-vm-init");
+    let bin_dir = tmp.path().join("usr-local-bin");
+    let repo_dir = tmp.path().join("mini-repo");
+    fs::create_dir_all(repo_dir.join("src")).unwrap();
+    fs::write(
+        repo_dir.join("Cargo.toml"),
+        "[package]\nname = \"vm-init\"\nversion = \"2.3.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"vm-init\"\nversion = \"2.3.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.join("src/main.rs"),
+        "fn main() {\n    match std::env::args().nth(1).as_deref() {\n        Some(\"--version\") => println!(\"vm-init 2.3.0\"),\n        Some(\"--help\") => println!(\"Usage: vm-init\"),\n        _ => {}\n    }\n}\n",
+    )
+    .unwrap();
+
+    let not_repo = tmp.path().join("empty");
+    fs::create_dir_all(&not_repo).unwrap();
+    let other_crate = tmp.path().join("other");
+    fs::create_dir_all(&other_crate).unwrap();
+    fs::write(
+        other_crate.join("Cargo.toml"),
+        "[package]\nname = \"other-tool\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+
+    let snippet = format!(
+        r#"
+VM_INIT_PREFIX="{prefix}"
+VM_INIT_BIN_DIR="{bin_dir}"
+VM_INIT_NO_SYMLINK="0"
+VM_INIT_FORGE_URL="https://github.com"
+VM_INIT_REPO="wagga40/vm-init"
+
+# 1. Invalid directories fail cleanly
+tmp_bad="$(mktemp -d)"
+if build_from_repo "{not_repo}" "$tmp_bad/bin" >/dev/null 2>&1; then
+  echo "expected empty dir to fail" >&2
+  exit 1
+fi
+if build_from_repo "{other_crate}" "$tmp_bad/bin" >/dev/null 2>&1; then
+  echo "expected non-vm-init Cargo.toml to fail" >&2
+  exit 1
+fi
+rm -rf "$tmp_bad"
+
+# 2. Valid local repo builds, validates, and installs atomically
+tmp_ok="$(mktemp -d)"
+build_from_repo "{repo_dir}" "$tmp_ok/vm-init"
+ver="$(probe_binary_version "$tmp_ok/vm-init")"
+test "$ver" = "2.3.0"
+validate_binary "$tmp_ok/vm-init" "$ver"
+install_binary_atomically "$tmp_ok/vm-init" "$ver"
+test "$("{prefix}/bin/vm-init" --version)" = "vm-init 2.3.0"
+test -L "{bin_dir}/vm-init"
+rm -rf "$tmp_ok"
+"#,
+        prefix = prefix.display(),
+        bin_dir = bin_dir.display(),
+        not_repo = not_repo.display(),
+        other_crate = other_crate.display(),
+        repo_dir = repo_dir.display(),
+    );
+
+    let out = source_and_run(&script, &snippet, &[]);
+    assert!(
+        out.status.success(),
+        "install.sh --from-repo check failed: stdout={} stderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );

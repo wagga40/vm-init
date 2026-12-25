@@ -174,7 +174,7 @@ fn cli_accepts_all_v1_actions_and_aliases() {
     assert_eq!(features.features, vec!["shell", "docker"]);
     assert!(features.yes);
 
-    // Offline update from local binary
+    // Offline update from local binary or source repository
     for argv in [
         &["update", "--from-file", "/tmp/vm-init-linux-amd64"][..],
         &["--update", "--from-file", "/tmp/vm-init-linux-amd64"][..],
@@ -186,6 +186,18 @@ fn cli_accepts_all_v1_actions_and_aliases() {
             Action::Update(UpdateAction::FromFile(PathBuf::from(
                 "/tmp/vm-init-linux-amd64"
             )))
+        );
+    }
+    for argv in [
+        &["update", "--from-repo", "."][..],
+        &["--update", "--from-repo", "/srv/vm-init"][..],
+        &["-u", "--from-repo", "/srv/vm-init"][..],
+    ] {
+        let parsed = parse(argv).unwrap();
+        let expected = if argv[2] == "." { "." } else { "/srv/vm-init" };
+        assert_eq!(
+            parsed.action,
+            Action::Update(UpdateAction::FromRepo(PathBuf::from(expected)))
         );
     }
 
@@ -222,6 +234,18 @@ fn cli_rejects_mutually_exclusive_combinations() {
             "update",
             "--from-file",
             "/tmp/vm-init",
+            "--forge-url",
+            "https://github.com",
+        ],
+        &["--from-repo", "."],
+        &["apply", "--from-repo", "."],
+        &["update", "--from-repo", ".", "--check"],
+        &["update", "--from-repo", ".", "--rollback"],
+        &["update", "--from-repo", ".", "--from-file", "/tmp/vm-init"],
+        &[
+            "update",
+            "--from-repo",
+            ".",
             "--forge-url",
             "https://github.com",
         ],
@@ -292,6 +316,7 @@ fn cli_help_matches_v1_sections_and_respects_no_color() {
         "module failed",
         "--update",
         "update --from-file",
+        "update --from-repo",
         "--forge-url",
         "--theme",
     ] {

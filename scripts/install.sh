@@ -9,6 +9,7 @@ set -euo pipefail
 : "${VM_INIT_REPO:=${VM_INIT_UPDATE_REPO:-wagga40/vm-init}}"
 : "${VM_INIT_VERSION:=latest}"
 : "${VM_INIT_FROM_FILE:=}"
+: "${VM_INIT_FROM_REPO:=}"
 : "${VM_INIT_PREFIX:=/opt/vm-init}"
 : "${VM_INIT_BIN_DIR:=/usr/local/bin}"
 : "${VM_INIT_NO_SYMLINK:=0}"
@@ -76,6 +77,7 @@ usage() {
   _opt "--repo <owner/repo>"     "Repository path (default: wagga40/vm-init)"
   _opt "--version <tag>"         "Release tag to install (default: latest)"
   _opt "--from-file <path>"      "Install or upgrade offline from a local binary"
+  _opt "--from-repo <dir>"       "Build and install or upgrade from a local source checkout"
   _opt "--prefix <dir>"          "Install directory (default: /opt/vm-init)"
   _opt "--no-symlink"            "Skip creating symlink under /usr/local/bin"
   _opt "--help, -h"              "Show this help"
@@ -85,6 +87,7 @@ usage() {
   _env "VM_INIT_REPO"            "Repository path (default: wagga40/vm-init)"
   _env "VM_INIT_VERSION"         "Release tag (default: latest)"
   _env "VM_INIT_FROM_FILE"       "Local binary path for offline install"
+  _env "VM_INIT_FROM_REPO"       "Local source checkout path to build from"
   _env "VM_INIT_PREFIX"          "Install directory (default: /opt/vm-init)"
   _env "VM_INIT_BIN_DIR"         "Symlink directory (default: /usr/local/bin)"
   _env "VM_INIT_NO_SYMLINK"      "Set to 1 to skip symlinks"
@@ -97,6 +100,9 @@ usage() {
   echo ""
   echo "  ${_C_DIM}# Install or upgrade offline from a local binary${_C_RESET}"
   echo "  ${_C_CYAN}sudo bash scripts/install.sh --from-file ./vm-init-linux-amd64${_C_RESET}"
+  echo ""
+  echo "  ${_C_DIM}# Build and install or upgrade from a local source checkout${_C_RESET}"
+  echo "  ${_C_CYAN}sudo bash scripts/install.sh --from-repo .${_C_RESET}"
   echo ""
 }
 
@@ -629,6 +635,106 @@ stage_local_binary() {
   return 0
 }
 
+build_from_repo() {
+  local repo_dir="$1" dest="$2"
+  if [[ -z "$repo_dir" || ! -d "$repo_dir" ]]; then
+    err "Repository directory not found: ${repo_dir}" || return 1
+  fi
+  local manifest="${repo_dir}/Cargo.toml"
+  if [[ ! -f "$manifest" ]]; then
+    err "Missing Cargo.toml in repository: ${repo_dir}" || return 1
+  fi
+  if ! awk '
+    /^[[:space:]]*\[/ {
+      in_pkg = ($0 ~ /^[[:space:]]*\[package\][[:space:]]*(#.*)?$/)
+      next
+    }
+    in_pkg && /^[[:space:]]*name[[:space:]]*=[[:space:]]*"vm-init"[[:space:]]*(#.*)?$/ {
+      found = 1
+      exit 0
+    }
+    END { exit(found ? 0 : 1) }
+  ' "$manifest"; then
+    err "Cargo.toml does not define package \"vm-init\": ${manifest}" || return 1
+  fi
+
+  local abs_repo=""
+  abs_repo="$(cd "$repo_dir" && pwd -P)" || return 1
+
+  local -a cargo_args=(build --release --locked)
+  if [[ -d "${abs_repo}/vendor" ]]; then
+    cargo_args+=(--offline)
+  fi
+
+  local owner_uid="" owner_user="" owner_home="" cargo_bin="" target_dir="" iso_target=""
+  if [[ "$EUID" -eq 0 ]]; then
+    owner_uid="$(stat -c '%u' "$abs_repo" 2>/dev/null || stat -f '%u' "$abs_repo" 2>/dev/null || echo 0)"
+    if [[ -n "$owner_uid" && "$owner_uid" != "0" ]]; then
+      owner_user="$(awk -F: -v u="$owner_uid" '$3 == u { print $1; exit }' /etc/passwd 2>/dev/null || true)"
+      owner_home="$(awk -F: -v u="$owner_uid" '$3 == u { print $6; exit }' /etc/passwd 2>/dev/null || true)"
+    fi
+  fi
+
+  if [[ -n "$owner_user" && -n "$owner_home" ]]; then
+    if [[ -x "${owner_home}/.cargo/bin/cargo" ]]; then
+      cargo_bin="${owner_home}/.cargo/bin/cargo"
+    elif command -v cargo >/dev/null 2>&1; then
+      cargo_bin="$(command -v cargo)"
+    fi
+  fi
+
+  if [[ -n "$owner_user" && -n "$cargo_bin" ]]; then
+    local build_path="${owner_home}/.cargo/bin:${PATH}"
+    target_dir="${CARGO_TARGET_DIR:-${abs_repo}/target}"
+    [[ "$target_dir" == /* ]] || target_dir="${abs_repo}/${target_dir}"
+    if command -v runuser >/dev/null 2>&1; then
+      (cd "$abs_repo" && runuser -u "$owner_user" -- env HOME="$owner_home" PATH="$build_path" "$cargo_bin" "${cargo_args[@]}") ||
+        { err "cargo build failed in ${abs_repo}" || return 1; }
+    else
+      # shellcheck disable=SC2016
+      (cd "$abs_repo" && su -s /bin/sh "$owner_user" -c 'cd "$1" && shift && h="$1" && p="$2" && shift 2 && exec env HOME="$h" PATH="$p" "$@"' -- _ "$abs_repo" "$owner_home" "$build_path" "$cargo_bin" "${cargo_args[@]}") ||
+        { err "cargo build failed in ${abs_repo}" || return 1; }
+    fi
+  else
+    if [[ -n "${HOME:-}" && -x "${HOME}/.cargo/bin/cargo" ]]; then
+      cargo_bin="${HOME}/.cargo/bin/cargo"
+    elif command -v cargo >/dev/null 2>&1; then
+      cargo_bin="$(command -v cargo)"
+    else
+      err "cargo not found in PATH or ~/.cargo/bin; install Rust or use --from-file" || return 1
+    fi
+    local cargo_dir="" build_path="$PATH"
+    cargo_dir="$(dirname "$cargo_bin")"
+    build_path="${cargo_dir}:${build_path}"
+
+    if [[ "$EUID" -eq 0 && -n "$owner_uid" && "$owner_uid" != "0" ]]; then
+      iso_target="$(mktemp -d)"
+      target_dir="$iso_target"
+      if ! (cd "$abs_repo" && env PATH="$build_path" CARGO_TARGET_DIR="$target_dir" "$cargo_bin" "${cargo_args[@]}"); then
+        rm -rf "$iso_target"
+        err "cargo build failed in ${abs_repo}" || return 1
+      fi
+    else
+      target_dir="${CARGO_TARGET_DIR:-${abs_repo}/target}"
+      [[ "$target_dir" == /* ]] || target_dir="${abs_repo}/${target_dir}"
+      (cd "$abs_repo" && env PATH="$build_path" "$cargo_bin" "${cargo_args[@]}") ||
+        { err "cargo build failed in ${abs_repo}" || return 1; }
+    fi
+  fi
+
+  local built="${target_dir}/release/vm-init"
+  if [[ ! -f "$built" ]]; then
+    [[ -z "$iso_target" ]] || rm -rf "$iso_target"
+    err "Expected built binary at ${built}" || return 1
+  fi
+  if ! cp "$built" "$dest" || ! chmod 0755 "$dest"; then
+    [[ -z "$iso_target" ]] || rm -rf "$iso_target"
+    err "Failed to stage built binary from ${built}" || return 1
+  fi
+  [[ -z "$iso_target" ]] || rm -rf "$iso_target"
+  return 0
+}
+
 probe_binary_version() {
   local bin="$1" version_out=""
   version_out="$(VM_INIT_UPDATE_CHECK=0 "$bin" --version)" ||
@@ -792,6 +898,7 @@ main() {
       --repo)       require_option_value "$1" "${2-}"; VM_INIT_REPO="$2"; shift 2 ;;
       --version)    require_option_value "$1" "${2-}"; VM_INIT_VERSION="$2"; explicit_version=1; shift 2 ;;
       --from-file)  require_option_value "$1" "${2-}"; VM_INIT_FROM_FILE="$2"; shift 2 ;;
+      --from-repo)  require_option_value "$1" "${2-}"; VM_INIT_FROM_REPO="$2"; shift 2 ;;
       --prefix)     require_option_value "$1" "${2-}"; VM_INIT_PREFIX="$2"; shift 2 ;;
       --no-symlink) VM_INIT_NO_SYMLINK=1; shift ;;
       --help|-h)    usage; exit 0 ;;
@@ -802,8 +909,11 @@ main() {
     esac
   done
 
-  if [[ -n "$VM_INIT_FROM_FILE" && "$explicit_version" -eq 1 ]]; then
-    err "--from-file cannot be combined with --version" || exit 1
+  if [[ -n "$VM_INIT_FROM_FILE" && -n "$VM_INIT_FROM_REPO" ]]; then
+    err "--from-file and --from-repo are mutually exclusive" || exit 1
+  fi
+  if [[ ( -n "$VM_INIT_FROM_FILE" || -n "$VM_INIT_FROM_REPO" ) && "$explicit_version" -eq 1 ]]; then
+    err "--from-file and --from-repo cannot be combined with --version" || exit 1
   fi
 
   VM_INIT_FORGE_URL="$(normalize_forge_url "$VM_INIT_FORGE_URL")" || exit 1
@@ -844,6 +954,22 @@ main() {
     else
       log_info "No adjacent .sha256 file found; validating binary directly"
     fi
+
+    log_step "Validating binary"
+    expected_version="$(probe_binary_version "$staged")" || exit 1
+    validate_binary "$staged" "$expected_version" || exit 1
+    log_ok "Validated vm-init ${expected_version}"
+  elif [[ -n "$VM_INIT_FROM_REPO" ]]; then
+    echo ""
+    echo "${_C_BOLD}${_C_CYAN}vm-init installer${_C_RESET}"
+    printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Source:"  "${VM_INIT_FROM_REPO}"
+    printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Prefix:"  "${VM_INIT_PREFIX}"
+    echo ""
+
+    staged="${tmp_dir}/vm-init"
+    log_step "Building vm-init from ${VM_INIT_FROM_REPO}"
+    build_from_repo "$VM_INIT_FROM_REPO" "$staged" || exit 1
+    log_ok "Built release binary"
 
     log_step "Validating binary"
     expected_version="$(probe_binary_version "$staged")" || exit 1

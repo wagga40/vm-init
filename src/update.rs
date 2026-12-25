@@ -1,7 +1,10 @@
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -9,6 +12,7 @@ use regex::Regex;
 use tempfile::{Builder, NamedTempFile};
 use thiserror::Error;
 
+use crate::cli::ProgressMode;
 use crate::events::LogLevel;
 use crate::forge::{
     normalize_forge_url, release_download_url, validate_repo, verify_sha256_from_file,
@@ -18,6 +22,8 @@ use crate::layout::{
     validate_prefix, Layout, LayoutError, ManagedMeta, DEFAULT_FORGE_URL, DEFAULT_REPO,
     MANAGED_META_FILE,
 };
+use crate::runtime::process::run_command_supervised;
+use crate::runtime::user_exec::XDG_ENV_VARS;
 use crate::runtime::{run_supervised, Cancellation, FileLock, Redactor, RuntimeError, SpawnSpec};
 
 const PASSIVE_CHECK_TIMEOUT: Duration = Duration::from_secs(4);
@@ -48,6 +54,8 @@ pub enum UpdateError {
         expected: String,
         reason: String,
     },
+    #[error("Build failed for repository {repo}: {reason}")]
+    BuildFailed { repo: PathBuf, reason: String },
     #[error("I/O error at {path}: {source}")]
     Io {
         path: PathBuf,
@@ -62,6 +70,7 @@ pub enum UpdateAction {
     Apply,
     Rollback,
     FromFile(PathBuf),
+    FromRepo(PathBuf),
 }
 
 impl From<crate::cli::UpdateAction> for UpdateAction {
@@ -71,6 +80,7 @@ impl From<crate::cli::UpdateAction> for UpdateAction {
             crate::cli::UpdateAction::Upgrade => UpdateAction::Apply,
             crate::cli::UpdateAction::Rollback => UpdateAction::Rollback,
             crate::cli::UpdateAction::FromFile(path) => UpdateAction::FromFile(path),
+            crate::cli::UpdateAction::FromRepo(path) => UpdateAction::FromRepo(path),
         }
     }
 }
@@ -504,6 +514,10 @@ fn run_managed_update(
             let version = stage_local_binary(source_path, &staged, 0o755, forge)?;
             (version, false, None)
         }
+        UpdateAction::FromRepo(ref repo_dir) => {
+            let version = stage_repo_build(repo_dir, stage_dir.path(), &staged, 0o755, forge)?;
+            (version, false, None)
+        }
         UpdateAction::Apply => {
             let (forge_url, repo) = resolve_forge_and_repo(layout, forge_override)?;
             forge.emit_log(
@@ -720,6 +734,10 @@ fn run_standalone_update(
         }
         UpdateAction::FromFile(ref source_path) => {
             let version = stage_local_binary(source_path, &staged, orig_mode, forge)?;
+            (version, false)
+        }
+        UpdateAction::FromRepo(ref repo_dir) => {
+            let version = stage_repo_build(repo_dir, stage_dir.path(), &staged, orig_mode, forge)?;
             (version, false)
         }
         UpdateAction::Apply => {
@@ -989,6 +1007,254 @@ fn stage_local_binary(
         }
     }
 
+    let version = probe_binary_version(staged, forge.cancel())?;
+    validate_binary(staged, &version, forge.cancel())?;
+    Ok(version)
+}
+
+fn is_vm_init_manifest(content: &str) -> bool {
+    let mut in_package = false;
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+            continue;
+        }
+        if in_package {
+            if let Some((key, val)) = line.split_once('=') {
+                if key.trim() == "name" && val.trim() == "\"vm-init\"" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn lookup_passwd_user(uid: u32) -> Option<(String, PathBuf)> {
+    let content = fs::read_to_string("/etc/passwd").ok()?;
+    for line in content.lines() {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        let _pw = fields.next()?;
+        let line_uid = fields.next()?.parse::<u32>().ok()?;
+        let _gid = fields.next()?;
+        let _gecos = fields.next()?;
+        let home = fields.next()?;
+        if line_uid == uid && !home.is_empty() {
+            return Some((name.to_string(), PathBuf::from(home)));
+        }
+    }
+    None
+}
+
+fn find_cargo_binary(home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(home_dir) = home {
+        let candidate = home_dir.join(".cargo/bin/cargo");
+        if let Ok(meta) = fs::metadata(&candidate) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                return Some(candidate);
+            }
+        }
+    }
+    which::which("cargo").ok()
+}
+
+fn prepend_path_dir(dir: &Path) -> OsString {
+    let mut parts = vec![dir.to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        parts.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(parts).unwrap_or_else(|_| dir.as_os_str().to_os_string())
+}
+
+fn stage_repo_build(
+    repo_dir: &Path,
+    stage_dir: &Path,
+    staged: &Path,
+    mode: u32,
+    forge: &ForgeClient,
+) -> Result<String, UpdateError> {
+    let repo_meta = fs::metadata(repo_dir).map_err(|source| UpdateError::BuildFailed {
+        repo: repo_dir.to_path_buf(),
+        reason: format!("cannot access repository directory: {source}"),
+    })?;
+    if !repo_meta.is_dir() {
+        return Err(UpdateError::BuildFailed {
+            repo: repo_dir.to_path_buf(),
+            reason: "path is not a directory".to_string(),
+        });
+    }
+
+    let cargo_toml = repo_dir.join("Cargo.toml");
+    let manifest = fs::read_to_string(&cargo_toml).map_err(|_| UpdateError::BuildFailed {
+        repo: repo_dir.to_path_buf(),
+        reason: "missing Cargo.toml (not a vm-init source checkout)".to_string(),
+    })?;
+    if !is_vm_init_manifest(&manifest) {
+        return Err(UpdateError::BuildFailed {
+            repo: repo_dir.to_path_buf(),
+            reason: "Cargo.toml does not define package \"vm-init\"".to_string(),
+        });
+    }
+
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let current_euid = unsafe { libc::geteuid() };
+    let owner_uid = repo_meta.uid();
+    let owner_gid = repo_meta.gid();
+
+    let mut drop_to: Option<(u32, u32, String, PathBuf)> = None;
+    let mut isolated_target_dir: Option<PathBuf> = None;
+
+    let cargo_bin = if current_euid == 0 && owner_uid != 0 {
+        if let Some((owner_name, owner_home)) = lookup_passwd_user(owner_uid) {
+            if let Some(bin) = find_cargo_binary(Some(&owner_home)) {
+                drop_to = Some((owner_uid, owner_gid, owner_name, owner_home));
+                bin
+            } else {
+                let root_home = std::env::var_os("HOME").map(PathBuf::from);
+                isolated_target_dir = Some(stage_dir.join("cargo-target"));
+                find_cargo_binary(root_home.as_deref()).ok_or_else(|| UpdateError::BuildFailed {
+                    repo: repo_dir.to_path_buf(),
+                    reason:
+                        "cargo not found in PATH or ~/.cargo/bin; install Rust or use --from-file"
+                            .to_string(),
+                })?
+            }
+        } else {
+            let root_home = std::env::var_os("HOME").map(PathBuf::from);
+            isolated_target_dir = Some(stage_dir.join("cargo-target"));
+            find_cargo_binary(root_home.as_deref()).ok_or_else(|| UpdateError::BuildFailed {
+                repo: repo_dir.to_path_buf(),
+                reason: "cargo not found in PATH or ~/.cargo/bin; install Rust or use --from-file"
+                    .to_string(),
+            })?
+        }
+    } else {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        find_cargo_binary(home.as_deref()).ok_or_else(|| UpdateError::BuildFailed {
+            repo: repo_dir.to_path_buf(),
+            reason: "cargo not found in PATH or ~/.cargo/bin; install Rust or use --from-file"
+                .to_string(),
+        })?
+    };
+
+    let target_dir = if let Some(ref iso) = isolated_target_dir {
+        iso.clone()
+    } else if let Some(env_target) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty())
+    {
+        let p = PathBuf::from(env_target);
+        if p.is_absolute() {
+            p
+        } else {
+            repo_dir.join(p)
+        }
+    } else {
+        repo_dir.join("target")
+    };
+
+    let mut args = vec!["build", "--release", "--locked"];
+    if repo_dir.join("vendor").is_dir() {
+        args.push("--offline");
+    }
+
+    forge.emit_log(
+        LogLevel::Step,
+        format!("Building vm-init from {}", repo_dir.display()),
+    );
+
+    let mut cmd = Command::new(&cargo_bin);
+    cmd.args(&args)
+        .current_dir(repo_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if let Some(ref iso) = isolated_target_dir {
+        cmd.env("CARGO_TARGET_DIR", iso);
+    }
+
+    if let Some((uid, gid, ref user_name, ref user_home)) = drop_to {
+        for key in XDG_ENV_VARS {
+            cmd.env_remove(key);
+        }
+        cmd.env("HOME", user_home)
+            .env("USER", user_name)
+            .env("LOGNAME", user_name)
+            .env("PATH", prepend_path_dir(&user_home.join(".cargo/bin")));
+        // SAFETY: Runs between `fork` and `exec` while `euid == 0`; invokes only
+        // credential-dropping syscalls (`setgroups`, `setgid`, `setuid`) in required order.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setgroups(0, std::ptr::null()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::setgid(gid) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::setuid(uid) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    } else if let Some(bin_dir) = cargo_bin.parent().filter(|p| !p.as_os_str().is_empty()) {
+        cmd.env("PATH", prepend_path_dir(bin_dir));
+    }
+
+    let redactor = Redactor::from_env();
+    let out = run_command_supervised(
+        &mut cmd,
+        None,
+        forge.env().cmd_timeout,
+        forge.env().stop_grace,
+        "cargo build --release --locked",
+        None,
+        false,
+        forge.cancel(),
+        &redactor,
+        forge.events(),
+        forge.env().progress_interval,
+        ProgressMode::Plain,
+        || {},
+    )?;
+
+    if !out.success() {
+        let tail: Vec<&str> = out
+            .stderr
+            .lines()
+            .chain(out.stdout.lines())
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .rev()
+            .take(5)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let detail = if tail.is_empty() {
+            format!("cargo build exited {}", out.status)
+        } else {
+            format!("cargo build exited {}: {}", out.status, tail.join(" | "))
+        };
+        return Err(UpdateError::BuildFailed {
+            repo: repo_dir.to_path_buf(),
+            reason: detail,
+        });
+    }
+
+    let built_bin = target_dir.join("release/vm-init");
+    if !is_regular_file(&built_bin) {
+        return Err(UpdateError::BuildFailed {
+            repo: repo_dir.to_path_buf(),
+            reason: format!("expected built binary at {}", built_bin.display()),
+        });
+    }
+
+    copy_and_sync(&built_bin, staged, mode)?;
     let version = probe_binary_version(staged, forge.cancel())?;
     validate_binary(staged, &version, forge.cancel())?;
     Ok(version)

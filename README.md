@@ -33,6 +33,7 @@ files remain in their standard system and home directories.
 | `vm-init update --check` | Check for a newer release without installing it | `-u --check` |
 | `sudo vm-init update --rollback` | Restore the previous installed binary offline | `-u --rollback` |
 | `sudo vm-init update --from-file <path>` | Upgrade offline from a local binary | `-u --from-file <path>` |
+| `sudo vm-init update --from-repo <dir>` | Build and upgrade from a local source checkout | `-u --from-repo <dir>` |
 | `sudo vm-init update` | Update vm-init from its configured GitHub repository | `--update`, `-u` |
 | `sudo vm-init repair failed` | Retry failed or interrupted work | `--repair failed`, `-r failed` |
 | `sudo vm-init repair dns` | Restore DNS offline | `--repair dns`, `-r dns` |
@@ -102,20 +103,23 @@ On its first normal run, a standalone binary installs itself to `/opt/vm-init/bi
 ## Offline and repo-only upgrades
 
 Upgrade an existing installation offline from a copied or locally built binary
-(an adjacent `<binary>.sha256` sidecar is verified automatically when present):
+(an adjacent `<binary>.sha256` sidecar is verified automatically when present),
+or build and upgrade directly from a local git checkout:
 
 ```bash
 sudo vm-init update --from-file ./vm-init-linux-amd64
+sudo vm-init update --from-repo .
 ```
 
 For fresh air-gapped installs or v1.x upgrades without `curl` or network access:
 
 ```bash
 sudo bash scripts/install.sh --from-file ./vm-init-linux-amd64
+sudo bash scripts/install.sh --from-repo .
 ```
 
 See [Offline and source upgrades](docs/operations.md#offline-and-source-upgrades)
-for building from a git checkout, vendored offline builds, and cross-compiling
+for vendored offline builds, privilege-dropped source builds, and cross-compiling
 static Linux binaries.
 
 ## Upgrading from v1.x
