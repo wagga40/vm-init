@@ -3036,3 +3036,658 @@ github_tools:
     );
     assert!(!sys_cascade.recorded().iter().any(|c| c.kind == "run_apt"));
 }
+
+#[test]
+fn module_ctx_is_legacy_returns_false_for_removed_and_skipped() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    state.set("module.docker.status", "removed").expect("set");
+    state.set("module.shell.status", "skipped").expect("set");
+    state.set("module.yazi.status", "ok").expect("set");
+
+    let cfg = Config::default();
+    let sys = FakeSystem::new(&[]);
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
+    let ctx = make_ctx(
+        &cfg,
+        &layout,
+        &state,
+        &mut rec,
+        &mut inv,
+        &sys,
+        &[],
+        ModuleFlags::default(),
+        None,
+        None,
+    );
+
+    assert!(!ctx.is_legacy(ModuleId::Docker));
+    assert!(!ctx.is_legacy(ModuleId::Shell));
+    assert!(ctx.is_legacy(ModuleId::Yazi));
+    assert!(!ctx.is_legacy(ModuleId::Apt));
+}
+
+#[test]
+fn docker_remove_preserves_data_by_default_deletes_on_purge_and_handles_dropped_and_deleted_users()
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let docker_mod = module_by_id(ModuleId::Docker);
+
+    let alice = TargetAccount {
+        name: "alice".to_string(),
+        uid: 1000,
+        gid: 1000,
+        home: PathBuf::from("/home/alice"),
+        shell: "/bin/bash".to_string(),
+    };
+    let bob = TargetAccount {
+        name: "bob".to_string(),
+        uid: 1001,
+        gid: 1001,
+        home: PathBuf::from("/home/bob"),
+        shell: "/bin/bash".to_string(),
+    };
+    let alice_key = format!("docker.group.{}", sha256_hex(b"alice:1000:/home/alice\n"));
+    let bob_key = format!("docker.group.{}", sha256_hex(b"bob:1001:/home/bob\n"));
+
+    let docker_pkgs = [
+        "docker-ce",
+        "docker-ce-cli",
+        "containerd.io",
+        "docker-buildx-plugin",
+        "docker-compose-plugin",
+    ];
+    let installed_pkgs = Arc::new(std::sync::Mutex::new(
+        BTreeSet::from(["containerd.io".to_string()]), // pre-existing package
+    ));
+    let alice_in_docker = Arc::new(AtomicBool::new(false));
+    let bob_in_docker = Arc::new(AtomicBool::new(false));
+    let docker_active = Arc::new(AtomicBool::new(false));
+    let docker_enabled = Arc::new(AtomicBool::new(false));
+
+    let p_pkgs = installed_pkgs.clone();
+    let a_pkgs = installed_pkgs.clone();
+    let p_alice = alice_in_docker.clone();
+    let p_bob = bob_in_docker.clone();
+    let p_en = docker_enabled.clone();
+    let r_alice = alice_in_docker.clone();
+    let r_bob = bob_in_docker.clone();
+    let r_act = docker_active.clone();
+    let r_en = docker_enabled.clone();
+    let s_act = docker_active.clone();
+    let s_en = docker_enabled.clone();
+
+    let sys = FakeSystem::new(&[
+        "apt-get",
+        "dpkg",
+        "dpkg-query",
+        "systemctl",
+        "gpg",
+        "docker",
+        "getent",
+        "gpasswd",
+    ])
+    .with_probe(move |prog, args| match (prog, args.first().copied()) {
+        ("lsb_release", Some("-cs")) => ok_out("noble\n"),
+        ("getent", Some("passwd")) => match args.get(1).copied() {
+            Some("alice") => ok_out("alice:x:1000:1000::/home/alice:/bin/bash\n"),
+            Some("bob") => ok_out("bob:x:1001:1001::/home/bob:/bin/bash\n"),
+            _ => fail_out(2, ""),
+        },
+        ("dpkg-query", _) => {
+            let pkg = args.last().copied().unwrap_or("");
+            let fmt = args.get(1).copied().unwrap_or("");
+            if p_pkgs.lock().expect("pkgs").contains(pkg) {
+                if fmt.contains("Version") {
+                    ok_out("install ok installed\t27.0.0\n")
+                } else {
+                    ok_out("install ok installed")
+                }
+            } else {
+                fail_out(1, "not installed")
+            }
+        }
+        ("id", Some("-nG")) => match args.get(1).copied() {
+            Some("alice") if p_alice.load(Ordering::Acquire) => ok_out("alice docker\n"),
+            Some("bob") if p_bob.load(Ordering::Acquire) => ok_out("bob docker\n"),
+            Some(user) => ok_out(&format!("{user}\n")),
+            None => fail_out(1, "missing user"),
+        },
+        ("systemctl", Some("is-enabled")) => {
+            if p_en.load(Ordering::Acquire) {
+                ok_out("enabled\n")
+            } else {
+                ok_out("disabled\n")
+            }
+        }
+        ("apt-get", Some("-s")) => {
+            let lines: String = args[2..]
+                .iter()
+                .map(|p| format!("Remv {p} [27.0.0]\n"))
+                .collect();
+            ok_out(&lines)
+        }
+        _ => ok_out(""),
+    })
+    .with_run(move |prog, args| match (prog, args) {
+        ("usermod", ["-aG", "docker", "alice"]) => {
+            r_alice.store(true, Ordering::Release);
+            ok_out("")
+        }
+        ("usermod", ["-aG", "docker", "bob"]) => {
+            r_bob.store(true, Ordering::Release);
+            ok_out("")
+        }
+        ("gpasswd", ["-d", "alice", "docker"]) => {
+            r_alice.store(false, Ordering::Release);
+            ok_out("")
+        }
+        ("gpasswd", ["-d", "bob", "docker"]) => {
+            r_bob.store(false, Ordering::Release);
+            ok_out("")
+        }
+        ("systemctl", ["disable", "--now", "docker.service"]) => {
+            r_en.store(false, Ordering::Release);
+            r_act.store(false, Ordering::Release);
+            ok_out("")
+        }
+        _ => ok_out(""),
+    })
+    .with_status(move |prog, args| match (prog, args) {
+        ("systemctl", ["enable", "docker"]) => {
+            s_en.store(true, Ordering::Release);
+            0
+        }
+        ("systemctl", ["start", "docker"]) => {
+            s_act.store(true, Ordering::Release);
+            0
+        }
+        ("systemctl", ["is-active", "--quiet", "docker"]) => {
+            if s_act.load(Ordering::Acquire) {
+                0
+            } else {
+                3
+            }
+        }
+        ("systemctl", ["is-enabled", "--quiet", "docker"]) => {
+            if s_en.load(Ordering::Acquire) {
+                0
+            } else {
+                1
+            }
+        }
+        _ => 0,
+    })
+    .with_apt(move |args| {
+        match args.first().copied() {
+            Some("install") => {
+                let mut set = a_pkgs.lock().expect("pkgs");
+                for arg in args {
+                    if docker_pkgs.contains(arg) {
+                        set.insert((*arg).to_string());
+                    }
+                }
+            }
+            Some("remove" | "purge") => {
+                let mut set = a_pkgs.lock().expect("pkgs");
+                for arg in args {
+                    set.remove(*arg);
+                }
+            }
+            _ => {}
+        }
+        ok_out("")
+    })
+    .with_download(|_, dest| {
+        fs::write(dest, b"FAKE-DOCKER-GPG-KEY").expect("write key");
+        Ok(())
+    });
+
+    let cfg_both =
+        load_and_validate("users: [alice, bob]\ndocker:\n  enabled: true\n").expect("cfg");
+    let both_users = vec![alice.clone(), bob.clone()];
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
+
+    // 1. Apply with alice + bob: records newly installed packages (excluding pre-existing containerd.io).
+    {
+        let mut ctx = make_ctx(
+            &cfg_both,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &both_users,
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            docker_mod.apply(&mut ctx).expect("docker apply"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(inv.docker.managed);
+    assert!(inv.docker.repo_managed);
+    assert!(inv.docker.service_managed);
+    assert!(!inv.docker.installed_packages.contains("containerd.io"));
+    assert!(inv.docker.installed_packages.contains("docker-ce"));
+    assert!(inv.docker.installed_packages.contains("docker-ce-cli"));
+    assert!(inv
+        .docker
+        .installed_packages
+        .contains("docker-buildx-plugin"));
+    assert!(inv
+        .docker
+        .installed_packages
+        .contains("docker-compose-plugin"));
+    assert_eq!(
+        inv.docker.group_users,
+        BTreeSet::from(["alice".to_string(), "bob".to_string()])
+    );
+
+    // 2. Same config with users=[] OR cli_users_explicit=true must NOT drop bob.
+    let cfg_empty_users = load_and_validate("users: []\ndocker:\n  enabled: true\n").expect("cfg");
+    let cfg_alice_only =
+        load_and_validate("users: [alice]\ndocker:\n  enabled: true\n").expect("cfg");
+    let alice_only = vec![alice.clone()];
+    {
+        let mut rec_ro = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                ..ReconcileOptions::default()
+            },
+        );
+        let mut ctx_empty = make_ctx(
+            &cfg_empty_users,
+            &layout,
+            &state,
+            &mut rec_ro,
+            &mut inv,
+            &sys,
+            &alice_only,
+            ModuleFlags {
+                dry_run: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        docker_mod
+            .inspect(&mut ctx_empty)
+            .expect("inspect empty users");
+        assert!(!ctx_empty
+            .reconciler
+            .rows()
+            .iter()
+            .any(|r| r.resource == bob_key));
+        assert!(docker_mod
+            .verify(&mut ctx_empty)
+            .expect("verify empty users"));
+        assert_eq!(
+            docker_mod.apply(&mut ctx_empty).expect("apply empty users"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(bob_in_docker.load(Ordering::Acquire));
+    assert!(inv.docker.group_users.contains("bob"));
+
+    {
+        let mut ctx_cli = make_ctx(
+            &cfg_alice_only,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &alice_only,
+            ModuleFlags {
+                cli_users_explicit: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            docker_mod
+                .apply(&mut ctx_cli)
+                .expect("apply cli_users_explicit"),
+            ModuleOutcome::Ok
+        );
+        assert!(docker_mod
+            .verify(&mut ctx_cli)
+            .expect("verify cli_users_explicit"));
+    }
+    assert!(bob_in_docker.load(Ordering::Acquire));
+    assert!(inv.docker.group_users.contains("bob"));
+
+    // 3. Dropped user bob when config.users=["alice"], cli_users_explicit=false:
+    // forward inspect/plan/verify flag bob; apply removes bob via gpasswd -d and clears bob baseline.
+    {
+        let mut rec_ro = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                ..ReconcileOptions::default()
+            },
+        );
+        let mut ctx_plan = make_ctx(
+            &cfg_alice_only,
+            &layout,
+            &state,
+            &mut rec_ro,
+            &mut inv,
+            &sys,
+            &alice_only,
+            ModuleFlags {
+                dry_run: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        docker_mod
+            .inspect(&mut ctx_plan)
+            .expect("inspect dropped bob");
+        assert!(ctx_plan.reconciler.rows().iter().any(|r| {
+            r.resource == bob_key
+                && r.state == ResourceState::Pending
+                && r.expected == "absent"
+                && r.observed == "present"
+        }));
+        let plan = docker_mod.plan(&mut ctx_plan).expect("plan dropped bob");
+        assert!(plan
+            .iter()
+            .any(|l| l.contains("- Remove bob from docker group")));
+        assert!(!docker_mod.verify(&mut ctx_plan).expect("verify flags bob"));
+    }
+    {
+        let mut ctx_drop = make_ctx(
+            &cfg_alice_only,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &alice_only,
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            docker_mod.apply(&mut ctx_drop).expect("drop bob"),
+            ModuleOutcome::Ok
+        );
+        assert!(ctx_drop
+            .notes
+            .iter()
+            .any(|n| n.kind == NoteKind::Session && n.message.contains("bob")));
+        assert_eq!(ctx_drop.tally.removed, 1);
+    }
+    assert!(!bob_in_docker.load(Ordering::Acquire));
+    assert!(!inv.docker.group_users.contains("bob"));
+    assert!(!rec.baseline_path(&bob_key).expect("bob key").exists());
+    assert!(alice_in_docker.load(Ordering::Acquire));
+    assert!(rec.baseline_path(&alice_key).expect("alice key").is_file());
+
+    // 4. Review Focus #3: deleted OS user "ghost" in inventory.docker.group_users -> warns, removes from inventory, continues.
+    inv.docker.group_users.insert("ghost".to_string());
+    let data_dir = tmp.path().join("var/lib/docker");
+    let containerd_dir = tmp.path().join("var/lib/containerd");
+    let etc_docker_dir = tmp.path().join("etc/docker");
+    fs::create_dir_all(&data_dir).expect("mkdir docker data");
+    fs::write(data_dir.join("sentinel"), b"keep-me").expect("write sentinel");
+    fs::create_dir_all(&containerd_dir).expect("mkdir containerd");
+    fs::create_dir_all(&etc_docker_dir).expect("mkdir etc/docker");
+
+    // First verify drift check aborts BEFORE mutating when docker.list was modified locally.
+    let cfg_off = load_and_validate("docker:\n  enabled: false\n").expect("cfg off");
+    let list_path = tmp.path().join("etc/apt/sources.list.d/docker.list");
+    let orig_list = fs::read_to_string(&list_path).expect("read docker.list");
+    fs::write(&list_path, "deb https://example.com/custom stable main\n").expect("drift list");
+    {
+        let mut ctx_drift = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &alice_only,
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            docker_mod.remove(&mut ctx_drift).expect("drift on remove"),
+            ModuleOutcome::Drift
+        );
+    }
+    assert!(docker_active.load(Ordering::Acquire));
+    assert!(alice_in_docker.load(Ordering::Acquire));
+    assert!(inv.docker.managed);
+    fs::write(&list_path, orig_list).expect("restore docker.list");
+
+    // 5. Whole-module remove without --purge: stops docker, removes owned pkgs (leaving pre-existing containerd.io),
+    // removes repo/groups, skips ghost with warning, preserves /var/lib/docker + emits Info note.
+    {
+        let mut rec_ro = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                ..ReconcileOptions::default()
+            },
+        );
+        let mut ctx_plan_rm = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec_ro,
+            &mut inv,
+            &sys,
+            &alice_only,
+            ModuleFlags {
+                dry_run: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        docker_mod
+            .inspect_remove(&mut ctx_plan_rm)
+            .expect("inspect_remove");
+        assert!(
+            ctx_plan_rm
+                .reconciler
+                .rows()
+                .iter()
+                .any(|r| r.state == ResourceState::Pending
+                    && r.resource == "docker.package.docker-ce")
+        );
+        let rm_plan = docker_mod
+            .plan_remove(&mut ctx_plan_rm)
+            .expect("plan_remove");
+        assert!(rm_plan.iter().any(|l| l.contains("preserved")));
+    }
+    {
+        let mut ctx_rm = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &alice_only,
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            docker_mod.remove(&mut ctx_rm).expect("docker remove"),
+            ModuleOutcome::Warned
+        );
+        assert!(ctx_rm
+            .notes
+            .iter()
+            .any(|n| n.kind == NoteKind::Warning && n.message.contains("ghost")));
+        assert!(ctx_rm.notes.iter().any(|n| n.kind == NoteKind::Info
+            && n.message.contains("/var/lib/docker")
+            && n.message.contains("--purge")));
+        assert!(ctx_rm
+            .notes
+            .iter()
+            .any(|n| n.kind == NoteKind::Session && n.message.contains("alice")));
+        assert!(docker_mod
+            .verify_absent(&mut ctx_rm)
+            .expect("verify_absent"));
+    }
+    assert!(!docker_active.load(Ordering::Acquire));
+    assert!(!docker_enabled.load(Ordering::Acquire));
+    assert!(!alice_in_docker.load(Ordering::Acquire));
+    assert!(installed_pkgs
+        .lock()
+        .expect("pkgs")
+        .contains("containerd.io"));
+    assert!(!installed_pkgs.lock().expect("pkgs").contains("docker-ce"));
+    assert!(!list_path.exists());
+    assert!(!tmp.path().join("etc/apt/keyrings/docker.gpg").exists());
+    assert!(!rec.baseline_path(&alice_key).expect("alice key").exists());
+    assert!(!rec
+        .baseline_path("docker.service.docker")
+        .expect("svc key")
+        .exists());
+    assert!(!inv.docker.managed);
+    assert!(inv.docker.group_users.is_empty());
+    assert!(inv.docker.installed_packages.is_empty());
+    assert!(
+        data_dir.join("sentinel").is_file(),
+        "/var/lib/docker must be preserved without --purge"
+    );
+    assert!(containerd_dir.is_dir());
+    assert!(etc_docker_dir.is_dir());
+
+    // 6. Whole-module remove with --purge deletes /var/lib/docker, /var/lib/containerd, /etc/docker.
+    inv.docker.managed = true;
+    // Also verify symlink at /var/lib/containerd is unlinked rather than following into target dir!
+    let outside = tmp.path().join("outside-keep");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    fs::write(outside.join("secret"), b"do-not-delete").expect("write secret");
+    fs::remove_dir_all(&containerd_dir).expect("rm dir");
+    std::os::unix::fs::symlink(&outside, &containerd_dir).expect("symlink containerd");
+    {
+        let mut ctx_purge = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &alice_only,
+            ModuleFlags {
+                purge: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            docker_mod.remove(&mut ctx_purge).expect("docker purge"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(!data_dir.exists());
+    assert!(fs::symlink_metadata(&containerd_dir).is_err());
+    assert!(
+        outside.join("secret").is_file(),
+        "purge must unlink symlink without deleting target"
+    );
+    assert!(!etc_docker_dir.exists());
+    assert!(!inv.docker.managed);
+}
+
+#[test]
+fn docker_remove_keeps_repo_and_service_when_owned_package_protected() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let docker_mod = module_by_id(ModuleId::Docker);
+
+    let list_path = tmp.path().join("etc/apt/sources.list.d/docker.list");
+    let key_path = tmp.path().join("etc/apt/keyrings/docker.gpg");
+    fs::create_dir_all(list_path.parent().expect("parent")).expect("mkdir");
+    fs::create_dir_all(key_path.parent().expect("parent")).expect("mkdir");
+    fs::write(
+        &list_path,
+        "deb https://download.docker.com/linux/ubuntu noble stable\n",
+    )
+    .expect("write list");
+    fs::write(&key_path, b"FAKE-KEY").expect("write key");
+
+    let mut inv = Inventory::default();
+    inv.docker.managed = true;
+    inv.docker.repo_managed = true;
+    inv.docker.service_managed = true;
+    inv.docker
+        .installed_packages
+        .insert("docker-ce".to_string());
+
+    let cfg = load_and_validate(
+        r#"
+apt:
+  enabled: true
+  packages:
+    core: [docker-ce]
+docker:
+  enabled: false
+"#,
+    )
+    .expect("cfg");
+    let sys =
+        FakeSystem::new(&["apt-get", "dpkg-query", "systemctl", "gpg"]).with_probe(|prog, args| {
+            match (prog, args.first().copied()) {
+                ("dpkg-query", _) => ok_out("install ok installed"),
+                ("systemctl", Some("is-enabled")) => ok_out("enabled\n"),
+                _ => ok_out(""),
+            }
+        });
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            docker_mod
+                .remove(&mut ctx)
+                .expect("docker remove protected"),
+            ModuleOutcome::Warned
+        );
+        assert!(docker_mod
+            .verify_absent(&mut ctx)
+            .expect("verify_absent skips protected"));
+    }
+    assert!(list_path.is_file());
+    assert!(key_path.is_file());
+    assert!(inv.docker.installed_packages.contains("docker-ce"));
+    assert!(inv.docker.repo_managed);
+    assert!(inv.docker.service_managed);
+    assert!(inv.docker.managed);
+    assert!(!sys.recorded().iter().any(|c| c.kind == "run_apt"));
+}

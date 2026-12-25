@@ -173,6 +173,22 @@ impl Module for StubModule {
     fn verify(&self, _ctx: &mut ModuleCtx<'_>) -> Result<bool> {
         Ok(self.verify_result)
     }
+
+    fn inspect_remove(&self, _ctx: &mut ModuleCtx<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn plan_remove(&self, _ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    fn remove(&self, _ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome> {
+        Ok(ModuleOutcome::Ok)
+    }
+
+    fn verify_absent(&self, _ctx: &mut ModuleCtx<'_>) -> Result<bool> {
+        Ok(true)
+    }
 }
 
 struct ScriptedPrompt {
@@ -1269,6 +1285,18 @@ fn orchestrator_plan_and_status_respect_signal_cancellation() {
             Ok(ModuleOutcome::Ok)
         }
         fn verify(&self, _ctx: &mut ModuleCtx<'_>) -> Result<bool> {
+            Ok(true)
+        }
+        fn inspect_remove(&self, _ctx: &mut ModuleCtx<'_>) -> Result<()> {
+            Ok(())
+        }
+        fn plan_remove(&self, _ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+        fn remove(&self, _ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome> {
+            Ok(ModuleOutcome::Ok)
+        }
+        fn verify_absent(&self, _ctx: &mut ModuleCtx<'_>) -> Result<bool> {
             Ok(true)
         }
     }

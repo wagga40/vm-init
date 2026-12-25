@@ -12,8 +12,10 @@ use tempfile::{tempdir, NamedTempFile};
 use crate::config::accounts::TargetAccount;
 use crate::config::{ModuleId, ShellConfig};
 use crate::events::{LogLevel, NoteKind};
+use crate::inventory::ManagedShellAccount;
 use crate::modules::{
-    ensure_apt_packages, require_commands, sha256_hex, Module, ModuleCtx, ModuleError,
+    apt_is_installed, apt_remove_packages, ensure_apt_packages, is_pkg_protected,
+    protected_apt_packages, require_commands, sha256_hex, Module, ModuleCtx, ModuleError,
     ModuleOutcome,
 };
 use crate::reconcile::{ReconcileAction, ReconcileError, ResourceState};
@@ -71,6 +73,12 @@ impl Module for ShellModule {
                     "install dependencies before rendering",
                     false,
                 );
+                inspect_dropped_shell_packages(ctx, &shell_required_set(ctx))?;
+                for name in dropped_shell_accounts(ctx) {
+                    if let Some(acct) = ctx.inventory.shell.accounts.get(&name).cloned() {
+                        inspect_shell_account_remove(ctx, &name, &acct)?;
+                    }
+                }
                 return Ok(());
             }
         };
@@ -133,6 +141,17 @@ impl Module for ShellModule {
                     false,
                 );
             }
+
+            if let Some(acct) = ctx.inventory.shell.accounts.get(&account.name).cloned() {
+                inspect_account_partial_removals(ctx, account, &state, &acct, default_shell)?;
+            }
+        }
+
+        inspect_dropped_shell_packages(ctx, &shell_required_set(ctx))?;
+        for name in dropped_shell_accounts(ctx) {
+            if let Some(acct) = ctx.inventory.shell.accounts.get(&name).cloned() {
+                inspect_shell_account_remove(ctx, &name, &acct)?;
+            }
         }
         Ok(())
     }
@@ -141,7 +160,7 @@ impl Module for ShellModule {
         let shell = &ctx.config.shell;
         let pkgs = shell_required_packages(shell);
         let users: Vec<&str> = ctx.target_users.iter().map(|u| u.name.as_str()).collect();
-        Ok(vec![
+        let mut lines = vec![
             format!(
                 "Default shell: {} (fisher={}, tide={}, zoxide={}, direnv={}, aliases={})",
                 shell.default_shell,
@@ -160,7 +179,45 @@ impl Module for ShellModule {
                     users.join(", ")
                 }
             ),
-        ])
+        ];
+
+        for account in ctx.target_users {
+            if let Some(acct) = ctx.inventory.shell.accounts.get(&account.name) {
+                if !shell.tide && acct.tide_installed {
+                    lines.push(format!("- Remove Tide plugin for {}", account.name));
+                }
+                if !shell.fisher && acct.fisher_installed {
+                    lines.push(format!("- Remove Fisher plugin for {}", account.name));
+                }
+                let managed = shell_managed_path(&shell.default_shell, &account.home);
+                let managed_str = managed.to_string_lossy();
+                for file_str in &acct.managed_files {
+                    if file_str.as_str() != managed_str.as_ref() {
+                        lines.push(format!(
+                            "- Remove previous shell config for {}: {file_str}",
+                            account.name
+                        ));
+                    }
+                }
+                if shell.default_shell != "bash" && acct.bashrc_hook.is_some() {
+                    lines.push(format!(
+                        "- Remove previous Bash hook from {}/.bashrc",
+                        account.home.display()
+                    ));
+                }
+            }
+        }
+
+        lines.extend(dropped_shell_package_plan_lines(
+            ctx,
+            &shell_required_set(ctx),
+        )?);
+        for name in dropped_shell_accounts(ctx) {
+            if let Some(acct) = ctx.inventory.shell.accounts.get(&name) {
+                lines.push(account_remove_plan_line(ctx, &name, acct)?);
+            }
+        }
+        Ok(lines)
     }
 
     fn apply(&self, ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome> {
@@ -286,8 +343,131 @@ impl Module for ShellModule {
                 );
                 ok = false;
             }
+
+            if let Some(acct) = ctx.inventory.shell.accounts.get(&account.name).cloned() {
+                if !verify_account_partial_removals(
+                    ctx,
+                    account,
+                    &home_dir,
+                    &managed,
+                    &acct,
+                    default_shell,
+                )? {
+                    ok = false;
+                }
+            }
         }
 
+        if !verify_dropped_shell_packages_absent(ctx, &shell_required_set(ctx), false)? {
+            ok = false;
+        }
+        for name in dropped_shell_accounts(ctx) {
+            if let Some(acct) = ctx.inventory.shell.accounts.get(&name).cloned() {
+                if !verify_shell_account_absent(ctx, &name, &acct)? {
+                    ok = false;
+                }
+            }
+        }
+
+        Ok(ok)
+    }
+
+    fn inspect_remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<()> {
+        let names: Vec<String> = ctx.inventory.shell.accounts.keys().cloned().collect();
+        for name in names {
+            if let Some(acct) = ctx.inventory.shell.accounts.get(&name).cloned() {
+                inspect_shell_account_remove(ctx, &name, &acct)?;
+            }
+        }
+        inspect_dropped_shell_packages(ctx, &BTreeSet::new())?;
+        Ok(())
+    }
+
+    fn plan_remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
+        let mut lines = Vec::new();
+        let names: Vec<String> = ctx.inventory.shell.accounts.keys().cloned().collect();
+        for name in names {
+            if let Some(acct) = ctx.inventory.shell.accounts.get(&name) {
+                lines.push(account_remove_plan_line(ctx, &name, acct)?);
+            }
+        }
+        lines.extend(dropped_shell_package_plan_lines(ctx, &BTreeSet::new())?);
+        if lines.is_empty() {
+            lines.push("Nothing to remove for shell".to_string());
+        }
+        Ok(lines)
+    }
+
+    fn remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome> {
+        let note_start = ctx.notes.len();
+        let names: Vec<String> = ctx.inventory.shell.accounts.keys().cloned().collect();
+        let mut any_drift = false;
+        let mut first_err: Option<anyhow::Error> = None;
+
+        if !names.is_empty() {
+            require_commands(ctx, ModuleId::Shell, &["getent"])?;
+        }
+        for name in names {
+            let Some(acct) = ctx.inventory.shell.accounts.get(&name).cloned() else {
+                continue;
+            };
+            match teardown_shell_account(ctx, &name, &acct) {
+                Ok(AccountTeardownOutcome::Removed) => {}
+                Ok(AccountTeardownOutcome::Drift) => any_drift = true,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        // Remove shell-installed APT packages only after accounts have been torn down
+        // (keeping any shell package still required by an account that drifted or errored).
+        let keep_shells: BTreeSet<String> = ctx
+            .inventory
+            .shell
+            .accounts
+            .values()
+            .map(|a| a.managed_shell.clone())
+            .collect();
+        if let Err(err) = remove_dropped_shell_packages(ctx, &keep_shells) {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+
+        ctx.inventory.shell.managed = !ctx.inventory.shell.accounts.is_empty()
+            || !ctx.inventory.shell.installed_packages.is_empty();
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        if any_drift {
+            return Ok(ModuleOutcome::Drift);
+        }
+        Ok(ctx.outcome_since(ModuleId::Shell, note_start))
+    }
+
+    fn verify_absent(&self, ctx: &mut ModuleCtx<'_>) -> Result<bool> {
+        let mut ok = true;
+        let names: Vec<String> = ctx.inventory.shell.accounts.keys().cloned().collect();
+        if !names.is_empty() {
+            require_commands(ctx, ModuleId::Shell, &["getent"])?;
+        }
+        for name in names {
+            if let Some(acct) = ctx.inventory.shell.accounts.get(&name).cloned() {
+                if !verify_shell_account_absent(ctx, &name, &acct)? {
+                    ok = false;
+                }
+            }
+        }
+        if !verify_dropped_shell_packages_absent(ctx, &BTreeSet::new(), true)? {
+            ok = false;
+        }
+        if ok {
+            ctx.emit_log(Some(ModuleId::Shell), LogLevel::Ok, "shell is absent");
+        }
         Ok(ok)
     }
 }
@@ -299,12 +479,28 @@ pub fn apply_with_fisher_url(ctx: &mut ModuleCtx<'_>, fisher_url: &str) -> Resul
 
     let default_shell = ctx.config.shell.default_shell.as_str();
     let packages = shell_required_packages(&ctx.config.shell);
+    let mut missing_pkgs = Vec::new();
+    if ctx.runner.is_installed("dpkg-query") {
+        for pkg in &packages {
+            if !apt_is_installed(ctx.runner, pkg)? {
+                missing_pkgs.push(pkg.clone());
+            }
+        }
+    }
     let pkg_refs: Vec<&str> = packages.iter().map(String::as_str).collect();
     ctx.emit_step(
         Some(ModuleId::Shell),
         format!("Preparing shell dependencies: {}", packages.join(" ")),
     );
     ensure_apt_packages(ctx, &pkg_refs)?;
+    if ctx.runner.is_installed("dpkg-query") {
+        for pkg in missing_pkgs {
+            if apt_is_installed(ctx.runner, &pkg)? {
+                ctx.inventory.shell.installed_packages.insert(pkg);
+                ctx.inventory.shell.managed = true;
+            }
+        }
+    }
 
     let shell_path = logical_shell_path(default_shell);
     let shell_check_path = resolve_shell_check_path(ctx, &shell_path);
@@ -401,6 +597,27 @@ pub fn apply_with_fisher_url(ctx: &mut ModuleCtx<'_>, fisher_url: &str) -> Resul
             }
 
             let actual_shell = lookup_passwd(ctx.runner, &account.name)?.shell;
+            {
+                let entry = ctx
+                    .inventory
+                    .shell
+                    .accounts
+                    .entry(account.name.clone())
+                    .or_default();
+                entry.uid = state.uid;
+                entry.home = state.home_dir.to_string_lossy().into_owned();
+                if entry.original_shell.is_none() {
+                    entry.original_shell = Some(actual_shell.clone());
+                }
+                entry.managed_shell = default_shell.to_string();
+                entry
+                    .managed_files
+                    .insert(state.managed.to_string_lossy().into_owned());
+                if default_shell == "bash" {
+                    entry.bashrc_hook = Some(bash_hook_line(&state.managed));
+                }
+                ctx.inventory.shell.managed = true;
+            }
             if actual_shell != shell_path {
                 let out = ctx
                     .runner
@@ -421,11 +638,36 @@ pub fn apply_with_fisher_url(ctx: &mut ModuleCtx<'_>, fisher_url: &str) -> Resul
 
             changed = true;
             changed_users.push(account.name.clone());
+        } else {
+            let entry = ctx
+                .inventory
+                .shell
+                .accounts
+                .entry(account.name.clone())
+                .or_default();
+            entry.uid = state.uid;
+            entry.home = state.home_dir.to_string_lossy().into_owned();
+            if entry.original_shell.is_none() {
+                entry.original_shell = Some(state.actual_shell.clone());
+            }
+            entry.managed_shell = default_shell.to_string();
+            entry
+                .managed_files
+                .insert(state.managed.to_string_lossy().into_owned());
+            if default_shell == "bash" {
+                entry.bashrc_hook = Some(bash_hook_line(&state.managed));
+            }
+            ctx.inventory.shell.managed = true;
         }
 
         if default_shell == "fish" && ctx.config.shell.fisher {
             let plugins_before = fish_plugin_fingerprint(&state.home_dir).ok();
-            setup_fisher_for(ctx, account, &state.home_dir, fisher_url)?;
+            let (installed_fisher, installed_tide) =
+                setup_fisher_for(ctx, account, &state.home_dir, fisher_url)?;
+            if let Some(entry) = ctx.inventory.shell.accounts.get_mut(&account.name) {
+                entry.fisher_installed |= installed_fisher;
+                entry.tide_installed |= installed_tide;
+            }
             let plugins_after = fish_plugin_fingerprint(&state.home_dir).ok();
             if plugins_before.is_some() && plugins_before != plugins_after {
                 ctx.reconciler.report(
@@ -442,6 +684,36 @@ pub fn apply_with_fisher_url(ctx: &mut ModuleCtx<'_>, fisher_url: &str) -> Resul
                     changed_users.push(account.name.clone());
                 }
             }
+        }
+
+        if !ctx.config.shell.fisher {
+            if ctx
+                .inventory
+                .shell
+                .accounts
+                .get(&account.name)
+                .is_some_and(|a| a.fisher_installed)
+            {
+                remove_fisher_for(ctx, account, &account.name)?;
+            } else if !ctx.config.shell.tide
+                && ctx
+                    .inventory
+                    .shell
+                    .accounts
+                    .get(&account.name)
+                    .is_some_and(|a| a.tide_installed)
+            {
+                remove_tide_for(ctx, account, &account.name)?;
+            }
+        } else if !ctx.config.shell.tide
+            && ctx
+                .inventory
+                .shell
+                .accounts
+                .get(&account.name)
+                .is_some_and(|a| a.tide_installed)
+        {
+            remove_tide_for(ctx, account, &account.name)?;
         }
 
         let aliases_match = if default_shell == "fish" {
@@ -506,6 +778,51 @@ pub fn apply_with_fisher_url(ctx: &mut ModuleCtx<'_>, fisher_url: &str) -> Resul
             &final_observed_json,
             changed,
         )?;
+
+        // Clean up previous shell config / bashrc hook ONLY after the new shell config verified.
+        let current_managed_str = state.managed.to_string_lossy().into_owned();
+        let old_files: Vec<String> = ctx
+            .inventory
+            .shell
+            .accounts
+            .get(&account.name)
+            .map(|a| {
+                a.managed_files
+                    .iter()
+                    .filter(|f| **f != current_managed_str)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for old_file in old_files {
+            if remove_user_file_safe(ctx, account, &state.home_dir, Path::new(&old_file))? {
+                ctx.record_removed(ModuleId::Shell, &old_file, Some("previous shell config"));
+            }
+            if let Some(entry) = ctx.inventory.shell.accounts.get_mut(&account.name) {
+                entry.managed_files.remove(&old_file);
+            }
+        }
+        if default_shell != "bash" {
+            let old_hook = ctx
+                .inventory
+                .shell
+                .accounts
+                .get(&account.name)
+                .and_then(|a| a.bashrc_hook.clone());
+            if let Some(hook) = old_hook {
+                if strip_bashrc_hook_safe(ctx, account, &state.home_dir, &hook)? {
+                    ctx.record_removed(
+                        ModuleId::Shell,
+                        &format!("{}/.bashrc hook", state.home_dir.display()),
+                        Some("previous shell hook"),
+                    );
+                }
+                if let Some(entry) = ctx.inventory.shell.accounts.get_mut(&account.name) {
+                    entry.bashrc_hook = None;
+                }
+            }
+        }
+
         if changed {
             ctx.emit_log(
                 Some(ModuleId::Shell),
@@ -520,6 +837,23 @@ pub fn apply_with_fisher_url(ctx: &mut ModuleCtx<'_>, fisher_url: &str) -> Resul
             );
         }
     }
+
+    for name in dropped_shell_accounts(ctx) {
+        let Some(acct) = ctx.inventory.shell.accounts.get(&name).cloned() else {
+            continue;
+        };
+        if teardown_shell_account(ctx, &name, &acct)? == AccountTeardownOutcome::Drift {
+            any_drift = true;
+        }
+    }
+
+    let mut keep_pkgs = shell_required_set(ctx);
+    for acct in ctx.inventory.shell.accounts.values() {
+        if acct.managed_shell != default_shell {
+            keep_pkgs.insert(acct.managed_shell.clone());
+        }
+    }
+    remove_dropped_shell_packages(ctx, &keep_pkgs)?;
 
     if !changed_users.is_empty() {
         ctx.add_note(
@@ -957,8 +1291,34 @@ fn validate_shell_syntax(ctx: &ModuleCtx<'_>, shell: &str, rendered: &str) -> Re
 struct PasswdEntry {
     name: String,
     uid: String,
+    gid: String,
     home: String,
     shell: String,
+}
+
+fn lookup_passwd_opt(runner: &dyn CommandRunner, user: &str) -> Result<Option<PasswdEntry>> {
+    let out = runner.probe("getent", &["passwd", user])?;
+    if !out.success() {
+        return Ok(None);
+    }
+    let Some(line) = out.stdout.lines().find(|l| !l.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let parts: Vec<&str> = line.split(':').collect();
+    if parts.len() < 7 || parts[0].is_empty() || parts[5].is_empty() || parts[6].is_empty() {
+        return Err(ModuleError::CommandFailed {
+            command: format!("getent passwd {user}"),
+            message: format!("malformed passwd entry: {line}"),
+        }
+        .into());
+    }
+    Ok(Some(PasswdEntry {
+        name: parts[0].to_string(),
+        uid: parts[2].to_string(),
+        gid: parts[3].to_string(),
+        home: parts[5].to_string(),
+        shell: parts[6].to_string(),
+    }))
 }
 
 fn lookup_passwd(runner: &dyn CommandRunner, user: &str) -> Result<PasswdEntry> {
@@ -989,6 +1349,7 @@ fn lookup_passwd(runner: &dyn CommandRunner, user: &str) -> Result<PasswdEntry> 
     Ok(PasswdEntry {
         name: parts[0].to_string(),
         uid: parts[2].to_string(),
+        gid: parts[3].to_string(),
         home: parts[5].to_string(),
         shell: parts[6].to_string(),
     })
@@ -1007,6 +1368,8 @@ struct ShellSpec {
 struct AccountInspection {
     key: String,
     label: String,
+    uid: u32,
+    actual_shell: String,
     home_dir: PathBuf,
     managed: PathBuf,
     desired_spec: ShellSpec,
@@ -1115,6 +1478,8 @@ fn inspect_shell_account(
     Ok(AccountInspection {
         key,
         label,
+        uid,
+        actual_shell: passwd.shell,
         home_dir,
         managed,
         desired_spec,
@@ -1214,7 +1579,7 @@ fn setup_fisher_for(
     account: &TargetAccount,
     home_dir: &Path,
     fisher_url: &str,
-) -> Result<()> {
+) -> Result<(bool, bool)> {
     if ctx.flags.should_force() || !fisher_present_for(ctx, account)? {
         ctx.emit_step(
             Some(ModuleId::Shell),
@@ -1226,10 +1591,12 @@ fn setup_fisher_for(
             &format!("Fisher plugins ({})", account.name),
             None,
         );
-        return Ok(());
+        return Ok((true, ctx.config.shell.tide));
     }
 
+    let mut installed_tide = false;
     if ctx.config.shell.tide {
+        let had_tide = tide_present_for(ctx, account)?;
         let out = run_fish_as(
             ctx,
             account,
@@ -1243,11 +1610,12 @@ fn setup_fisher_for(
             }
             .into());
         }
+        installed_tide = !had_tide;
     }
 
     if !ctx.flags.should_upgrade() {
         ctx.record_current(ModuleId::Shell, &format!("fisher ({})", account.name), None);
-        return Ok(());
+        return Ok((false, installed_tide));
     }
 
     ctx.emit_step(
@@ -1278,7 +1646,884 @@ fn setup_fisher_for(
             format!("fisher update ({}) returned non-zero", account.name),
         );
     }
+    Ok((false, installed_tide))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccountTeardownOutcome {
+    Removed,
+    Drift,
+}
+
+fn shell_required_set(ctx: &ModuleCtx<'_>) -> BTreeSet<String> {
+    shell_required_packages(&ctx.config.shell)
+        .into_iter()
+        .collect()
+}
+
+fn dropped_shell_accounts(ctx: &ModuleCtx<'_>) -> Vec<String> {
+    if ctx.flags.cli_users_explicit || ctx.config.users.is_empty() {
+        return Vec::new();
+    }
+    let targets: BTreeSet<&str> = ctx.target_users.iter().map(|u| u.name.as_str()).collect();
+    ctx.inventory
+        .shell
+        .accounts
+        .keys()
+        .filter(|name| !targets.contains(name.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn dropped_shell_packages(ctx: &ModuleCtx<'_>, keep: &BTreeSet<String>) -> Vec<String> {
+    ctx.inventory
+        .shell
+        .installed_packages
+        .difference(keep)
+        .cloned()
+        .collect()
+}
+
+fn inspect_dropped_shell_packages(ctx: &mut ModuleCtx<'_>, keep: &BTreeSet<String>) -> Result<()> {
+    if !ctx.runner.is_installed("dpkg-query") {
+        return Ok(());
+    }
+    let protected = protected_apt_packages(ctx.config);
+    for pkg in dropped_shell_packages(ctx, keep) {
+        if is_pkg_protected(&pkg, &protected) {
+            continue;
+        }
+        if apt_is_installed(ctx.runner, &pkg)? {
+            ctx.reconciler.report(
+                ModuleId::Shell,
+                &format!("shell.package.{pkg}"),
+                None,
+                ResourceState::Pending,
+                "absent",
+                "present",
+                "pending removal",
+                false,
+            );
+        }
+    }
     Ok(())
+}
+
+fn dropped_shell_package_plan_lines(
+    ctx: &ModuleCtx<'_>,
+    keep: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    let dropped = dropped_shell_packages(ctx, keep);
+    if dropped.is_empty() {
+        return Ok(Vec::new());
+    }
+    let protected = protected_apt_packages(ctx.config);
+    let has_dpkg_query = ctx.runner.is_installed("dpkg-query");
+    let verb = if ctx.flags.purge { "Purge" } else { "Remove" };
+    let mut lines = Vec::new();
+    for pkg in dropped {
+        let installed = if has_dpkg_query {
+            apt_is_installed(ctx.runner, &pkg)?
+        } else {
+            true
+        };
+        if !installed {
+            continue;
+        }
+        if is_pkg_protected(&pkg, &protected) {
+            lines.push(format!(
+                "Would keep protected package {pkg} (required by system or enabled module)"
+            ));
+        } else {
+            lines.push(format!("- {verb} package: {pkg}"));
+        }
+    }
+    Ok(lines)
+}
+
+fn verify_dropped_shell_packages_absent(
+    ctx: &mut ModuleCtx<'_>,
+    keep: &BTreeSet<String>,
+    require_dpkg_query: bool,
+) -> Result<bool> {
+    let protected = protected_apt_packages(ctx.config);
+    let removable: Vec<String> = dropped_shell_packages(ctx, keep)
+        .into_iter()
+        .filter(|pkg| !is_pkg_protected(pkg, &protected))
+        .collect();
+    if removable.is_empty() {
+        return Ok(true);
+    }
+    let check = if require_dpkg_query {
+        require_commands(ctx, ModuleId::Shell, &["dpkg-query"])?;
+        true
+    } else {
+        ctx.runner.is_installed("dpkg-query")
+    };
+    if !check {
+        return Ok(true);
+    }
+    let mut ok = true;
+    for pkg in removable {
+        if apt_is_installed(ctx.runner, &pkg)? {
+            ctx.emit_log(
+                Some(ModuleId::Shell),
+                LogLevel::Fail,
+                format!("shell package {pkg} is still installed"),
+            );
+            ok = false;
+        }
+    }
+    Ok(ok)
+}
+
+fn remove_dropped_shell_packages(ctx: &mut ModuleCtx<'_>, keep: &BTreeSet<String>) -> Result<()> {
+    let dropped = dropped_shell_packages(ctx, keep);
+    if dropped.is_empty() {
+        return Ok(());
+    }
+    require_commands(ctx, ModuleId::Shell, &["apt-get", "dpkg-query"])?;
+    let protected = protected_apt_packages(ctx.config);
+    let report = apt_remove_packages(ctx, ModuleId::Shell, &dropped, &protected)?;
+    let mut kept: BTreeSet<String> = report.protected_blocked.into_iter().collect();
+    for (pkg, _) in report.cascade_blocked {
+        kept.insert(pkg);
+    }
+    for pkg in dropped {
+        if !kept.contains(&pkg) {
+            ctx.inventory.shell.installed_packages.remove(&pkg);
+        }
+    }
+    Ok(())
+}
+
+fn passwd_to_account(passwd: &PasswdEntry) -> Result<TargetAccount> {
+    let uid = passwd
+        .uid
+        .parse::<u32>()
+        .map_err(|_| ModuleError::CommandFailed {
+            command: format!("getent passwd {}", passwd.name),
+            message: format!("invalid uid in passwd entry: {}", passwd.uid),
+        })?;
+    let gid = passwd.gid.parse::<u32>().unwrap_or(0);
+    Ok(TargetAccount {
+        name: passwd.name.clone(),
+        uid,
+        gid,
+        home: PathBuf::from(&passwd.home),
+        shell: passwd.shell.clone(),
+    })
+}
+
+fn inspect_account_partial_removals(
+    ctx: &mut ModuleCtx<'_>,
+    account: &TargetAccount,
+    state: &AccountInspection,
+    acct: &ManagedShellAccount,
+    default_shell: &str,
+) -> Result<()> {
+    let fish_installed = ctx.runner.is_installed("fish");
+    if !ctx.config.shell.tide
+        && acct.tide_installed
+        && fish_installed
+        && tide_present_for(ctx, account)?
+    {
+        ctx.reconciler.report(
+            ModuleId::Shell,
+            &format!("{}.tide", state.key),
+            None,
+            ResourceState::Pending,
+            "absent",
+            "present",
+            "pending removal",
+            false,
+        );
+    }
+    if !ctx.config.shell.fisher
+        && acct.fisher_installed
+        && fish_installed
+        && fisher_present_for(ctx, account)?
+    {
+        ctx.reconciler.report(
+            ModuleId::Shell,
+            &format!("{}.fisher", state.key),
+            None,
+            ResourceState::Pending,
+            "absent",
+            "present",
+            "pending removal",
+            false,
+        );
+    }
+    let managed_str = state.managed.to_string_lossy();
+    for file_str in &acct.managed_files {
+        if file_str.as_str() != managed_str.as_ref() && fs::symlink_metadata(file_str).is_ok() {
+            ctx.reconciler.report(
+                ModuleId::Shell,
+                &format!("{}.legacy_file", state.key),
+                None,
+                ResourceState::Pending,
+                "absent",
+                "present",
+                "pending removal",
+                false,
+            );
+        }
+    }
+    if default_shell != "bash" {
+        if let Some(ref hook) = acct.bashrc_hook {
+            if bashrc_contains_line(&state.home_dir, hook) {
+                ctx.reconciler.report(
+                    ModuleId::Shell,
+                    &format!("{}.legacy_hook", state.key),
+                    None,
+                    ResourceState::Pending,
+                    "absent",
+                    "present",
+                    "pending removal",
+                    false,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_account_partial_removals(
+    ctx: &mut ModuleCtx<'_>,
+    account: &TargetAccount,
+    home_dir: &Path,
+    managed: &Path,
+    acct: &ManagedShellAccount,
+    default_shell: &str,
+) -> Result<bool> {
+    let mut ok = true;
+    let fish_installed = ctx.runner.is_installed("fish");
+    if !ctx.config.shell.tide
+        && acct.tide_installed
+        && fish_installed
+        && tide_present_for(ctx, account)?
+    {
+        ctx.emit_log(
+            Some(ModuleId::Shell),
+            LogLevel::Fail,
+            format!("{}: Tide is still installed", account.name),
+        );
+        ok = false;
+    }
+    if !ctx.config.shell.fisher
+        && acct.fisher_installed
+        && fish_installed
+        && fisher_present_for(ctx, account)?
+    {
+        ctx.emit_log(
+            Some(ModuleId::Shell),
+            LogLevel::Fail,
+            format!("{}: Fisher is still installed", account.name),
+        );
+        ok = false;
+    }
+    let managed_str = managed.to_string_lossy();
+    for file_str in &acct.managed_files {
+        if file_str.as_str() != managed_str.as_ref() && fs::symlink_metadata(file_str).is_ok() {
+            ctx.emit_log(
+                Some(ModuleId::Shell),
+                LogLevel::Fail,
+                format!(
+                    "{}: previous shell config still present: {file_str}",
+                    account.name
+                ),
+            );
+            ok = false;
+        }
+    }
+    if default_shell != "bash" {
+        if let Some(ref hook) = acct.bashrc_hook {
+            if bashrc_contains_line(home_dir, hook) {
+                ctx.emit_log(
+                    Some(ModuleId::Shell),
+                    LogLevel::Fail,
+                    format!(
+                        "{}: previous Bash hook still present in .bashrc",
+                        account.name
+                    ),
+                );
+                ok = false;
+            }
+        }
+    }
+    Ok(ok)
+}
+
+fn remove_tide_for(ctx: &mut ModuleCtx<'_>, account: &TargetAccount, inv_name: &str) -> Result<()> {
+    if ctx.runner.is_installed("fish")
+        && fisher_present_for(ctx, account)?
+        && tide_present_for(ctx, account)?
+    {
+        let out = run_fish_as(ctx, account, "fisher remove IlanCosman/tide@v6")?;
+        if !out.success() {
+            return Err(ModuleError::CommandFailed {
+                command: format!(
+                    "fish -c 'fisher remove IlanCosman/tide@v6' ({})",
+                    account.name
+                ),
+                message: out.stderr.trim().to_string(),
+            }
+            .into());
+        }
+        ctx.record_removed(ModuleId::Shell, &format!("tide ({})", account.name), None);
+    }
+    if let Some(entry) = ctx.inventory.shell.accounts.get_mut(inv_name) {
+        entry.tide_installed = false;
+    }
+    Ok(())
+}
+
+fn remove_fisher_for(
+    ctx: &mut ModuleCtx<'_>,
+    account: &TargetAccount,
+    inv_name: &str,
+) -> Result<()> {
+    if ctx
+        .inventory
+        .shell
+        .accounts
+        .get(inv_name)
+        .is_some_and(|a| a.tide_installed)
+    {
+        remove_tide_for(ctx, account, inv_name)?;
+    }
+    if ctx.runner.is_installed("fish") && fisher_present_for(ctx, account)? {
+        let out = run_fish_as(ctx, account, "fisher remove jorgebucaran/fisher")?;
+        if !out.success() {
+            return Err(ModuleError::CommandFailed {
+                command: format!(
+                    "fish -c 'fisher remove jorgebucaran/fisher' ({})",
+                    account.name
+                ),
+                message: out.stderr.trim().to_string(),
+            }
+            .into());
+        }
+        ctx.record_removed(ModuleId::Shell, &format!("fisher ({})", account.name), None);
+    }
+    if let Some(entry) = ctx.inventory.shell.accounts.get_mut(inv_name) {
+        entry.tide_installed = false;
+        entry.fisher_installed = false;
+    }
+    Ok(())
+}
+
+fn check_account_files_safe_for_removal(home_dir: &Path, acct: &ManagedShellAccount) -> Result<()> {
+    for file_str in &acct.managed_files {
+        let path = PathBuf::from(file_str);
+        match read_user_file_safe(home_dir, &path, MAX_USER_READ_BYTES)? {
+            UserFileState::Symlink(link) => {
+                return Err(ModuleError::VerificationFailed(format!(
+                    "Refusing to remove symlink at {} (points to {link})",
+                    path.display()
+                ))
+                .into());
+            }
+            UserFileState::NotAFile => {
+                return Err(ModuleError::VerificationFailed(format!(
+                    "Refusing to remove non-regular file at {}",
+                    path.display()
+                ))
+                .into());
+            }
+            UserFileState::Absent | UserFileState::Regular(_) | UserFileState::TooLarge => {}
+        }
+    }
+    if acct.bashrc_hook.is_some() {
+        let bashrc = home_dir.join(".bashrc");
+        match read_user_file_safe(home_dir, &bashrc, MAX_USER_READ_BYTES)? {
+            UserFileState::Symlink(link) => {
+                return Err(ModuleError::VerificationFailed(format!(
+                    "Refusing to edit symlink at {} (points to {link})",
+                    bashrc.display()
+                ))
+                .into());
+            }
+            UserFileState::NotAFile => {
+                return Err(ModuleError::VerificationFailed(format!(
+                    "Refusing to edit non-regular file at {}",
+                    bashrc.display()
+                ))
+                .into());
+            }
+            UserFileState::TooLarge => {
+                return Err(ModuleError::VerificationFailed(format!(
+                    "Refusing to rewrite oversized file (> {MAX_USER_READ_BYTES} bytes): {}",
+                    bashrc.display()
+                ))
+                .into());
+            }
+            UserFileState::Absent | UserFileState::Regular(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn remove_user_file_safe(
+    ctx: &ModuleCtx<'_>,
+    account: &TargetAccount,
+    home_dir: &Path,
+    path: &Path,
+) -> Result<bool> {
+    match read_user_file_safe(home_dir, path, MAX_USER_READ_BYTES)? {
+        UserFileState::Absent => return Ok(false),
+        UserFileState::Symlink(link) => {
+            return Err(ModuleError::VerificationFailed(format!(
+                "Refusing to remove symlink at {} (points to {link})",
+                path.display()
+            ))
+            .into());
+        }
+        UserFileState::NotAFile => {
+            return Err(ModuleError::VerificationFailed(format!(
+                "Refusing to remove non-regular file at {}",
+                path.display()
+            ))
+            .into());
+        }
+        UserFileState::Regular(_) | UserFileState::TooLarge => {}
+    }
+    let path_str = path.to_string_lossy().into_owned();
+    let out = ctx
+        .runner
+        .run_as_user(account, "rm", &["-f", "--", &path_str])?;
+    if !out.success() {
+        return Err(ModuleError::CommandFailed {
+            command: format!("rm -f -- {path_str}"),
+            message: out.stderr.trim().to_string(),
+        }
+        .into());
+    }
+    Ok(true)
+}
+
+fn strip_bashrc_hook_safe(
+    ctx: &ModuleCtx<'_>,
+    account: &TargetAccount,
+    home_dir: &Path,
+    hook: &str,
+) -> Result<bool> {
+    let bashrc = home_dir.join(".bashrc");
+    let bytes = match read_user_file_safe(home_dir, &bashrc, MAX_USER_READ_BYTES)? {
+        UserFileState::Absent => return Ok(false),
+        UserFileState::Symlink(link) => {
+            return Err(ModuleError::VerificationFailed(format!(
+                "Refusing to edit symlink at {} (points to {link})",
+                bashrc.display()
+            ))
+            .into());
+        }
+        UserFileState::NotAFile => {
+            return Err(ModuleError::VerificationFailed(format!(
+                "Refusing to edit non-regular file at {}",
+                bashrc.display()
+            ))
+            .into());
+        }
+        UserFileState::TooLarge => {
+            return Err(ModuleError::VerificationFailed(format!(
+                "Refusing to rewrite oversized file (> {MAX_USER_READ_BYTES} bytes): {}",
+                bashrc.display()
+            ))
+            .into());
+        }
+        UserFileState::Regular(data) => data,
+    };
+
+    let hook_bytes = hook.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut changed = false;
+    for chunk in bytes.split_inclusive(|&b| b == b'\n') {
+        let line = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+        let line_no_cr = line.strip_suffix(b"\r").unwrap_or(line);
+        if line_no_cr == hook_bytes {
+            changed = true;
+        } else {
+            out.extend_from_slice(chunk);
+        }
+    }
+    if !changed {
+        return Ok(false);
+    }
+    ctx.runner.write_user_file(account, &bashrc, &out)?;
+    Ok(true)
+}
+
+fn resolve_restore_shell(
+    ctx: &ModuleCtx<'_>,
+    acct: &ManagedShellAccount,
+    managed_shell_path: &str,
+) -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Some(ref orig) = acct.original_shell {
+        if !orig.is_empty() && orig != managed_shell_path {
+            candidates.push(orig.as_str());
+        }
+    }
+    candidates.push("/bin/bash");
+    candidates.push("/usr/bin/bash");
+
+    for cand in candidates {
+        if cand == managed_shell_path {
+            continue;
+        }
+        if is_executable(&resolve_shell_check_path(ctx, cand))
+            || (cand == "/bin/bash"
+                && is_executable(&resolve_shell_check_path(ctx, "/usr/bin/bash")))
+        {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+fn account_remove_plan_line(
+    ctx: &ModuleCtx<'_>,
+    name: &str,
+    acct: &ManagedShellAccount,
+) -> Result<String> {
+    if ctx.runner.is_installed("getent") && lookup_passwd_opt(ctx.runner, name)?.is_none() {
+        return Ok(format!("- Clean up deleted user {name} from inventory"));
+    }
+    let mut parts = Vec::new();
+    if acct.tide_installed {
+        parts.push("tide".to_string());
+    }
+    if acct.fisher_installed {
+        parts.push("fisher".to_string());
+    }
+    if !acct.managed_files.is_empty() {
+        parts.push(
+            acct.managed_files
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+    if acct.bashrc_hook.is_some() {
+        parts.push(".bashrc hook".to_string());
+    }
+    parts.push("login shell".to_string());
+    Ok(format!(
+        "- Remove shell configuration for {name} ({})",
+        parts.join("; ")
+    ))
+}
+
+fn inspect_shell_account_remove(
+    ctx: &mut ModuleCtx<'_>,
+    name: &str,
+    acct: &ManagedShellAccount,
+) -> Result<ReconcileAction> {
+    let Some(passwd) = lookup_passwd_opt(ctx.runner, name)? else {
+        return Ok(ReconcileAction::Unchanged);
+    };
+    let account = passwd_to_account(&passwd)?;
+    let home_dir = PathBuf::from(&passwd.home);
+    let key = shell_account_key(&passwd.name, account.uid, &home_dir);
+    let managed_shell_path = logical_shell_path(&acct.managed_shell);
+    let fish_installed = ctx.runner.is_installed("fish");
+    let fisher_present =
+        acct.fisher_installed && fish_installed && fisher_present_for(ctx, &account)?;
+    let tide_present = acct.tide_installed && fish_installed && tide_present_for(ctx, &account)?;
+    let needs_shell_restore = passwd.shell == managed_shell_path
+        && acct.original_shell.as_deref() != Some(managed_shell_path.as_str());
+
+    let saved = ctx.reconciler.load_baseline(&key)?;
+    let action = if let Some(ref baseline) = saved {
+        if let Ok(prev_spec) = serde_json::from_str::<ShellSpec>(&baseline.desired) {
+            let actual_spec = observe_spec(ctx.runner, &account, &prev_spec)?;
+            let actual_json = serde_json::to_string(&actual_spec)?;
+            let extra_file_present = acct
+                .managed_files
+                .iter()
+                .any(|f| f != &prev_spec.file && fs::symlink_metadata(f).is_ok());
+            let all_spec_absent = actual_spec.content == "absent"
+                && (prev_spec.hook.is_empty() || actual_spec.hook == "absent")
+                && !needs_shell_restore
+                && !extra_file_present;
+            let desired_json = if all_spec_absent {
+                actual_json.clone()
+            } else {
+                let desired_spec = ShellSpec {
+                    content: "absent".to_string(),
+                    file: prev_spec.file.clone(),
+                    home: prev_spec.home.clone(),
+                    hook: if prev_spec.hook.is_empty() {
+                        String::new()
+                    } else {
+                        "absent".to_string()
+                    },
+                    shell: if needs_shell_restore {
+                        resolve_restore_shell(ctx, acct, &managed_shell_path)
+                            .unwrap_or_else(|| actual_spec.shell.clone())
+                    } else {
+                        actual_spec.shell.clone()
+                    },
+                };
+                serde_json::to_string(&desired_spec)?
+            };
+            ctx.reconciler.decide(
+                ModuleId::Shell,
+                &key,
+                None,
+                &desired_json,
+                &actual_json,
+                false,
+            )?
+        } else {
+            let any_present = acct
+                .managed_files
+                .iter()
+                .any(|f| fs::symlink_metadata(f).is_ok())
+                || acct
+                    .bashrc_hook
+                    .as_deref()
+                    .is_some_and(|h| bashrc_contains_line(&home_dir, h))
+                || needs_shell_restore;
+            ctx.reconciler.decide(
+                ModuleId::Shell,
+                &key,
+                None,
+                "absent",
+                if any_present { "present" } else { "absent" },
+                true,
+            )?
+        }
+    } else {
+        let any_present = acct
+            .managed_files
+            .iter()
+            .any(|f| fs::symlink_metadata(f).is_ok())
+            || acct
+                .bashrc_hook
+                .as_deref()
+                .is_some_and(|h| bashrc_contains_line(&home_dir, h))
+            || needs_shell_restore;
+        ctx.reconciler.decide(
+            ModuleId::Shell,
+            &key,
+            None,
+            "absent",
+            if any_present { "present" } else { "absent" },
+            true,
+        )?
+    };
+
+    if action != ReconcileAction::Drift {
+        if tide_present {
+            ctx.reconciler.report(
+                ModuleId::Shell,
+                &format!("{key}.tide"),
+                None,
+                ResourceState::Pending,
+                "absent",
+                "present",
+                "pending removal",
+                false,
+            );
+        }
+        if fisher_present {
+            ctx.reconciler.report(
+                ModuleId::Shell,
+                &format!("{key}.fisher"),
+                None,
+                ResourceState::Pending,
+                "absent",
+                "present",
+                "pending removal",
+                false,
+            );
+        }
+    }
+    Ok(action)
+}
+
+fn teardown_shell_account(
+    ctx: &mut ModuleCtx<'_>,
+    name: &str,
+    acct: &ManagedShellAccount,
+) -> Result<AccountTeardownOutcome> {
+    let Some(passwd) = lookup_passwd_opt(ctx.runner, name)? else {
+        ctx.emit_warn(
+            ModuleId::Shell,
+            format!("Skipping deleted OS user '{name}' while removing shell configuration"),
+        );
+        let key = shell_account_key(name, acct.uid, Path::new(&acct.home));
+        ctx.reconciler.remove_baseline(&key)?;
+        ctx.inventory.shell.accounts.remove(name);
+        return Ok(AccountTeardownOutcome::Removed);
+    };
+
+    let account = passwd_to_account(&passwd)?;
+    let home_dir = PathBuf::from(&passwd.home);
+    let key = shell_account_key(&passwd.name, account.uid, &home_dir);
+
+    // Always refuse symlinks / non-regular files before mutating anything, even under --force.
+    check_account_files_safe_for_removal(&home_dir, acct)?;
+
+    if inspect_shell_account_remove(ctx, name, acct)? == ReconcileAction::Drift {
+        return Ok(AccountTeardownOutcome::Drift);
+    }
+
+    if ctx
+        .inventory
+        .shell
+        .accounts
+        .get(name)
+        .is_some_and(|a| a.tide_installed)
+    {
+        remove_tide_for(ctx, &account, name)?;
+    }
+    if ctx
+        .inventory
+        .shell
+        .accounts
+        .get(name)
+        .is_some_and(|a| a.fisher_installed)
+    {
+        remove_fisher_for(ctx, &account, name)?;
+    }
+
+    let managed_files: Vec<String> = acct.managed_files.iter().cloned().collect();
+    for file_str in managed_files {
+        if remove_user_file_safe(ctx, &account, &home_dir, Path::new(&file_str))? {
+            ctx.record_removed(ModuleId::Shell, &file_str, None);
+        }
+        if let Some(entry) = ctx.inventory.shell.accounts.get_mut(name) {
+            entry.managed_files.remove(&file_str);
+        }
+    }
+
+    if let Some(ref hook) = acct.bashrc_hook {
+        if strip_bashrc_hook_safe(ctx, &account, &home_dir, hook)? {
+            ctx.record_removed(
+                ModuleId::Shell,
+                &format!("{}/.bashrc hook", home_dir.display()),
+                None,
+            );
+        }
+        if let Some(entry) = ctx.inventory.shell.accounts.get_mut(name) {
+            entry.bashrc_hook = None;
+        }
+    }
+
+    let managed_shell_path = logical_shell_path(&acct.managed_shell);
+    if passwd.shell == managed_shell_path
+        && acct.original_shell.as_deref() != Some(managed_shell_path.as_str())
+    {
+        if let Some(target_shell) = resolve_restore_shell(ctx, acct, &managed_shell_path) {
+            require_commands(ctx, ModuleId::Shell, &["chsh"])?;
+            let out = ctx
+                .runner
+                .run_quiet("chsh", &["-s", &target_shell, &passwd.name])?;
+            if !out.success() {
+                return Err(ModuleError::CommandFailed {
+                    command: format!("chsh -s {target_shell} {}", passwd.name),
+                    message: out.stderr.trim().to_string(),
+                }
+                .into());
+            }
+            ctx.add_note(
+                NoteKind::Session,
+                ModuleId::Shell,
+                "-",
+                format!(
+                    "Start a new session to use {target_shell} ({}).",
+                    passwd.name
+                ),
+            );
+            ctx.record_removed(
+                ModuleId::Shell,
+                &format!("login shell ({})", passwd.name),
+                Some(&format!("restored to {target_shell}")),
+            );
+        } else {
+            ctx.emit_warn(
+                ModuleId::Shell,
+                format!(
+                    "Could not find an executable fallback login shell for {}",
+                    passwd.name
+                ),
+            );
+        }
+    }
+
+    ctx.reconciler.remove_baseline(&key)?;
+    ctx.inventory.shell.accounts.remove(name);
+    Ok(AccountTeardownOutcome::Removed)
+}
+
+fn verify_shell_account_absent(
+    ctx: &mut ModuleCtx<'_>,
+    name: &str,
+    acct: &ManagedShellAccount,
+) -> Result<bool> {
+    let Some(passwd) = lookup_passwd_opt(ctx.runner, name)? else {
+        return Ok(true);
+    };
+    let account = passwd_to_account(&passwd)?;
+    let home_dir = PathBuf::from(&passwd.home);
+    let mut ok = true;
+
+    for file_str in &acct.managed_files {
+        if fs::symlink_metadata(file_str).is_ok() {
+            ctx.emit_log(
+                Some(ModuleId::Shell),
+                LogLevel::Fail,
+                format!("{name}: managed shell file still present: {file_str}"),
+            );
+            ok = false;
+        }
+    }
+    if let Some(ref hook) = acct.bashrc_hook {
+        if bashrc_contains_line(&home_dir, hook) {
+            ctx.emit_log(
+                Some(ModuleId::Shell),
+                LogLevel::Fail,
+                format!("{name}: vm-init hook still present in .bashrc"),
+            );
+            ok = false;
+        }
+    }
+    if acct.fisher_installed
+        && ctx.runner.is_installed("fish")
+        && fisher_present_for(ctx, &account)?
+    {
+        ctx.emit_log(
+            Some(ModuleId::Shell),
+            LogLevel::Fail,
+            format!("{name}: Fisher is still installed"),
+        );
+        ok = false;
+    }
+    if acct.tide_installed && ctx.runner.is_installed("fish") && tide_present_for(ctx, &account)? {
+        ctx.emit_log(
+            Some(ModuleId::Shell),
+            LogLevel::Fail,
+            format!("{name}: Tide is still installed"),
+        );
+        ok = false;
+    }
+    let managed_shell_path = logical_shell_path(&acct.managed_shell);
+    if passwd.shell == managed_shell_path
+        && acct.original_shell.as_deref() != Some(managed_shell_path.as_str())
+    {
+        ctx.emit_log(
+            Some(ModuleId::Shell),
+            LogLevel::Fail,
+            format!("{name}: login shell is still {managed_shell_path}"),
+        );
+        ok = false;
+    }
+    Ok(ok)
 }
 
 fn fish_aliases_match_for(ctx: &ModuleCtx<'_>, account: &TargetAccount) -> Result<bool> {

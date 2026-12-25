@@ -135,22 +135,10 @@ pub trait Module {
     fn apply(&self, ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome>;
     fn verify(&self, ctx: &mut ModuleCtx<'_>) -> Result<bool>;
 
-    // Temporary defaults until Task 6 implements removal hooks on all 11 modules.
-    fn inspect_remove(&self, _ctx: &mut ModuleCtx<'_>) -> Result<()> {
-        Ok(())
-    }
-
-    fn plan_remove(&self, _ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>> {
-        Ok(Vec::new())
-    }
-
-    fn remove(&self, _ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome> {
-        Ok(ModuleOutcome::Ok)
-    }
-
-    fn verify_absent(&self, _ctx: &mut ModuleCtx<'_>) -> Result<bool> {
-        Ok(true)
-    }
+    fn inspect_remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<()>;
+    fn plan_remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<Vec<String>>;
+    fn remove(&self, ctx: &mut ModuleCtx<'_>) -> Result<ModuleOutcome>;
+    fn verify_absent(&self, ctx: &mut ModuleCtx<'_>) -> Result<bool>;
 }
 
 pub struct ModuleCtx<'a> {
@@ -346,7 +334,7 @@ impl<'a> ModuleCtx<'a> {
     pub fn is_legacy(&self, module: ModuleId) -> bool {
         self.state
             .get(&format!("module.{}.status", module.as_str()))
-            .is_some()
+            .is_some_and(|status| status != "removed" && status != "skipped")
     }
 
     pub fn is_account_legacy(&self, module: ModuleId, user: &str) -> bool {

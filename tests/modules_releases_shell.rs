@@ -2405,3 +2405,738 @@ github_releases:
             .expect("verify_absent skips protected"));
     }
 }
+
+#[test]
+fn shell_tracks_original_shell_and_packages_and_removes_suboptions_switches_and_whole_module() {
+    let tmp = tempdir().expect("tempdir");
+    let sys_root = tmp.path().join("sys");
+    write_fake_shell(&sys_root, "fish");
+    write_fake_shell(&sys_root, "bash");
+
+    let alice_home = tmp.path().join("home/alice");
+    let bob_home = tmp.path().join("home/bob");
+    fs::create_dir_all(&alice_home).expect("alice home");
+    fs::create_dir_all(&bob_home).expect("bob home");
+    fs::write(alice_home.join(".bashrc"), b"export USER_KEEP=1\n").expect("seed alice bashrc");
+
+    let alice = TargetAccount {
+        name: "alice".to_string(),
+        uid: 1000,
+        gid: 1000,
+        home: alice_home.clone(),
+        shell: "/bin/bash".to_string(),
+    };
+    let bob = TargetAccount {
+        name: "bob".to_string(),
+        uid: 1001,
+        gid: 1001,
+        home: bob_home.clone(),
+        shell: "/bin/bash".to_string(),
+    };
+    let users = vec![alice.clone(), bob.clone()];
+
+    let alice_home_s = alice_home.to_string_lossy().into_owned();
+    let bob_home_s = bob_home.to_string_lossy().into_owned();
+    let alice_home_p = alice_home_s.clone();
+    let bob_home_p = bob_home_s.clone();
+
+    let alice_shell = Arc::new(Mutex::new("/bin/bash".to_string()));
+    let bob_shell = Arc::new(Mutex::new("/bin/bash".to_string()));
+    let installed_pkgs = Arc::new(Mutex::new(std::collections::BTreeSet::from([
+        "fish".to_string(),
+        "bash".to_string(),
+    ])));
+    let fisher_state = Arc::new(Mutex::new(std::collections::BTreeSet::<String>::new()));
+    let tide_state = Arc::new(Mutex::new(std::collections::BTreeSet::<String>::new()));
+
+    let p_alice_sh = alice_shell.clone();
+    let p_bob_sh = bob_shell.clone();
+    let r_alice_sh = alice_shell.clone();
+    let r_bob_sh = bob_shell.clone();
+    let p_pkgs = installed_pkgs.clone();
+    let a_pkgs = installed_pkgs.clone();
+    let u_fisher = fisher_state.clone();
+    let u_tide = tide_state.clone();
+    let removed_plugins = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let u_removed = removed_plugins.clone();
+
+    let fisher_body = b"# fisher stub".to_vec();
+    let server = MockServer::spawn(move |req| {
+        let _ = req.respond(Response::from_data(fisher_body.clone()));
+    });
+    let fisher_url = format!("{}/fisher.fish", server.base_url);
+
+    let runner = FakeSystem::new(&[
+        "chsh",
+        "getent",
+        "fish",
+        "bash",
+        "direnv",
+        "apt-get",
+        "dpkg-query",
+    ])
+    .with_disk_user_writes()
+    .with_probe(move |prog, args| match prog {
+        "getent" if args.first() == Some(&"passwd") => match args.get(1).copied() {
+            Some("alice") => {
+                let sh = p_alice_sh.lock().expect("sh").clone();
+                ok_out(&format!("alice:x:1000:1000::{alice_home_p}:{sh}\n"))
+            }
+            Some("bob") => {
+                let sh = p_bob_sh.lock().expect("sh").clone();
+                ok_out(&format!("bob:x:1001:1001::{bob_home_p}:{sh}\n"))
+            }
+            _ => fail_out(2, ""),
+        },
+        "dpkg-query" => {
+            let pkg = args.last().copied().unwrap_or("");
+            if p_pkgs.lock().expect("pkgs").contains(pkg) {
+                ok_out("install ok installed")
+            } else {
+                fail_out(1, "not installed")
+            }
+        }
+        "apt-get" if args.first() == Some(&"-s") => {
+            let lines: String = args[2..]
+                .iter()
+                .map(|p| format!("Remv {p} [1.0]\n"))
+                .collect();
+            ok_out(&lines)
+        }
+        _ => ok_out(""),
+    })
+    .with_apt(move |args| {
+        let mut set = a_pkgs.lock().expect("pkgs");
+        match args.first().copied() {
+            Some("install") => {
+                for arg in args {
+                    if !arg.starts_with('-') && *arg != "install" {
+                        set.insert((*arg).to_string());
+                    }
+                }
+            }
+            Some("remove" | "purge") => {
+                for arg in args {
+                    set.remove(*arg);
+                }
+            }
+            _ => {}
+        }
+        ok_out("")
+    })
+    .with_run(move |prog, args| {
+        if prog == "chsh" && args.first() == Some(&"-s") {
+            match args[2] {
+                "alice" => *r_alice_sh.lock().expect("sh") = args[1].to_string(),
+                "bob" => *r_bob_sh.lock().expect("sh") = args[1].to_string(),
+                _ => {}
+            }
+        }
+        ok_out("")
+    })
+    .with_run_as_user(move |account, prog, args| match (prog, args) {
+        ("fish", ["-c", cmd]) => {
+            if *cmd == "functions -q fisher" {
+                return if u_fisher.lock().expect("f").contains(&account.name) {
+                    ok_out("")
+                } else {
+                    fail_out(1, "")
+                };
+            }
+            if *cmd == "functions -q tide" {
+                return if u_tide.lock().expect("t").contains(&account.name) {
+                    ok_out("")
+                } else {
+                    fail_out(1, "")
+                };
+            }
+            if cmd.contains("fisher install jorgebucaran/fisher") {
+                u_fisher.lock().expect("f").insert(account.name.clone());
+            }
+            if cmd.contains("fisher install IlanCosman/tide@v6") {
+                u_tide.lock().expect("t").insert(account.name.clone());
+            }
+            if *cmd == "fisher remove IlanCosman/tide@v6" {
+                u_tide.lock().expect("t").remove(&account.name);
+                u_removed
+                    .lock()
+                    .expect("rm")
+                    .push((account.name.clone(), "tide".to_string()));
+            }
+            if *cmd == "fisher remove jorgebucaran/fisher" {
+                u_fisher.lock().expect("f").remove(&account.name);
+                u_removed
+                    .lock()
+                    .expect("rm")
+                    .push((account.name.clone(), "fisher".to_string()));
+            }
+            ok_out("")
+        }
+        ("rm", ["-f", "--", target]) => {
+            let _ = fs::remove_file(target);
+            ok_out("")
+        }
+        ("sh", ["-c", _, "_", hook, rc]) => {
+            let existing = fs::read_to_string(rc).unwrap_or_default();
+            if !existing.lines().any(|l| l == *hook) {
+                let sep = if existing.is_empty() || existing.ends_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                };
+                fs::write(rc, format!("{existing}{sep}{hook}\n")).expect("append hook");
+            }
+            ok_out("")
+        }
+        _ => ok_out(""),
+    });
+
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_dir.join("state"));
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let forge = ForgeClient::new(
+        fast_env(),
+        Cancellation::new(),
+        Redactor::new(Vec::<String>::new()),
+    );
+    let mut inv = Inventory::default();
+
+    // 1. Apply fish + fisher + tide + direnv for alice and bob (direnv not pre-installed -> tracked; fish was pre-installed -> NOT tracked).
+    let cfg_fish = load_and_validate(
+        r#"
+users: [alice, bob]
+shell:
+  enabled: true
+  default_shell: fish
+  fisher: true
+  tide: true
+  zoxide: false
+  direnv: true
+  aliases: {}
+"#,
+    )
+    .expect("cfg fish");
+    {
+        let mut ctx = make_ctx(
+            &cfg_fish,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &runner,
+            Some(&forge),
+            &users,
+            ModuleFlags::default(),
+            None,
+            Some(sys_root.clone()),
+        );
+        assert_eq!(
+            apply_with_fisher_url(&mut ctx, &fisher_url).expect("fish apply"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(inv.shell.managed);
+    assert!(inv.shell.installed_packages.contains("direnv"));
+    assert!(!inv.shell.installed_packages.contains("fish"));
+    assert_eq!(
+        inv.shell.accounts["alice"].original_shell.as_deref(),
+        Some("/bin/bash")
+    );
+    assert!(inv.shell.accounts["alice"].fisher_installed);
+    assert!(inv.shell.accounts["alice"].tide_installed);
+    assert!(alice_home
+        .join(".config/fish/conf.d/90-vm-init.fish")
+        .is_file());
+
+    // 2. Flip tide=false, direnv=false -> forward inspect/plan/verify flag pending removal; apply removes tide & direnv.
+    let cfg_no_tide_direnv = load_and_validate(
+        r#"
+users: [alice, bob]
+shell:
+  enabled: true
+  default_shell: fish
+  fisher: true
+  tide: false
+  zoxide: false
+  direnv: false
+  aliases: {}
+"#,
+    )
+    .expect("cfg no tide direnv");
+    {
+        let mut rec_ro = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                ..ReconcileOptions::default()
+            },
+        );
+        let mut ctx_plan = make_ctx(
+            &cfg_no_tide_direnv,
+            &layout,
+            &state,
+            &mut rec_ro,
+            &mut inv,
+            &runner,
+            Some(&forge),
+            &users,
+            ModuleFlags {
+                dry_run: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(sys_root.clone()),
+        );
+        ShellModule
+            .inspect(&mut ctx_plan)
+            .expect("inspect pending suboptions");
+        assert!(ctx_plan.reconciler.rows().iter().any(|r| {
+            r.state == ResourceState::Pending
+                && r.expected == "absent"
+                && r.resource.contains("tide")
+        }));
+        assert!(ctx_plan.reconciler.rows().iter().any(|r| {
+            r.state == ResourceState::Pending
+                && r.expected == "absent"
+                && r.resource.contains("direnv")
+        }));
+        let plan = ShellModule.plan(&mut ctx_plan).expect("plan");
+        assert!(plan
+            .iter()
+            .any(|l| l.contains("- Remove") && l.contains("Tide")));
+        assert!(plan
+            .iter()
+            .any(|l| l.contains("- Remove") && l.contains("direnv")));
+        assert!(!ShellModule.verify(&mut ctx_plan).expect("verify fails"));
+    }
+    {
+        let mut ctx = make_ctx(
+            &cfg_no_tide_direnv,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &runner,
+            Some(&forge),
+            &users,
+            ModuleFlags::default(),
+            None,
+            Some(sys_root.clone()),
+        );
+        assert_eq!(
+            apply_with_fisher_url(&mut ctx, &fisher_url).expect("apply remove tide & direnv"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(!inv.shell.accounts["alice"].tide_installed);
+    assert!(inv.shell.accounts["alice"].fisher_installed);
+    assert!(!inv.shell.installed_packages.contains("direnv"));
+    assert!(!installed_pkgs.lock().expect("pkgs").contains("direnv"));
+    assert!(removed_plugins
+        .lock()
+        .expect("rm")
+        .contains(&("alice".to_string(), "tide".to_string())));
+
+    // 3. Re-enabling/re-applying preserves original_shell == Some("/bin/bash") even though alice is now on /usr/bin/fish.
+    assert_eq!(
+        inv.shell.accounts["alice"].original_shell.as_deref(),
+        Some("/bin/bash")
+    );
+
+    // 4. Switch fish -> bash and drop bob (config.users=[alice], cli_users_explicit=false).
+    // First confirm cli_users_explicit=true does NOT drop bob.
+    let cfg_bash_alice = load_and_validate(
+        r#"
+users: [alice]
+shell:
+  enabled: true
+  default_shell: bash
+  fisher: false
+  tide: false
+  zoxide: false
+  direnv: false
+  aliases: {}
+"#,
+    )
+    .expect("cfg bash alice");
+    let alice_only = [alice.clone()];
+    {
+        let mut ctx_cli = make_ctx(
+            &cfg_bash_alice,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &runner,
+            Some(&forge),
+            &alice_only,
+            ModuleFlags {
+                cli_users_explicit: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(sys_root.clone()),
+        );
+        assert_eq!(
+            apply_with_fisher_url(&mut ctx_cli, &fisher_url).expect("switch with cli explicit"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(
+        inv.shell.accounts.contains_key("bob"),
+        "cli_users_explicit must not drop bob"
+    );
+    assert!(
+        !alice_home
+            .join(".config/fish/conf.d/90-vm-init.fish")
+            .exists(),
+        "switching fish->bash must remove 90-vm-init.fish"
+    );
+    assert!(alice_home.join(".config/vm-init/bash.sh").is_file());
+    let alice_bashrc = fs::read_to_string(alice_home.join(".bashrc")).expect("read alice bashrc");
+    assert!(alice_bashrc.contains("export USER_KEEP=1"));
+    assert!(alice_bashrc.contains("# vm-init"));
+    assert!(!inv.shell.accounts["alice"].fisher_installed);
+
+    // Now drop bob without cli_users_explicit.
+    {
+        let mut ctx_drop = make_ctx(
+            &cfg_bash_alice,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &runner,
+            Some(&forge),
+            &alice_only,
+            ModuleFlags::default(),
+            None,
+            Some(sys_root.clone()),
+        );
+        assert_eq!(
+            apply_with_fisher_url(&mut ctx_drop, &fisher_url).expect("drop bob"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(!inv.shell.accounts.contains_key("bob"));
+    assert!(!bob_home
+        .join(".config/fish/conf.d/90-vm-init.fish")
+        .exists());
+    assert_eq!(bob_shell.lock().expect("sh").as_str(), "/bin/bash");
+
+    // 5. Whole-module remove -> removes bash.sh, strips ONLY `# vm-init` line from .bashrc,
+    // restores chsh /bin/bash, removes tracked shell packages, clears baseline; verify_absent returns true.
+    let cfg_off = load_and_validate("shell:\n  enabled: false\n").expect("cfg off");
+    inv.shell.installed_packages.insert("direnv".to_string());
+    installed_pkgs
+        .lock()
+        .expect("pkgs")
+        .insert("direnv".to_string());
+    let alice_key = format!(
+        "shell.account.{}",
+        sha256_hex(format!("alice:1000:{alice_home_s}").as_bytes())
+    );
+    {
+        let mut ctx_rm = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &runner,
+            Some(&forge),
+            &alice_only,
+            ModuleFlags::default(),
+            None,
+            Some(sys_root.clone()),
+        );
+        assert_eq!(
+            ShellModule.remove(&mut ctx_rm).expect("shell remove"),
+            ModuleOutcome::Ok
+        );
+        assert!(ShellModule
+            .verify_absent(&mut ctx_rm)
+            .expect("verify_absent"));
+    }
+    assert!(!alice_home.join(".config/vm-init/bash.sh").exists());
+    let stripped_bashrc = fs::read_to_string(alice_home.join(".bashrc")).expect("read stripped");
+    assert_eq!(stripped_bashrc, "export USER_KEEP=1\n");
+    assert_eq!(alice_shell.lock().expect("sh").as_str(), "/bin/bash");
+    assert!(!installed_pkgs.lock().expect("pkgs").contains("direnv"));
+    assert!(!rec.baseline_path(&alice_key).expect("alice key").exists());
+    assert!(!inv.shell.managed);
+    assert!(inv.shell.accounts.is_empty());
+    assert!(inv.shell.installed_packages.is_empty());
+}
+
+#[test]
+fn shell_remove_refuses_symlinks_and_skips_deleted_os_users() {
+    let tmp = tempdir().expect("tempdir");
+    let sys_root = tmp.path().join("sys");
+    write_fake_shell(&sys_root, "fish");
+    write_fake_shell(&sys_root, "bash");
+
+    let target_hosts = tmp.path().join("etc_hosts");
+    fs::write(&target_hosts, b"127.0.0.1 localhost\n").expect("write hosts");
+
+    // Case 1: symlink at 90-vm-init.fish pointing to target_hosts
+    let sym1_home = tmp.path().join("home/sym1");
+    let sym1_confd = sym1_home.join(".config/fish/conf.d");
+    fs::create_dir_all(&sym1_confd).expect("mkdir conf.d");
+    let sym1_file = sym1_confd.join("90-vm-init.fish");
+    std::os::unix::fs::symlink(&target_hosts, &sym1_file).expect("symlink fish file");
+
+    // Case 2: symlink at ~/.bashrc pointing to target_hosts
+    let sym2_home = tmp.path().join("home/sym2");
+    let sym2_bash_file = sym2_home.join(".config/vm-init/bash.sh");
+    fs::create_dir_all(sym2_bash_file.parent().expect("parent")).expect("mkdir vm-init");
+    fs::write(&sym2_bash_file, b"# managed\n").expect("write bash.sh");
+    let sym2_bashrc = sym2_home.join(".bashrc");
+    std::os::unix::fs::symlink(&target_hosts, &sym2_bashrc).expect("symlink bashrc");
+
+    // Case 3: valid account alice + deleted OS user "deleted_user"
+    let alice_home = tmp.path().join("home/alice");
+    let alice_fish = alice_home.join(".config/fish/conf.d/90-vm-init.fish");
+    fs::create_dir_all(alice_fish.parent().expect("parent")).expect("mkdir alice fish");
+    let fish_content = "# Managed by vm-init. Edit aliases and integrations in vm-init.yml.\nfish_add_path -g /usr/local/bin\n";
+    fs::write(&alice_fish, fish_content).expect("write alice fish");
+
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_dir.join("state"));
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+
+    let sym1_home_s = sym1_home.to_string_lossy().into_owned();
+    let sym2_home_s = sym2_home.to_string_lossy().into_owned();
+    let alice_home_s = alice_home.to_string_lossy().into_owned();
+    let sym1_home_p = sym1_home_s.clone();
+    let sym2_home_p = sym2_home_s.clone();
+    let alice_home_p = alice_home_s.clone();
+    let alice_shell = Arc::new(Mutex::new("/usr/bin/fish".to_string()));
+    let p_alice_sh = alice_shell.clone();
+    let r_alice_sh = alice_shell.clone();
+
+    let runner = FakeSystem::new(&["chsh", "getent", "fish", "bash"])
+        .with_disk_user_writes()
+        .with_probe(move |prog, args| match prog {
+            "getent" if args.first() == Some(&"passwd") => match args.get(1).copied() {
+                Some("sym1") => ok_out(&format!("sym1:x:1010:1010::{sym1_home_p}:/usr/bin/fish\n")),
+                Some("sym2") => ok_out(&format!("sym2:x:1011:1011::{sym2_home_p}:/usr/bin/bash\n")),
+                Some("alice") => {
+                    let sh = p_alice_sh.lock().expect("sh").clone();
+                    ok_out(&format!("alice:x:1000:1000::{alice_home_p}:{sh}\n"))
+                }
+                _ => fail_out(2, ""), // deleted_user absent
+            },
+            _ => ok_out(""),
+        })
+        .with_run(move |prog, args| {
+            if prog == "chsh" && args == ["-s", "/bin/bash", "alice"] {
+                *r_alice_sh.lock().expect("sh") = "/bin/bash".to_string();
+            }
+            ok_out("")
+        })
+        .with_run_as_user(|_, prog, args| {
+            if prog == "rm" && args.len() == 3 && args[0] == "-f" && args[1] == "--" {
+                let _ = fs::remove_file(args[2]);
+            }
+            ok_out("")
+        });
+
+    let cfg_off = load_and_validate("shell:\n  enabled: false\n").expect("cfg off");
+
+    // 1. Refuse symlinked managed file even with --force.
+    let mut inv1 = Inventory::default();
+    inv1.shell.managed = true;
+    inv1.shell.accounts.insert(
+        "sym1".to_string(),
+        vm_init::inventory::ManagedShellAccount {
+            uid: 1010,
+            home: sym1_home_s.clone(),
+            original_shell: Some("/bin/bash".to_string()),
+            managed_shell: "fish".to_string(),
+            managed_files: std::collections::BTreeSet::from([sym1_file
+                .to_string_lossy()
+                .into_owned()]),
+            bashrc_hook: None,
+            fisher_installed: false,
+            tide_installed: false,
+        },
+    );
+    {
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv1,
+            &runner,
+            None,
+            &[],
+            ModuleFlags {
+                force: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(sys_root.clone()),
+        );
+        let err = ShellModule
+            .remove(&mut ctx)
+            .expect_err("must refuse symlinked managed file");
+        assert!(
+            err.to_string().to_lowercase().contains("symlink"),
+            "got: {err}"
+        );
+    }
+    assert!(target_hosts.is_file());
+    assert_eq!(
+        fs::read_to_string(&target_hosts).expect("hosts"),
+        "127.0.0.1 localhost\n"
+    );
+    assert!(fs::symlink_metadata(&sym1_file).is_ok());
+    assert!(inv1.shell.accounts.contains_key("sym1"));
+
+    // 2. Refuse symlinked .bashrc even with --force.
+    let mut inv2 = Inventory::default();
+    inv2.shell.managed = true;
+    inv2.shell.accounts.insert(
+        "sym2".to_string(),
+        vm_init::inventory::ManagedShellAccount {
+            uid: 1011,
+            home: sym2_home_s.clone(),
+            original_shell: Some("/bin/sh".to_string()),
+            managed_shell: "bash".to_string(),
+            managed_files: std::collections::BTreeSet::from([sym2_bash_file
+                .to_string_lossy()
+                .into_owned()]),
+            bashrc_hook: Some("source 'x' # vm-init".to_string()),
+            fisher_installed: false,
+            tide_installed: false,
+        },
+    );
+    {
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv2,
+            &runner,
+            None,
+            &[],
+            ModuleFlags {
+                force: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(sys_root.clone()),
+        );
+        let err = ShellModule
+            .remove(&mut ctx)
+            .expect_err("must refuse symlinked bashrc");
+        assert!(
+            err.to_string().to_lowercase().contains("symlink"),
+            "got: {err}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&target_hosts).expect("hosts"),
+        "127.0.0.1 localhost\n"
+    );
+    assert!(
+        sym2_bash_file.is_file(),
+        "must not mutate account when bashrc is a symlink"
+    );
+    assert!(inv2.shell.accounts.contains_key("sym2"));
+
+    // 3. Deleted OS user "deleted_user" warns and clears inventory/baseline while still removing "alice".
+    let deleted_key = format!(
+        "shell.account.{}",
+        sha256_hex(b"deleted_user:1099:/home/deleted_user")
+    );
+    let alice_key = format!(
+        "shell.account.{}",
+        sha256_hex(format!("alice:1000:{alice_home_s}").as_bytes())
+    );
+    rec.accept(ModuleId::Shell, &deleted_key, None, "{}", "{}", true)
+        .expect("seed deleted baseline");
+    let alice_spec = format!(
+        r#"{{"content":"{}","file":"{}","home":"{}","hook":"","shell":"/usr/bin/fish"}}"#,
+        sha256_hex(fish_content.as_bytes()),
+        alice_fish.to_string_lossy(),
+        alice_home_s
+    );
+    rec.accept(
+        ModuleId::Shell,
+        &alice_key,
+        None,
+        &alice_spec,
+        &alice_spec,
+        true,
+    )
+    .expect("seed alice baseline");
+
+    let mut inv3 = Inventory::default();
+    inv3.shell.managed = true;
+    inv3.shell.accounts.insert(
+        "deleted_user".to_string(),
+        vm_init::inventory::ManagedShellAccount {
+            uid: 1099,
+            home: "/home/deleted_user".to_string(),
+            original_shell: Some("/bin/bash".to_string()),
+            managed_shell: "fish".to_string(),
+            managed_files: std::collections::BTreeSet::from([
+                "/home/deleted_user/.config/fish/conf.d/90-vm-init.fish".to_string(),
+            ]),
+            bashrc_hook: None,
+            fisher_installed: false,
+            tide_installed: false,
+        },
+    );
+    inv3.shell.accounts.insert(
+        "alice".to_string(),
+        vm_init::inventory::ManagedShellAccount {
+            uid: 1000,
+            home: alice_home_s.clone(),
+            original_shell: Some("/bin/bash".to_string()),
+            managed_shell: "fish".to_string(),
+            managed_files: std::collections::BTreeSet::from([alice_fish
+                .to_string_lossy()
+                .into_owned()]),
+            bashrc_hook: None,
+            fisher_installed: false,
+            tide_installed: false,
+        },
+    );
+    {
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv3,
+            &runner,
+            None,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(sys_root.clone()),
+        );
+        assert_eq!(
+            ShellModule
+                .remove(&mut ctx)
+                .expect("remove with deleted user"),
+            ModuleOutcome::Warned
+        );
+        assert!(ctx
+            .notes
+            .iter()
+            .any(|n| n.kind == NoteKind::Warning && n.message.contains("deleted_user")));
+        assert!(ShellModule.verify_absent(&mut ctx).expect("verify_absent"));
+    }
+    assert!(!rec.baseline_path(&deleted_key).expect("del key").exists());
+    assert!(!rec.baseline_path(&alice_key).expect("alice key").exists());
+    assert!(!alice_fish.exists());
+    assert_eq!(alice_shell.lock().expect("sh").as_str(), "/bin/bash");
+    assert!(inv3.shell.accounts.is_empty());
+    assert!(!inv3.shell.managed);
+}
