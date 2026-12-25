@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to release (must match VERSION and Cargo.toml, e.g. vX.Y.Z)'
+        required: true
+
+jobs:
+  release:
+    name: Validate, build, and publish Forgejo release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.inputs.tag && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
+
+      - name: Validate tag matches VERSION and Cargo.toml
+        id: tag
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a vX.Y.Z release tag, got '${tag}'" >&2; exit 1; }
+          expected="${tag#v}"
+          version_in_file="$(tr -d '[:space:]' < VERSION)"
+          cargo_version="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
+          if [[ "$version_in_file" != "$expected" ]]; then
+            echo "VERSION file says '${version_in_file}' but tag is '${tag}' (expected '${expected}')" >&2
+            exit 1
+          fi
+          if [[ "$cargo_version" != "$expected" ]]; then
+            echo "Cargo.toml version says '${cargo_version}' but tag is '${tag}' (expected '${expected}')" >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "version=${expected}" >> "${GITHUB_OUTPUT}"
+
+      - name: Ensure build and API tools
+        run: |
+          set -euo pipefail
+          if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1 || ! command -v file >/dev/null 2>&1 || ! command -v xz >/dev/null 2>&1; then
+            apt-get update -qq
+            apt-get install -y -qq ca-certificates curl jq file xz-utils
+          fi
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --component rustfmt,clippy
+            echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+            export PATH="${HOME}/.cargo/bin:${PATH}"
+          else
+            rustup component add rustfmt clippy
+          fi
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          if ! command -v zig >/dev/null 2>&1; then
+            zig_ver="0.14.1"
+            zig_arch="$(uname -m)"
+            case "$zig_arch" in
+              x86_64) zig_pkg="zig-x86_64-linux-${zig_ver}" ;;
+              aarch64|arm64) zig_pkg="zig-aarch64-linux-${zig_ver}" ;;
+              *) echo "Unsupported runner arch: $zig_arch" >&2; exit 1 ;;
+            esac
+            curl -fsSL "https://ziglang.org/download/${zig_ver}/${zig_pkg}.tar.xz" -o /tmp/zig.tar.xz
+            mkdir -p "${HOME}/.local/opt"
+            tar -xJf /tmp/zig.tar.xz -C "${HOME}/.local/opt"
+            rm -f /tmp/zig.tar.xz
+            echo "${HOME}/.local/opt/${zig_pkg}" >> "${GITHUB_PATH}"
+            export PATH="${HOME}/.local/opt/${zig_pkg}:${PATH}"
+          fi
+          if ! command -v cargo-zigbuild >/dev/null 2>&1; then
+            cargo install --locked cargo-zigbuild
+          fi
+
+      - name: Run checks
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --locked
+          bash -n scripts/install.sh
+
+      - name: Build static Linux binaries
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cargo zigbuild --release --locked --target x86_64-unknown-linux-musl
+          cargo zigbuild --release --locked --target aarch64-unknown-linux-musl
+          cp target/x86_64-unknown-linux-musl/release/vm-init dist/vm-init-linux-amd64
+          cp target/aarch64-unknown-linux-musl/release/vm-init dist/vm-init-linux-arm64
+          chmod 0755 dist/vm-init-linux-amd64 dist/vm-init-linux-arm64
+          file dist/vm-init-linux-amd64 dist/vm-init-linux-arm64
+          file dist/vm-init-linux-amd64 | grep -q 'statically linked'
+          file dist/vm-init-linux-arm64 | grep -q 'statically linked'
+          (cd dist && sha256sum vm-init-linux-amd64 > vm-init-linux-amd64.sha256)
+          (cd dist && sha256sum vm-init-linux-arm64 > vm-init-linux-arm64.sha256)
+
+      - name: Publish Forgejo release and upload assets
+        env:
+          FORGEJO_API_TOKEN: ${{ secrets.FORGEJO_TOKEN || secrets.GITHUB_TOKEN }}
+          SERVER_URL: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          : "${FORGEJO_API_TOKEN:?Set FORGEJO_TOKEN or GITHUB_TOKEN secret to publish releases}"
+          api_base="${SERVER_URL%/}/api/v1/repos/${REPO}"
+          auth_cfg=$(mktemp)
+          chmod 0600 "$auth_cfg"
+          trap 'rm -f "$auth_cfg"' EXIT
+          printf 'header = "Authorization: token %s"\n' "$FORGEJO_API_TOKEN" > "$auth_cfg"
+
+          notes=$(
+            {
+              echo "## vm-init ${TAG}"
+              echo ""
+              echo "Single static Rust binary with zero runtime prerequisites and an integrated terminal UI."
+              echo ""
+              echo "### Install"
+              echo ""
+              echo '```bash'
+              echo "curl -fsSL ${SERVER_URL%/}/${REPO}/raw/branch/main/scripts/install.sh | \\"
+              echo "  sudo bash -s -- --forge-url ${SERVER_URL%/} --repo ${REPO}"
+              echo '```'
+              echo ""
+              echo "### Checksums"
+              echo ""
+              echo '```'
+              cat dist/vm-init-linux-amd64.sha256
+              cat dist/vm-init-linux-arm64.sha256
+              echo '```'
+            }
+          )
+
+          release_json=$(curl -fsSL -K "$auth_cfg" "${api_base}/releases/tags/${TAG}" 2>/dev/null || true)
+          if [[ -n "$release_json" ]]; then
+            release_id=$(printf '%s' "$release_json" | jq -r '.id')
+          else
+            payload=$(jq -n --arg tag "$TAG" --arg name "vm-init ${TAG}" --arg body "$notes" \
+              '{tag_name: $tag, name: $name, body: $body, draft: false, prerelease: false}')
+            release_json=$(curl -fsSL -K "$auth_cfg" -X POST \
+              -H 'Content-Type: application/json' \
+              -d "$payload" \
+              "${api_base}/releases")
+            release_id=$(printf '%s' "$release_json" | jq -r '.id')
+          fi
+
+          [[ "$release_id" =~ ^[0-9]+$ ]] || { echo "Failed to resolve Forgejo release ID" >&2; exit 1; }
+
+          existing_assets=$(curl -fsSL -K "$auth_cfg" "${api_base}/releases/${release_id}/assets")
+          for asset_path in \
+            dist/vm-init-linux-amd64 \
+            dist/vm-init-linux-amd64.sha256 \
+            dist/vm-init-linux-arm64 \
+            dist/vm-init-linux-arm64.sha256; do
+            asset_name=$(basename "$asset_path")
+            old_id=$(printf '%s' "$existing_assets" | jq -r --arg n "$asset_name" '.[] | select(.name == $n) | .id' | head -n 1)
+            if [[ -n "$old_id" && "$old_id" != "null" ]]; then
+              curl -fsSL -K "$auth_cfg" -X DELETE "${api_base}/releases/${release_id}/assets/${old_id}"
+            fi
+            curl -fsSL -K "$auth_cfg" -X POST \
+              -F "attachment=@${asset_path}" \
+              "${api_base}/releases/${release_id}/assets?name=${asset_name}" >/dev/null
+          done

@@ -17,197 +17,148 @@ permissions:
 
 jobs:
   lint:
-    name: Lint (shellcheck + bash -n)
+    name: Lint (fmt, clippy, shellcheck)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Install shellcheck
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq shellcheck
 
-      - name: Collect shell files
-        id: files
-        run: |
-          set -euo pipefail
-          existing=()
-          for p in vm-init.sh modules scripts tests; do
-            [[ -e "$p" ]] && existing+=("$p")
-          done
-          {
-            echo 'files<<EOF'
-            find "${existing[@]}" -type f -name '*.sh' | sort
-            echo EOF
-          } >> "$GITHUB_OUTPUT"
+      - name: Check formatting
+        run: cargo fmt --check
 
-      - name: bash -n (syntax check)
-        run: |
-          set -euo pipefail
-          fail=0
-          while IFS= read -r f; do
-            [[ -z "$f" ]] && continue
-            if ! bash -n "$f"; then
-              echo "::error file=$f::bash -n failed"
-              fail=1
-            fi
-          done <<< "${{ steps.files.outputs.files }}"
-          exit "$fail"
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
 
-      - name: shellcheck
+      - name: Installer syntax and shellcheck
         run: |
-          set -euo pipefail
-          mapfile -t targets <<< "${{ steps.files.outputs.files }}"
-          filtered=()
-          for f in "${targets[@]}"; do
-            [[ -n "$f" ]] && filtered+=("$f")
-          done
-          if [[ ${#filtered[@]} -eq 0 ]]; then
-            echo "No shell files found"
-            exit 0
-          fi
-          shellcheck --external-sources --source-path=modules "${filtered[@]}"
+          bash -n scripts/install.sh
+          shellcheck scripts/install.sh
 
   yamllint:
     name: Lint YAML
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
+
       - name: Install yamllint
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq yamllint
+
       - name: yamllint
         run: |
           yamllint -d '{extends: relaxed, rules: {line-length: disable}}' \
-            vm-init.yml .github/workflows/
+            vm-init.yml .github/workflows/ .forgejo/workflows/
 
-  unit-tests:
-    name: Unit tests (bats, ${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    needs: lint
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, ubuntu-24.04]
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ inputs.ref || github.sha }}
-
-      - name: Install bats
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq bats jq python3 fish
-          if ! command -v yq >/dev/null; then
-            sudo ./vm-init.sh prepare
-          fi
-          echo "/opt/vm-init/bin" >> "$GITHUB_PATH"
-          jq --version
-
-      - name: Run bats unit tests
-        run: |
-          if [[ -d tests/unit ]] && compgen -G 'tests/unit/*.bats' > /dev/null; then
-            bats tests/unit
-          else
-            echo "No unit tests yet"
-          fi
-
-  integration-tests:
-    name: Integration smoke tests
-    # Runs in a privileged Ubuntu container so the suite matches the target
-    # environment (Ubuntu 24.04) and so future tests that call root-only
-    # tools (apt, systemctl, ufw, etc.) can execute without host drift.
+  test:
+    name: Rust tests
     runs-on: ubuntu-latest
     needs: lint
-    container:
-      image: ubuntu:24.04
-      options: --privileged
-    defaults:
-      run:
-        shell: bash
-    env:
-      DEBIAN_FRONTEND: noninteractive
-      SUDO_USER: root
-      TZ: UTC
-      # Ensure /usr/local/bin is on PATH for yq/task installed below.
-      PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     steps:
-      - name: Install container prerequisites
-        run: |
-          set -euo pipefail
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends \
-            bash coreutils findutils sed grep gawk tar gzip xz-utils \
-            curl ca-certificates git sudo \
-            bats jq python3 util-linux
-          useradd --create-home vm-init-test
-
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
 
-      - name: Install yq (mikefarah v4)
-        run: |
-          set -euo pipefail
-          curl -fsSL --retry 3 --connect-timeout 10 \
-            -o /usr/local/bin/yq \
-            https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64
-          chmod +x /usr/local/bin/yq
-          yq --version
+      - uses: dtolnay/rust-toolchain@stable
 
-      - name: Install go-task (for packaging round-trip)
-        run: |
-          set -euo pipefail
-          curl -fsSL --retry 3 --connect-timeout 10 \
-            https://taskfile.dev/install.sh | sh -s -- -d -b /usr/local/bin
-          task --version
+      - uses: Swatinem/rust-cache@v2
 
-      - name: Run bats integration smoke tests
-        run: |
-          set -euo pipefail
-          if [[ -d tests/integration ]] && compgen -G 'tests/integration/*.bats' > /dev/null; then
-            bats --print-output-on-failure tests/integration
-          else
-            echo "No integration tests yet"
-          fi
+      - name: Run cargo test
+        run: cargo test --locked
 
-      - name: Upload vm-init log on failure
-        if: failure()
-        uses: actions/upload-artifact@v7
+  build-musl:
+    name: Build static musl binaries
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
         with:
-          name: vm-init-integration-logs
-          path: |
-            /opt/vm-init/logs/vm-init-*.log
-            dist/
-          if-no-files-found: ignore
+          ref: ${{ inputs.ref || github.sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Install cargo-zigbuild
+        run: cargo install --locked cargo-zigbuild
+
+      - name: Compile static Linux binaries
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cargo zigbuild --release --locked --target x86_64-unknown-linux-musl
+          cargo zigbuild --release --locked --target aarch64-unknown-linux-musl
+          cp target/x86_64-unknown-linux-musl/release/vm-init dist/vm-init-linux-amd64
+          cp target/aarch64-unknown-linux-musl/release/vm-init dist/vm-init-linux-arm64
+          chmod 0755 dist/vm-init-linux-amd64 dist/vm-init-linux-arm64
+          file dist/vm-init-linux-amd64 dist/vm-init-linux-arm64
+          file dist/vm-init-linux-amd64 | grep -q 'statically linked'
+          file dist/vm-init-linux-arm64 | grep -q 'statically linked'
+          (cd dist && sha256sum vm-init-linux-amd64 > vm-init-linux-amd64.sha256)
+          (cd dist && sha256sum vm-init-linux-arm64 > vm-init-linux-arm64.sha256)
+
+      - name: Upload static binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: vm-init-musl-binaries
+          path: dist/
           retention-days: 7
 
   service-tests:
     name: Live firewall and DNS (Ubuntu ${{ matrix.ubuntu }})
     runs-on: ubuntu-latest
-    needs: lint
+    needs: build-musl
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         ubuntu: ['24.04', '26.04']
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
+
+      - name: Download static binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: vm-init-musl-binaries
+          path: dist/
+
       - name: Build isolated service-test system
-        run: docker build --build-arg UBUNTU_VERSION=${{ matrix.ubuntu }} -t vm-init-services tests/services
+        run: |
+          chmod 0755 dist/vm-init-linux-amd64
+          docker build --build-arg UBUNTU_VERSION=${{ matrix.ubuntu }} -t vm-init-services tests/services
+
       - name: Run live service checks
         run: |
           set -euo pipefail
           docker run -d --name vm-init-services --privileged --cgroupns=private \
-            --tmpfs /run --tmpfs /run/lock -v "$PWD:/src:ro" \
-            -e VM_INIT_SERVICE_TEST=1 vm-init-services
+            --tmpfs /run --tmpfs /run/lock \
+            -v "$PWD:/src:ro" \
+            -v "$PWD/dist/vm-init-linux-amd64:/usr/local/bin/vm-init:ro" \
+            -e VM_INIT_SERVICE_TEST=1 \
+            -e VM_INIT_BIN=/usr/local/bin/vm-init \
+            vm-init-services
           for attempt in {1..30}; do
             if docker exec vm-init-services systemctl is-active --quiet dbus; then break; fi
             sleep 1
@@ -223,11 +174,13 @@ jobs:
             echo "::error title=Live service checks::$details"
             exit 1
           fi
+
       - name: Show service diagnostics on failure
         if: failure()
         run: |
           docker logs vm-init-services || true
           docker exec vm-init-services journalctl -u dnsproxy -u systemd-resolved -u vm-init-firewall-rollback --no-pager -n 100 || true
+
       - name: Remove test container
         if: always()
         run: docker rm -f vm-init-services || true
@@ -235,27 +188,28 @@ jobs:
   real-install-tests:
     name: Real install tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    needs: lint
+    needs: build-musl
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
 
-      - name: Prepare configuration tools
-        run: |
-          set -euo pipefail
-          sudo ./vm-init.sh prepare
-          export PATH="/opt/vm-init/bin:$PATH"
-          echo "/opt/vm-init/bin" >> "$GITHUB_PATH"
-          yq --version
+      - name: Download static binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: vm-init-musl-binaries
+          path: dist/
 
-      - name: Create CI config for safe hosted-runner execution
+      - name: Create CI config and test accounts
         run: |
           set -euo pipefail
+          chmod 0755 dist/vm-init-linux-amd64
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq jq
           cat > ci-real-install.yml <<'YAML'
           users: [vm-init-ci, vm-init-ci-two]
           apt:
@@ -285,14 +239,10 @@ jobs:
           sudo useradd --create-home --shell /bin/bash vm-init-untouched
 
       - name: Validate selected modules from CI config
-        run: |
-          set -euo pipefail
-          ./vm-init.sh --list-modules --config ci-real-install.yml
+        run: ./dist/vm-init-linux-amd64 --list-modules --config ci-real-install.yml
 
       - name: Run real package and account setup
-        run: |
-          set -euo pipefail
-          sudo ./vm-init.sh --config ci-real-install.yml --only apt,shell
+        run: sudo ./dist/vm-init-linux-amd64 --config ci-real-install.yml --only apt,shell
 
       - name: Run second pass to verify repeat execution
         run: |
@@ -300,7 +250,7 @@ jobs:
           for account in vm-init-ci vm-init-ci-two; do
             sudo stat -c '%i:%Y:%Z' "/home/$account/.config/fish/conf.d/90-vm-init.fish"
           done > shell-before.txt
-          sudo ./vm-init.sh --config ci-real-install.yml --only apt,shell --no-upgrade | tee second-pass.log
+          sudo ./dist/vm-init-linux-amd64 --config ci-real-install.yml --only apt,shell --no-upgrade | tee second-pass.log
           for account in vm-init-ci vm-init-ci-two; do
             sudo stat -c '%i:%Y:%Z' "/home/$account/.config/fish/conf.d/90-vm-init.fish"
           done > shell-after.txt
@@ -313,8 +263,7 @@ jobs:
       - name: Verify the installed state
         run: |
           set -euo pipefail
-          trap 'echo "::error::Verification failed at line $LINENO: $BASH_COMMAND"' ERR
-          if sudo ./vm-init.sh --config ci-real-install.yml --verify --only apt,shell > verification.log 2>&1; then
+          if sudo ./dist/vm-init-linux-amd64 --config ci-real-install.yml --verify --only apt,shell > verification.log 2>&1; then
             cat verification.log
           else
             cat verification.log
@@ -326,7 +275,7 @@ jobs:
             exit 1
           fi
           test "$(getent passwd vm-init-untouched | cut -d: -f7)" = /bin/bash
-          sudo ./vm-init.sh status --json --config ci-real-install.yml > status.json
+          sudo ./dist/vm-init-linux-amd64 status --json --config ci-real-install.yml > status.json
           jq -e 'all(.modules[]; .status != "failed")' status.json
           jq -e '.modules[] | select(.name == "shell") | .configuration_state == "in_sync" and .changed == false' status.json
           for account in vm-init-ci vm-init-ci-two; do
@@ -339,7 +288,7 @@ jobs:
           sudo mkdir -m 0755 /var/tmp/vm-init-ci-protected
           sudo rm -r /home/vm-init-ci-two/.config/fish/conf.d
           sudo -u vm-init-ci-two ln -s /var/tmp/vm-init-ci-protected /home/vm-init-ci-two/.config/fish/conf.d
-          if sudo ./vm-init.sh apply --restore-config --config ci-real-install.yml --only shell --user vm-init-ci-two --no-upgrade; then
+          if sudo ./dist/vm-init-linux-amd64 apply --restore-config --config ci-real-install.yml --only shell --user vm-init-ci-two --no-upgrade; then
             echo 'Shell setup unexpectedly wrote to a protected directory'
             exit 1
           fi

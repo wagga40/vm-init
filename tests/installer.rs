@@ -1,0 +1,323 @@
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+use sha2::{Digest, Sha256};
+use tempfile::tempdir;
+use tiny_http::{Header, Response, Server, StatusCode};
+use vm_init::layout::{ManagedMeta, MANAGED_META_FILE};
+
+fn script_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh")
+}
+
+fn run_bash(args: &[&str]) -> std::process::Output {
+    Command::new("bash")
+        .args(args)
+        .output()
+        .expect("bash must execute")
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+fn spawn_mock_forgejo(
+    payload: Vec<u8>,
+    sha_sidecar: String,
+    corrupt_payload: Vec<u8>,
+) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let server = Server::http("127.0.0.1:0").expect("bind mock Forgejo server");
+    let addr = server.server_addr().to_ip().expect("tcp socket addr");
+    let base_url = format!("http://{addr}");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let base_for_thread = base_url.clone();
+
+    let handle = thread::spawn(move || {
+        while !stop_flag.load(Ordering::Acquire) {
+            let Ok(Some(req)) = server.recv_timeout(std::time::Duration::from_millis(50)) else {
+                continue;
+            };
+            let path = req.url().to_string();
+            match path.as_str() {
+                "/owner/repo/releases/latest" => {
+                    let loc = Header::from_bytes(
+                        &b"Location"[..],
+                        format!("{base_for_thread}/owner/repo/releases/tag/v2.0.0").as_bytes(),
+                    )
+                    .unwrap();
+                    let resp = Response::empty(StatusCode(302)).with_header(loc);
+                    let _ = req.respond(resp);
+                }
+                "/owner/repo/releases/tag/v2.0.0" => {
+                    let _ =
+                        req.respond(Response::from_string("release page").with_status_code(200));
+                }
+                "/private/repo/releases/latest" => {
+                    let _ = req.respond(Response::empty(StatusCode(404)));
+                }
+                "/api/v1/repos/private/repo/releases/latest" => {
+                    let authed = req.headers().iter().any(|h| {
+                        h.field.equiv("Authorization") && h.value.as_str() == "token secret-fj-tok"
+                    });
+                    if authed {
+                        let body = r#"{"tag_name":"v2.1.0","assets":[{"name":"vm-init-linux-amd64","browser_download_url":"http://example.invalid/bin"}]}"#;
+                        let ct = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+                            .unwrap();
+                        let _ = req.respond(
+                            Response::from_string(body)
+                                .with_status_code(200)
+                                .with_header(ct),
+                        );
+                    } else {
+                        let _ = req.respond(Response::empty(StatusCode(401)));
+                    }
+                }
+                "/owner/repo/releases/download/v2.0.0/vm-init-linux-amd64" => {
+                    let resp = Response::new(
+                        StatusCode(200),
+                        vec![],
+                        Cursor::new(payload.clone()),
+                        Some(payload.len()),
+                        None,
+                    );
+                    let _ = req.respond(resp);
+                }
+                "/owner/repo/releases/download/v2.0.0/vm-init-linux-amd64.sha256" => {
+                    let _ = req
+                        .respond(Response::from_string(sha_sidecar.clone()).with_status_code(200));
+                }
+                "/bad/repo/releases/download/v2.0.0/vm-init-linux-amd64" => {
+                    let resp = Response::new(
+                        StatusCode(200),
+                        vec![],
+                        Cursor::new(corrupt_payload.clone()),
+                        Some(corrupt_payload.len()),
+                        None,
+                    );
+                    let _ = req.respond(resp);
+                }
+                "/bad/repo/releases/download/v2.0.0/vm-init-linux-amd64.sha256" => {
+                    let unrelated = format!("{}  some-other-file\n", sha256_hex(&corrupt_payload));
+                    let _ = req.respond(Response::from_string(unrelated).with_status_code(200));
+                }
+                _ => {
+                    let _ = req.respond(Response::empty(StatusCode(404)));
+                }
+            }
+        }
+    });
+
+    (base_url, stop, handle)
+}
+
+fn source_and_run(script: &Path, snippet: &str, envs: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = Command::new("bash");
+    cmd.arg("-euo")
+        .arg("pipefail")
+        .arg("-c")
+        .arg(format!("source \"$VM_INIT_TEST_SCRIPT\"\n{snippet}"))
+        .env("VM_INIT_TEST_SCRIPT", script);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("sourced bash snippet must execute")
+}
+
+#[test]
+fn install_sh_help_flags_and_missing_value_errors() {
+    let script = script_path();
+    let script_str = script.to_str().unwrap();
+
+    for flag in ["--help", "-h"] {
+        let out = run_bash(&[script_str, flag]);
+        assert!(
+            out.status.success(),
+            "{flag} failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for expected in [
+            "--forge-url",
+            "--repo",
+            "--version",
+            "--prefix",
+            "--no-symlink",
+            "--help, -h",
+            "VM_INIT_FORGE_URL",
+            "VM_INIT_REPO",
+            "VM_INIT_VERSION",
+            "VM_INIT_PREFIX",
+            "VM_INIT_BIN_DIR",
+            "VM_INIT_NO_SYMLINK",
+        ] {
+            assert!(
+                stdout.contains(expected),
+                "{flag} output missing '{expected}':\n{stdout}"
+            );
+        }
+    }
+
+    // Unknown option exits 1
+    let unknown = run_bash(&[script_str, "--unknown-flag"]);
+    assert_eq!(unknown.status.code(), Some(1));
+
+    // Missing values (EOF or next flag) exit 1
+    for opt in ["--forge-url", "--repo", "--version", "--prefix"] {
+        let eof = run_bash(&[script_str, opt]);
+        assert_eq!(eof.status.code(), Some(1), "expected exit 1 for bare {opt}");
+        let dashed = run_bash(&[script_str, opt, "--no-symlink"]);
+        assert_eq!(
+            dashed.status.code(),
+            Some(1),
+            "expected exit 1 for {opt} --no-symlink"
+        );
+    }
+
+    // Invalid forge URL rejected
+    for bad_url in [
+        "ftp://example.com",
+        "https://",
+        "https://git.example.com?x=1",
+        "https://git.example.com#frag",
+    ] {
+        let res = run_bash(&[script_str, "--forge-url", bad_url]);
+        assert_eq!(
+            res.status.code(),
+            Some(1),
+            "expected exit 1 for invalid --forge-url {bad_url}"
+        );
+    }
+
+    // Bounded curl timeouts and binary asset naming present in script
+    let content = fs::read_to_string(&script).expect("read install.sh");
+    assert!(content.contains("--connect-timeout"));
+    assert!(content.contains("--max-time"));
+    assert!(content.contains("vm-init-linux-"));
+    assert!(!content.contains("vm-init.tar.gz"));
+    assert!(!content.contains("modules/_layout.sh"));
+}
+
+#[test]
+fn install_sh_passes_bash_n_and_downloads_from_mock_forgejo_url() {
+    let script = script_path();
+    let script_str = script.to_str().unwrap();
+
+    let syntax = run_bash(&["-n", script_str]);
+    assert!(
+        syntax.status.success(),
+        "bash -n failed: {}",
+        String::from_utf8_lossy(&syntax.stderr)
+    );
+
+    // Pure URL, repo, and arch helpers
+    let helpers = source_and_run(
+        &script,
+        r#"
+test "$(normalize_forge_url 'https://github.com///')" = 'https://github.com'
+test "$(normalize_forge_url 'https://codeberg.org/')" = 'https://codeberg.org'
+! normalize_forge_url 'ftp://example.com' >/dev/null 2>&1
+! normalize_forge_url 'https://git.example.com?foo=bar' >/dev/null 2>&1
+test "$(validate_repo 'wagga40/vm-init')" = 'wagga40/vm-init'
+! validate_repo '../evil' >/dev/null 2>&1
+! validate_repo 'noslash' >/dev/null 2>&1
+test "$(detect_arch x86_64)" = 'amd64'
+test "$(detect_arch aarch64)" = 'arm64'
+test "$(detect_arch arm64)" = 'arm64'
+! detect_arch i686 >/dev/null 2>&1
+echo "$(asset_download_url 'https://github.com/' 'wagga40/vm-init' 'v2.0.0' 'vm-init-linux-amd64')"
+echo "$(asset_download_url 'https://codeberg.org///' 'alice/vm-init' 'v2.0.0' 'vm-init-linux-arm64')"
+"#,
+        &[],
+    );
+    assert!(
+        helpers.status.success(),
+        "helper assertions failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&helpers.stdout),
+        String::from_utf8_lossy(&helpers.stderr)
+    );
+    let helper_lines: Vec<&str> = std::str::from_utf8(&helpers.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(
+        helper_lines,
+        vec![
+            "https://github.com/wagga40/vm-init/releases/download/v2.0.0/vm-init-linux-amd64",
+            "https://codeberg.org/alice/vm-init/releases/download/v2.0.0/vm-init-linux-arm64",
+        ]
+    );
+
+    // Live mock Forgejo redirect, private API token fallback, multi-line checksum download,
+    // unrelated-checksum rejection, and ManagedMeta round-trip.
+    let payload = b"#!/bin/sh\necho fake-vm-init\n".to_vec();
+    let corrupt_payload = b"corrupt-binary".to_vec();
+    let amd64_sha = sha256_hex(&payload);
+    let arm64_sha = sha256_hex(b"other-arch-bytes");
+    let sha_sidecar =
+        format!("{arm64_sha}  vm-init-linux-arm64\n{amd64_sha}  *vm-init-linux-amd64\n");
+
+    let (base_url, stop, handle) =
+        spawn_mock_forgejo(payload.clone(), sha_sidecar, corrupt_payload);
+    let tmp = tempdir().unwrap();
+    let dst = tmp.path().join("vm-init-linux-amd64");
+    let bad_dst = tmp.path().join("bad-bin");
+    let prefix = tmp.path().join("opt-vm-init");
+    fs::create_dir_all(&prefix).unwrap();
+
+    let snippet = format!(
+        r#"
+tag=$(resolve_latest_tag "{base_url}" "owner/repo")
+test "$tag" = "v2.0.0"
+
+priv_tag=$(FORGEJO_TOKEN="secret-fj-tok" resolve_latest_tag "{base_url}" "private/repo")
+test "$priv_tag" = "v2.1.0"
+
+download_and_verify_asset "{base_url}" "owner/repo" "v2.0.0" "vm-init-linux-amd64" "{dst}"
+cmp -s "{dst}" <(printf '%s' '#!/bin/sh
+echo fake-vm-init
+')
+
+if download_and_verify_asset "{base_url}" "bad/repo" "v2.0.0" "vm-init-linux-amd64" "{bad_dst}" >/dev/null 2>&1; then
+  echo "expected unrelated checksum to fail" >&2
+  exit 1
+fi
+
+VM_INIT_PREFIX="{prefix}"
+VM_INIT_BIN_DIR="/custom/bin"
+VM_INIT_NO_SYMLINK="1"
+VM_INIT_FORGE_URL="{base_url}"
+VM_INIT_REPO="owner/repo"
+write_managed_meta
+"#,
+        dst = dst.display(),
+        bad_dst = bad_dst.display(),
+        prefix = prefix.display(),
+    );
+
+    let live = source_and_run(&script, &snippet, &[]);
+    stop.store(true, Ordering::Release);
+    handle.join().unwrap();
+
+    assert!(
+        live.status.success(),
+        "mock Forgejo flow failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&live.stdout),
+        String::from_utf8_lossy(&live.stderr)
+    );
+
+    let raw_meta = fs::read_to_string(prefix.join(MANAGED_META_FILE)).unwrap();
+    let parsed =
+        ManagedMeta::parse(&raw_meta).expect("ManagedMeta::parse must accept install.sh output");
+    assert_eq!(parsed.bin_dir, PathBuf::from("/custom/bin"));
+    assert!(parsed.no_symlink);
+    assert_eq!(parsed.forge_url, base_url);
+    assert_eq!(parsed.repo, "owner/repo");
+}

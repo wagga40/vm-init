@@ -1,26 +1,32 @@
 #!/usr/bin/env bash
-# install.sh — Bootstrap vm-init from a GitHub release tarball.
+# install.sh — Bootstrap vm-init from a GitHub or Forgejo static binary release.
 #
-# This script is standalone by design (it runs BEFORE vm-init is installed),
-# so it ships its own minimal color/symbol UI instead of sourcing _common.sh.
+# Standalone by design: runs before vm-init (and without yq/jq/python3).
 
 set -euo pipefail
 
-# Edit this single line if you fork to another GitHub repo.
+: "${VM_INIT_FORGE_URL:=https://github.com}"
 : "${VM_INIT_REPO:=${VM_INIT_UPDATE_REPO:-wagga40/vm-init}}"
-
 : "${VM_INIT_VERSION:=latest}"
 : "${VM_INIT_PREFIX:=/opt/vm-init}"
 : "${VM_INIT_BIN_DIR:=/usr/local/bin}"
 : "${VM_INIT_NO_SYMLINK:=0}"
+: "${VM_INIT_CURL_CONNECT_TIMEOUT:=15}"
+: "${VM_INIT_CURL_MAX_TIME:=300}"
 
-# ---------- Minimal UI (mirrors modules/_common.sh for visual consistency) ----------
+# Safe defaults so helper functions work when sourced without calling _install_detect_ui.
+_C_RESET="" _C_BOLD="" _C_DIM=""
+_C_GREEN="" _C_CYAN="" _C_YELLOW="" _C_RED=""
+_C_MAGENTA="" _C_BLUE=""
+_SYM_ARROW="==>" _SYM_OK="[OK]" _SYM_WARN="[!!]" _SYM_FAIL="[XX]" _SYM_INFO="[ii]"
+
+# ---------- Minimal UI ----------
 _install_detect_ui() {
   local use_color=0 use_unicode=0
   if [[ "${VM_INIT_FORCE_COLOR:-0}" == "1" ]]; then
     use_color=1
   elif [[ -z "${NO_COLOR:-}" && "${VM_INIT_NO_COLOR:-0}" != "1" ]] \
-       && [[ -t 1 ]] && tput colors &>/dev/null; then
+       && [[ -t 1 ]] && command -v tput >/dev/null 2>&1 && tput colors >/dev/null 2>&1; then
     use_color=1
   fi
   case "${LC_ALL:-}${LC_CTYPE:-}${LANG:-}" in
@@ -31,12 +37,10 @@ _install_detect_ui() {
     _C_RESET=$'\033[0m' _C_BOLD=$'\033[1m' _C_DIM=$'\033[2m'
     _C_GREEN=$'\033[32m' _C_CYAN=$'\033[36m' _C_YELLOW=$'\033[33m'
     _C_RED=$'\033[31m' _C_MAGENTA=$'\033[35m' _C_BLUE=$'\033[34m'
-    _C_BRIGHT_GREEN=$'\033[92m' _C_BRIGHT_CYAN=$'\033[96m'
   else
     _C_RESET="" _C_BOLD="" _C_DIM=""
     _C_GREEN="" _C_CYAN="" _C_YELLOW="" _C_RED=""
     _C_MAGENTA="" _C_BLUE=""
-    _C_BRIGHT_GREEN="" _C_BRIGHT_CYAN=""
   fi
 
   if (( use_color && use_unicode )); then
@@ -45,47 +49,20 @@ _install_detect_ui() {
     _SYM_ARROW="==>" _SYM_OK="[OK]" _SYM_WARN="[!!]" _SYM_FAIL="[XX]" _SYM_INFO="[ii]"
   fi
 }
-_install_detect_ui
-if [[ -t 1 ]]; then
-  exec {display_fd}>&1
-  width=$(stty size <&"$display_fd" 2>/dev/null || echo "24 80")
-  exec {display_fd}>&-
-  width=${width##* }
-  if [[ "$width" =~ ^[1-9][0-9]*$ ]]; then
-    # The standalone installer also runs before Python is present.
-    display_dir=$(mktemp -d)
-    mkfifo "$display_dir/out"
-    fold -s -w "$width" < "$display_dir/out" &
-    exec > "$display_dir/out" 2>&1
-    rm -f "$display_dir/out"
-    rmdir "$display_dir"
-  fi
-fi
 
 log_step() { echo "${_C_CYAN}${_C_BOLD}${_SYM_ARROW}${_C_RESET} ${_C_BOLD}$1${_C_RESET}"; }
 log_ok()   { echo "  ${_C_GREEN}${_SYM_OK}${_C_RESET} $1"; }
 log_info() { echo "  ${_C_BLUE}${_SYM_INFO}${_C_RESET} $1"; }
 log_warn() { echo "  ${_C_YELLOW}${_SYM_WARN}${_C_RESET} $1" >&2; }
 log_fail() { echo "  ${_C_RED}${_SYM_FAIL}${_C_RESET} $1" >&2; }
-err()      { log_fail "$*"; exit 1; }
+err()      { log_fail "$*"; return 1; }
 
-install_curl() {
-  if [[ -n "${VM_INIT_INSTALL_JOB:-}" && "$2" == -o ]]; then
-    printf '%s\n' "$3" > "$VM_INIT_INSTALL_JOB/file"
-    set -- -D "$VM_INIT_INSTALL_JOB/headers" "$@"
-  fi
-  curl -fsSL \
-    --connect-timeout "${VM_INIT_CURL_CONNECT_TIMEOUT:-15}" \
-    --max-time "${VM_INIT_CURL_MAX_TIME:-300}" \
-    "$@"
-}
-
-_opt() { printf "    ${_C_BOLD}%-22s${_C_RESET} %s\n" "$1" "$2"; }
-_env() { printf "    ${_C_BOLD}%-22s${_C_RESET} %s\n" "$1" "$2"; }
+_opt() { printf "    ${_C_BOLD}%-24s${_C_RESET} %s\n" "$1" "$2"; }
+_env() { printf "    ${_C_BOLD}%-24s${_C_RESET} %s\n" "$1" "$2"; }
 _section() { echo ""; echo "${_C_BOLD}${_C_MAGENTA}$1${_C_RESET}"; }
 
 usage() {
-  echo "${_C_BOLD}vm-init installer${_C_RESET} ${_C_DIM}—${_C_RESET} Bootstrap vm-init from a GitHub release tarball"
+  echo "${_C_BOLD}vm-init installer${_C_RESET} ${_C_DIM}—${_C_RESET} Bootstrap vm-init static binary from GitHub or Forgejo"
 
   _section "Usage:"
   echo "  curl -fsSL https://raw.githubusercontent.com/wagga40/vm-init/main/scripts/install.sh \\"
@@ -94,20 +71,29 @@ usage() {
   echo "  sudo bash scripts/install.sh [options]"
 
   _section "Options:"
-  _opt "--version <tag>"       "Release tag to install. Default: latest"
-  _opt "--prefix <dir>"        "Install directory (managed default: /opt/vm-init)"
-  _opt "--no-symlink"          "Skip creating symlinks under /usr/local/bin"
-  _opt "--help, -h"            "Show this help"
+  _opt "--forge-url <url>"      "Forge base URL (default: https://github.com)"
+  _opt "--repo <owner/repo>"     "Repository path (default: wagga40/vm-init)"
+  _opt "--version <tag>"         "Release tag to install (default: latest)"
+  _opt "--prefix <dir>"          "Install directory (default: /opt/vm-init)"
+  _opt "--no-symlink"            "Skip creating symlink under /usr/local/bin"
+  _opt "--help, -h"              "Show this help"
 
   _section "Environment:"
-  _env "VM_INIT_VERSION"      "Release tag (default: latest)"
-  _env "VM_INIT_PREFIX"       "Install directory (default: /opt/vm-init)"
-  _env "VM_INIT_BIN_DIR"      "Symlink directory (default: /usr/local/bin)"
-  _env "VM_INIT_NO_SYMLINK"   "Set to 1 to skip symlinks"
+  _env "VM_INIT_FORGE_URL"       "Forge base URL (default: https://github.com)"
+  _env "VM_INIT_REPO"            "Repository path (default: wagga40/vm-init)"
+  _env "VM_INIT_VERSION"         "Release tag (default: latest)"
+  _env "VM_INIT_PREFIX"          "Install directory (default: /opt/vm-init)"
+  _env "VM_INIT_BIN_DIR"         "Symlink directory (default: /usr/local/bin)"
+  _env "VM_INIT_NO_SYMLINK"      "Set to 1 to skip symlinks"
+  _env "FORGEJO_TOKEN"           "Optional token for private Forgejo releases"
+  _env "GH_TOKEN / GITHUB_TOKEN" "Optional token for private GitHub releases"
 
   _section "Examples:"
-  echo "  ${_C_DIM}# Install the latest release${_C_RESET}"
+  echo "  ${_C_DIM}# Install the latest release from GitHub${_C_RESET}"
   echo "  ${_C_CYAN}curl -fsSL https://raw.githubusercontent.com/${VM_INIT_REPO}/main/scripts/install.sh | sudo bash${_C_RESET}"
+  echo ""
+  echo "  ${_C_DIM}# Install from a Forgejo instance${_C_RESET}"
+  echo "  ${_C_CYAN}sudo bash scripts/install.sh --forge-url https://codeberg.org --repo owner/vm-init${_C_RESET}"
   echo ""
 }
 
@@ -122,117 +108,554 @@ require_option_value() {
   fi
 }
 
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --version)     require_option_value "$1" "${2-}"; VM_INIT_VERSION="$2"; shift 2 ;;
-    --prefix)      require_option_value "$1" "${2-}"; VM_INIT_PREFIX="$2"; shift 2 ;;
-    --no-symlink)  VM_INIT_NO_SYMLINK=1; shift ;;
-    --help|-h)     usage; exit 0 ;;
-    *)             echo "${_C_RED}${_SYM_FAIL}${_C_RESET} Unknown option: ${_C_BOLD}$1${_C_RESET}" >&2
-                   echo "" >&2
-                   usage >&2
-                   exit 1 ;;
-  esac
-done
-
-if [[ $EUID -ne 0 ]]; then
-  err "This installer must run as root (use: curl ... | sudo bash)"
-fi
-
-if [[ ! -f /etc/os-release ]] || ! grep -qi ubuntu /etc/os-release; then
-  err "This installer supports Ubuntu"
-fi
-while [[ "$VM_INIT_PREFIX" != / && "$VM_INIT_PREFIX" == */ ]]; do VM_INIT_PREFIX="${VM_INIT_PREFIX%/}"; done
-case "$VM_INIT_PREFIX" in
-  /|/etc|/usr|/usr/local|/opt|/root|/home|*..*) err 'Choose a dedicated absolute installation directory' ;;
-  /*) ;;
-  *) err '--prefix must be an absolute path' ;;
-esac
-
-for limit in "${VM_INIT_CURL_CONNECT_TIMEOUT:-15}" "${VM_INIT_CURL_MAX_TIME:-300}"; do
-  [[ "$limit" =~ ^([0-9]{1,6}([.][0-9]{1,3})?|[.][0-9]{1,3})$ && "$limit" == *[1-9]* ]] ||
-    err 'Use a positive number of seconds for download timeouts'
-done
-
-for bin in curl tar sha256sum; do
-  if ! command -v "$bin" >/dev/null 2>&1; then
-    # sha256sum may be shasum on non-GNU systems
-    if [[ "$bin" == "sha256sum" ]] && command -v shasum >/dev/null 2>&1; then
-      continue
-    fi
-    err "Missing required tool: ${bin}"
+# ---------- Pure validation & URL helpers ----------
+normalize_forge_url() {
+  local raw="${1-}"
+  if [[ -z "$raw" ]]; then
+    err "Forge URL must not be empty" || return 1
   fi
-done
+  if [[ "$raw" == *$'\n'* || "$raw" == *$'\r'* || "$raw" == *$'\t'* || "$raw" == *' '* ]]; then
+    err "Forge URL must not contain whitespace" || return 1
+  fi
+  if [[ "$raw" == *'?'* || "$raw" == *'#'* ]]; then
+    err "Forge URL must not contain a query string or fragment" || return 1
+  fi
 
-echo ""
-echo "${_C_BOLD}${_C_CYAN}vm-init installer${_C_RESET}"
-printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Version:" "${VM_INIT_VERSION}"
-printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Prefix:"  "${VM_INIT_PREFIX}"
-echo ""
+  local scheme rest
+  case "$raw" in
+    https://*) scheme="https"; rest="${raw#https://}" ;;
+    http://*)  scheme="http";  rest="${raw#http://}" ;;
+    *) err "Forge URL must use http:// or https://: ${raw}" || return 1 ;;
+  esac
 
-TARBALL_NAME="vm-init.tar.gz"
-if [[ "$VM_INIT_VERSION" == latest ]]; then
-  log_step 'Resolving latest stable release'
-  release=$(install_curl -I -o /dev/null -w '%{url_effective}' "https://github.com/$VM_INIT_REPO/releases/latest") ||
-    err 'Cannot resolve the latest release. Retry later or specify --version vX.Y.Z'
-  VM_INIT_VERSION="${release##*/}"
-fi
-[[ "$VM_INIT_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || err 'Expected a stable tag such as v1.12.0'
-TARBALL_URL="https://github.com/${VM_INIT_REPO}/releases/download/${VM_INIT_VERSION}/${TARBALL_NAME}"
-SHA_URL="${TARBALL_URL}.sha256"
-
-TMP=$(mktemp -d)
-STAGE=""
-installer_cleanup() {
-  [[ -z "$STAGE" ]] || rm -rf "$STAGE"
-  rm -rf "$TMP"
+  local authority path
+  if [[ "$rest" == */* ]]; then
+    authority="${rest%%/*}"
+    path="/${rest#*/}"
+  else
+    authority="$rest"
+    path=""
+  fi
+  if [[ -z "$authority" ]]; then
+    err "Forge URL is missing a host: ${raw}" || return 1
+  fi
+  authority="$(printf '%s' "$authority" | tr '[:upper:]' '[:lower:]')"
+  while [[ -n "$path" && "$path" == */ ]]; do
+    path="${path%/}"
+  done
+  printf '%s://%s%s\n' "$scheme" "$authority" "$path"
 }
-trap installer_cleanup EXIT
 
-log_step "Downloading ${TARBALL_NAME}"
-if ! install_curl "$TARBALL_URL" -o "$TMP/$TARBALL_NAME"; then
-  err "Failed to download $TARBALL_URL"
-fi
+validate_repo() {
+  local repo="${1-}"
+  if [[ -z "$repo" ]]; then
+    err "Repository must not be empty" || return 1
+  fi
+  if [[ "$repo" == *$'\n'* || "$repo" == *$'\r'* || "$repo" == *$'\t'* || "$repo" == *' '* \
+     || "$repo" == *'?'* || "$repo" == *'#'* || "$repo" == *"\\"* ]]; then
+    err "Invalid repository path: ${repo}" || return 1
+  fi
+  local IFS='/'
+  local -a segments
+  read -r -a segments <<< "$repo"
+  if [[ "${#segments[@]}" -lt 2 ]]; then
+    err "Repository must be in owner/repo format: ${repo}" || return 1
+  fi
+  local seg
+  for seg in "${segments[@]}"; do
+    if [[ -z "$seg" || "$seg" == "." || "$seg" == ".." ]]; then
+      err "Invalid repository path: ${repo}" || return 1
+    fi
+  done
+  printf '%s\n' "$repo"
+}
 
-log_step "Downloading sha256 checksum"
-if ! install_curl "$SHA_URL" -o "$TMP/$TARBALL_NAME.sha256"; then
-  err "Failed to download ${SHA_URL}"
-fi
+validate_prefix() {
+  local p="${1-}"
+  while [[ "$p" != "/" && "$p" == */ ]]; do
+    p="${p%/}"
+  done
+  case "$p" in
+    /|/etc|/usr|/usr/local|/opt|/root|/home|*..*)
+      err "Choose a dedicated absolute installation directory" || return 1
+      ;;
+    /*) ;;
+    *)
+      err "--prefix must be an absolute path" || return 1
+      ;;
+  esac
+  if [[ -L "$p" ]]; then
+    err "The installation prefix must not be a symlink: ${p}" || return 1
+  fi
+  printf '%s\n' "$p"
+}
 
-log_step "Verifying checksum"
-# Never let a sidecar choose which file is verified.
-expected=$(awk 'NF {print $1}' "$TMP/$TARBALL_NAME.sha256")
-[[ "$expected" =~ ^[a-fA-F0-9]{64}$ ]] || err 'Invalid checksum file'
-if command -v sha256sum >/dev/null 2>&1; then
-  actual=$(sha256sum "$TMP/$TARBALL_NAME")
-else
-  actual=$(shasum -a 256 "$TMP/$TARBALL_NAME")
-fi
-[[ "${actual%% *}" == "${expected,,}" ]] || err "Checksum verification failed"
-log_ok "Checksum matches"
+validate_timeout() {
+  local limit="${1-}"
+  [[ "$limit" =~ ^([0-9]{1,6}([.][0-9]{1,3})?|[.][0-9]{1,3})$ && "$limit" == *[1-9]* ]] ||
+    { err "Use a positive number of seconds for download timeouts" || return 1; }
+}
 
-log_step "Installing to ${VM_INIT_PREFIX}"
-# Load shared installation helpers only from the checksum-verified archive.
-mkdir -p "$TMP/release"
-tar xzf "$TMP/$TARBALL_NAME" -C "$TMP/release" --strip-components=1
-[[ -f "$TMP/release/vm-init.sh" && -f "$TMP/release/modules/_layout.sh" ]] \
-  || err 'Release archive is incomplete or predates the supported installation layout'
-bash -n "$TMP/release/vm-init.sh" || err 'Release script is not valid Bash'
-# shellcheck disable=SC1091 # loaded from the verified release
-source "$TMP/release/modules/_common.sh"
-# shellcheck disable=SC1091
-source "$TMP/release/modules/_safety.sh"
-validate_install_prefix && acquire_run_lock && migrate_layout && preserve_legacy_config || exit 1
-install -d -m 0755 "$VM_INIT_PREFIX"
-STAGE=$(mktemp -d "$VM_INIT_PREFIX/.app-stage.XXXXXX")
-cp -a "$TMP/release/." "$STAGE/"
-install_app "$STAGE" vm-init.sh "${VM_INIT_VERSION#v}" || err 'Installation failed; the previous application was retained'
-STAGE=""
-link_legacy_app || exit 1
-log_ok "vm-init installed at $VM_INIT_PREFIX"
-if [[ "$VM_INIT_NO_SYMLINK" == 1 ]]; then
-  printf 'Run: sudo %q\n' "$VM_INIT_PREFIX/bin/vm-init"
-else
-  printf 'Run: sudo vm-init\n'
+detect_arch() {
+  local raw="${1:-$(uname -m)}"
+  case "$raw" in
+    x86_64|amd64) printf 'amd64\n' ;;
+    aarch64|arm64) printf 'arm64\n' ;;
+    *) err "Unsupported architecture: ${raw}" || return 1 ;;
+  esac
+}
+
+is_github_forge() {
+  local base host
+  base="$(normalize_forge_url "$1")" || return 1
+  host="${base#*://}"
+  host="${host%%/*}"
+  host="${host%%:*}"
+  [[ "$host" == "github.com" || "$host" == "api.github.com" ]]
+}
+
+forge_auth_header() {
+  local forge_url="$1"
+  local tok=""
+  if is_github_forge "$forge_url"; then
+    tok="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+    if [[ -n "$tok" ]]; then
+      [[ "$tok" != *$'\n'* && "$tok" != *$'\r'* && "$tok" != *'"'* && "$tok" != *"\\"* ]] ||
+        { err "Invalid characters in GitHub token" || return 1; }
+      printf 'Bearer %s\n' "$tok"
+    fi
+  else
+    tok="${FORGEJO_TOKEN:-}"
+    if [[ -n "$tok" ]]; then
+      [[ "$tok" != *$'\n'* && "$tok" != *$'\r'* && "$tok" != *'"'* && "$tok" != *"\\"* ]] ||
+        { err "Invalid characters in Forgejo token" || return 1; }
+      printf 'token %s\n' "$tok"
+    fi
+  fi
+}
+
+asset_download_url() {
+  local forge_url repo tag asset
+  forge_url="$(normalize_forge_url "$1")" || return 1
+  repo="$(validate_repo "$2")" || return 1
+  tag="$3"
+  asset="$4"
+  printf '%s/%s/releases/download/%s/%s\n' "$forge_url" "$repo" "$tag" "$asset"
+}
+
+release_api_latest_url() {
+  local forge_url repo
+  forge_url="$(normalize_forge_url "$1")" || return 1
+  repo="$(validate_repo "$2")" || return 1
+  if is_github_forge "$forge_url"; then
+    printf 'https://api.github.com/repos/%s/releases/latest\n' "$repo"
+  else
+    printf '%s/api/v1/repos/%s/releases/latest\n' "$forge_url" "$repo"
+  fi
+}
+
+release_api_tag_url() {
+  local forge_url repo tag
+  forge_url="$(normalize_forge_url "$1")" || return 1
+  repo="$(validate_repo "$2")" || return 1
+  tag="$3"
+  if is_github_forge "$forge_url"; then
+    printf 'https://api.github.com/repos/%s/releases/tags/%s\n' "$repo" "$tag"
+  else
+    printf '%s/api/v1/repos/%s/releases/tags/%s\n' "$forge_url" "$repo" "$tag"
+  fi
+}
+
+# ---------- Network & checksum helpers ----------
+install_curl() {
+  curl -fsSL \
+    --connect-timeout "${VM_INIT_CURL_CONNECT_TIMEOUT:-15}" \
+    --max-time "${VM_INIT_CURL_MAX_TIME:-300}" \
+    "$@"
+}
+
+install_curl_auth() {
+  local auth="$1"
+  shift
+  printf 'header = "Authorization: %s"\n' "$auth" | install_curl -K - "$@"
+}
+
+extract_json_tag_name() {
+  local json="$1"
+  printf '%s' "$json" | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n 1
+}
+
+resolve_latest_tag() {
+  local forge_url repo latest_page effective="" tag="" auth="" api_url="" api_body=""
+  forge_url="$(normalize_forge_url "$1")" || return 1
+  repo="$(validate_repo "$2")" || return 1
+  latest_page="${forge_url}/${repo}/releases/latest"
+
+  if effective="$(install_curl -I -o /dev/null -w '%{url_effective}' "$latest_page" 2>/dev/null)" \
+     && [[ "$effective" == */releases/tag/* ]]; then
+    tag="${effective##*/releases/tag/}"
+    tag="${tag%%[?#]*}"
+    tag="${tag%/}"
+  elif effective="$(install_curl -o /dev/null -w '%{url_effective}' "$latest_page" 2>/dev/null)" \
+       && [[ "$effective" == */releases/tag/* ]]; then
+    tag="${effective##*/releases/tag/}"
+    tag="${tag%%[?#]*}"
+    tag="${tag%/}"
+  fi
+
+  if [[ -z "$tag" ]]; then
+    auth="$(forge_auth_header "$forge_url")" || return 1
+    if [[ -n "$auth" ]]; then
+      api_url="$(release_api_latest_url "$forge_url" "$repo")" || return 1
+      api_body="$(install_curl_auth "$auth" -H "Accept: application/json" "$api_url")" ||
+        { err "Cannot resolve the latest release from ${api_url}" || return 1; }
+      tag="$(extract_json_tag_name "$api_body")"
+    fi
+  fi
+
+  [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+    { err "Cannot resolve a stable release tag (expected vX.Y.Z, got '${tag:-none}')" || return 1; }
+  printf '%s\n' "$tag"
+}
+
+parse_expected_checksum() {
+  local sha_file="$1"
+  local asset_name="$2"
+  local -a lines=()
+  local raw=""
+  while IFS= read -r raw || [[ -n "$raw" ]]; do
+    raw="${raw%$'\r'}"
+    if [[ -n "${raw//[[:space:]]/}" ]]; then
+      lines+=("$raw")
+    fi
+  done < "$sha_file"
+
+  if [[ "${#lines[@]}" -eq 0 ]]; then
+    err "Checksum file is empty" || return 1
+  fi
+
+  local matched="" line="" hash="" name="" base_name=""
+  for line in "${lines[@]}"; do
+    read -r hash name _ <<< "$line"
+    name="${name#\* }"
+    name="${name#\*}"
+    base_name="${name##*/}"
+    if [[ -n "$name" ]]; then
+      if [[ "$name" == "$asset_name" || "$base_name" == "$asset_name" ]]; then
+        matched="$hash"
+        break
+      fi
+    elif [[ "${#lines[@]}" -eq 1 ]]; then
+      matched="$hash"
+      break
+    fi
+  done
+
+  if [[ -z "$matched" ]]; then
+    err "Checksum file does not contain an entry for ${asset_name}" || return 1
+  fi
+  if [[ ! "$matched" =~ ^[a-fA-F0-9]{64}$ ]]; then
+    err "Invalid SHA-256 digest in checksum file" || return 1
+  fi
+  printf '%s' "$matched" | tr '[:upper:]' '[:lower:]'
+  printf '\n'
+}
+
+compute_sha256() {
+  local file="$1"
+  local out=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    out="$(sha256sum "$file")"
+  elif command -v shasum >/dev/null 2>&1; then
+    out="$(shasum -a 256 "$file")"
+  else
+    err "Missing sha256sum or shasum" || return 1
+  fi
+  printf '%s' "${out%% *}" | tr '[:upper:]' '[:lower:]'
+  printf '\n'
+}
+
+extract_api_asset_url() {
+  local json="$1"
+  local asset_name="$2"
+  local prefer_api_url="${3:-0}"
+  local flat field
+  flat="$(printf '%s' "$json" | tr '\n' ' ' | sed -E 's/\}[[:space:]]*,[[:space:]]*\{/}\n{/g')"
+  if [[ "$prefer_api_url" == "1" ]]; then
+    field="url"
+  else
+    field="browser_download_url"
+  fi
+  printf '%s\n' "$flat" | grep -F -e "\"name\":\"${asset_name}\"" -e "\"name\": \"${asset_name}\"" \
+    | sed -nE "s/.*\"${field}\"[[:space:]]*:[[:space:]]*\"([^\"]+)\".*/\1/p" \
+    | head -n 1
+}
+
+download_release_file() {
+  local forge_url="$1" repo="$2" tag="$3" asset_name="$4" dest="$5"
+  local direct_url="" auth="" api_url="" api_body="" fallback_url=""
+  direct_url="$(asset_download_url "$forge_url" "$repo" "$tag" "$asset_name")" || return 1
+
+  if install_curl "$direct_url" -o "$dest" 2>/dev/null; then
+    return 0
+  fi
+
+  auth="$(forge_auth_header "$forge_url")" || return 1
+  [[ -n "$auth" ]] || { err "Failed to download ${direct_url}" || return 1; }
+
+  if install_curl_auth "$auth" "$direct_url" -o "$dest" 2>/dev/null; then
+    return 0
+  fi
+
+  api_url="$(release_api_tag_url "$forge_url" "$repo" "$tag")" || return 1
+  api_body="$(install_curl_auth "$auth" -H "Accept: application/json" "$api_url")" ||
+    { err "Failed to query release metadata from ${api_url}" || return 1; }
+  if is_github_forge "$forge_url"; then
+    fallback_url="$(extract_api_asset_url "$api_body" "$asset_name" 1)"
+    [[ -n "$fallback_url" ]] || { err "Asset '${asset_name}' not found in ${tag}" || return 1; }
+    install_curl_auth "$auth" -H "Accept: application/octet-stream" "$fallback_url" -o "$dest" ||
+      { err "Failed to download ${asset_name} via GitHub API" || return 1; }
+  else
+    fallback_url="$(extract_api_asset_url "$api_body" "$asset_name" 0)"
+    [[ -n "$fallback_url" ]] || { err "Asset '${asset_name}' not found in ${tag}" || return 1; }
+    install_curl_auth "$auth" "$fallback_url" -o "$dest" ||
+      { err "Failed to download ${asset_name} via Forgejo API" || return 1; }
+  fi
+}
+
+download_and_verify_asset() {
+  local forge_url="$1" repo="$2" tag="$3" asset_name="$4" dest="$5"
+  local tmp_dir="" tmp_bin="" tmp_sha="" expected="" actual=""
+  tmp_dir="$(mktemp -d)"
+  tmp_bin="${tmp_dir}/${asset_name}"
+  tmp_sha="${tmp_dir}/${asset_name}.sha256"
+
+  if ! (
+    download_release_file "$forge_url" "$repo" "$tag" "$asset_name" "$tmp_bin" &&
+    download_release_file "$forge_url" "$repo" "$tag" "${asset_name}.sha256" "$tmp_sha" &&
+    expected="$(parse_expected_checksum "$tmp_sha" "$asset_name")" &&
+    actual="$(compute_sha256 "$tmp_bin")" &&
+    [[ "$actual" == "$expected" ]] &&
+    chmod 0755 "$tmp_bin" &&
+    mv -f "$tmp_bin" "$dest"
+  ); then
+    rm -rf "$tmp_dir"
+    err "Download or checksum verification failed for ${asset_name}" || return 1
+  fi
+  rm -rf "$tmp_dir"
+}
+
+# ---------- Managed installation helpers ----------
+write_managed_meta() {
+  local tmp_meta=""
+  tmp_meta="$(mktemp "${VM_INIT_PREFIX}/.vm-init-managed.XXXXXX")"
+  printf 'bin_dir=%s\nno_symlink=%s\nforge_url=%s\nrepo=%s\n' \
+    "$VM_INIT_BIN_DIR" \
+    "$VM_INIT_NO_SYMLINK" \
+    "$VM_INIT_FORGE_URL" \
+    "$VM_INIT_REPO" > "$tmp_meta"
+  chmod 0644 "$tmp_meta"
+  mv -f "$tmp_meta" "${VM_INIT_PREFIX}/.vm-init-managed"
+}
+
+validate_binary() {
+  local bin="$1" expected_version="$2" version_out=""
+  version_out="$(VM_INIT_UPDATE_CHECK=0 "$bin" --version)" ||
+    { err "Downloaded binary failed --version check" || return 1; }
+  [[ "$version_out" == "vm-init ${expected_version}" ]] ||
+    { err "Unexpected binary version '${version_out}' (expected 'vm-init ${expected_version}')" || return 1; }
+  VM_INIT_UPDATE_CHECK=0 "$bin" --help >/dev/null ||
+    { err "Downloaded binary failed --help check" || return 1; }
+}
+
+create_command_symlink() {
+  local target="${VM_INIT_PREFIX}/bin/vm-init"
+  local bin_root="${VM_INIT_PREFIX}/bin"
+  if [[ "$VM_INIT_NO_SYMLINK" == "1" ]]; then
+    return 0
+  fi
+  mkdir -p "$VM_INIT_BIN_DIR" || return 1
+  local real_bin_dir="" real_internal_bin=""
+  real_bin_dir="$(cd "$VM_INIT_BIN_DIR" && pwd -P)" || return 1
+  real_internal_bin="$(cd "$bin_root" && pwd -P)" || return 1
+  if [[ "$real_bin_dir" == "$real_internal_bin" ]]; then
+    return 0
+  fi
+  local link_path="${VM_INIT_BIN_DIR}/vm-init"
+  if [[ -e "$link_path" && ! -L "$link_path" ]]; then
+    err "Refusing to overwrite unmanaged file: ${link_path}" || return 1
+  fi
+  local tmp_link="${VM_INIT_BIN_DIR}/.vm-init.link.$$"
+  rm -f "$tmp_link"
+  ln -s "$target" "$tmp_link" || return 1
+  if ! mv -f "$tmp_link" "$link_path"; then
+    rm -f "$tmp_link"
+    return 1
+  fi
+}
+
+retire_v1_artifacts() {
+  local prefix="$1"
+  local entry=""
+  for entry in app .app-previous bin/yq; do
+    if [[ -e "${prefix}/${entry}" || -L "${prefix}/${entry}" ]]; then
+      rm -rf "${prefix:?}/${entry}"
+    fi
+  done
+}
+
+install_binary_atomically() {
+  local staged="$1" expected_version="$2"
+  local bin_root="${VM_INIT_PREFIX}/bin"
+  local target="${bin_root}/vm-init"
+  local pending="${VM_INIT_PREFIX}/.bin-pending"
+  local previous="${VM_INIT_PREFIX}/.bin-previous"
+
+  install -d -m 0755 "$VM_INIT_PREFIX" "$bin_root"
+  install -d -m 0700 "${VM_INIT_PREFIX}/state"
+
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"${VM_INIT_PREFIX}/state/run.lock"
+    flock -n 9 || { err "Another vm-init operation is running" || return 1; }
+  fi
+
+  if [[ -L "$pending" || ( -e "$pending" && ! -f "$pending" ) ]]; then
+    err "Refusing to modify unmanaged path: ${pending}" || return 1
+  fi
+  if [[ -L "$previous" || ( -e "$previous" && ! -f "$previous" ) ]]; then
+    err "Refusing to modify unmanaged path: ${previous}" || return 1
+  fi
+  if [[ -f "$pending" ]]; then
+    mv -f "$pending" "$target"
+    log_warn "Restored previous binary from an interrupted update."
+  fi
+
+  local had_previous=0
+  if [[ -f "$target" && ! -L "$target" ]]; then
+    local copy_tmp=""
+    copy_tmp="$(mktemp "${VM_INIT_PREFIX}/.bin-old.XXXXXX")"
+    cp -p "$target" "$copy_tmp"
+    mv -f "$copy_tmp" "$pending"
+    had_previous=1
+  fi
+
+  mv -f "$staged" "$target"
+
+  if ! validate_binary "$target" "$expected_version"; then
+    if (( had_previous )); then
+      mv -f "$pending" "$target"
+    else
+      rm -f "$target"
+    fi
+    err "Validation failed after swap; previous installation restored" || return 1
+  fi
+
+  if (( had_previous )); then
+    mv -f "$pending" "$previous"
+  fi
+
+  if ! create_command_symlink; then
+    if (( had_previous )) && [[ -f "$previous" ]]; then
+      cp -p "$previous" "$target"
+    elif (( ! had_previous )); then
+      rm -f "$target"
+    fi
+    err "Failed to create command symlink; previous installation restored" || return 1
+  fi
+
+  write_managed_meta
+  retire_v1_artifacts "$VM_INIT_PREFIX"
+}
+
+main() {
+  _install_detect_ui
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --forge-url)  require_option_value "$1" "${2-}"; VM_INIT_FORGE_URL="$2"; shift 2 ;;
+      --repo)       require_option_value "$1" "${2-}"; VM_INIT_REPO="$2"; shift 2 ;;
+      --version)    require_option_value "$1" "${2-}"; VM_INIT_VERSION="$2"; shift 2 ;;
+      --prefix)     require_option_value "$1" "${2-}"; VM_INIT_PREFIX="$2"; shift 2 ;;
+      --no-symlink) VM_INIT_NO_SYMLINK=1; shift ;;
+      --help|-h)    usage; exit 0 ;;
+      *)            log_fail "Unknown option: ${_C_BOLD}$1${_C_RESET}"
+                    echo "" >&2
+                    usage >&2
+                    exit 1 ;;
+    esac
+  done
+
+  VM_INIT_FORGE_URL="$(normalize_forge_url "$VM_INIT_FORGE_URL")" || exit 1
+  VM_INIT_REPO="$(validate_repo "$VM_INIT_REPO")" || exit 1
+  VM_INIT_PREFIX="$(validate_prefix "$VM_INIT_PREFIX")" || exit 1
+  validate_timeout "$VM_INIT_CURL_CONNECT_TIMEOUT" || exit 1
+  validate_timeout "$VM_INIT_CURL_MAX_TIME" || exit 1
+  if [[ "$VM_INIT_NO_SYMLINK" != "0" && "$VM_INIT_NO_SYMLINK" != "1" ]]; then
+    err "VM_INIT_NO_SYMLINK must be 0 or 1" || exit 1
+  fi
+
+  if [[ "$EUID" -ne 0 ]]; then
+    err "This installer must run as root (use: curl ... | sudo bash)" || exit 1
+  fi
+
+  if [[ ! -f /etc/os-release ]] || ! grep -qi ubuntu /etc/os-release; then
+    err "This installer supports Ubuntu" || exit 1
+  fi
+
+  if ! command -v curl >/dev/null 2>&1; then
+    err "Missing required tool: curl" || exit 1
+  fi
+  if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+    err "Missing required tool: sha256sum" || exit 1
+  fi
+
+  local arch="" asset_name=""
+  arch="$(detect_arch)" || exit 1
+  asset_name="vm-init-linux-${arch}"
+
+  echo ""
+  echo "${_C_BOLD}${_C_CYAN}vm-init installer${_C_RESET}"
+  printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Forge:"   "${VM_INIT_FORGE_URL}"
+  printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Repo:"    "${VM_INIT_REPO}"
+  printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Version:" "${VM_INIT_VERSION}"
+  printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Arch:"    "${arch}"
+  printf "  ${_C_DIM}%-10s${_C_RESET} ${_C_BOLD}%s${_C_RESET}\n" "Prefix:"  "${VM_INIT_PREFIX}"
+  echo ""
+
+  if [[ "$VM_INIT_VERSION" == "latest" ]]; then
+    log_step "Resolving latest stable release"
+    VM_INIT_VERSION="$(resolve_latest_tag "$VM_INIT_FORGE_URL" "$VM_INIT_REPO")" || exit 1
+  fi
+  [[ "$VM_INIT_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+    { err "Expected a stable tag such as v2.0.0" || exit 1; }
+
+  local expected_version="${VM_INIT_VERSION#v}"
+  local tmp_dir=""
+  tmp_dir="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp_dir'" EXIT
+  local staged="${tmp_dir}/${asset_name}"
+
+  log_step "Downloading and verifying ${asset_name} (${VM_INIT_VERSION})"
+  download_and_verify_asset "$VM_INIT_FORGE_URL" "$VM_INIT_REPO" "$VM_INIT_VERSION" "$asset_name" "$staged" || exit 1
+  log_ok "Checksum matches"
+
+  log_step "Validating binary"
+  validate_binary "$staged" "$expected_version" || exit 1
+  log_ok "Validated vm-init ${expected_version}"
+
+  log_step "Installing to ${VM_INIT_PREFIX}"
+  install_binary_atomically "$staged" "$expected_version" || exit 1
+  log_ok "vm-init installed at ${VM_INIT_PREFIX}/bin/vm-init"
+
+  if [[ "$VM_INIT_NO_SYMLINK" == "1" ]]; then
+    printf 'Run: sudo %q\n' "${VM_INIT_PREFIX}/bin/vm-init"
+  else
+    printf 'Run: sudo vm-init\n'
+  fi
+  printf 'The first run opens the guided configuration TUI and applies your selection.\n'
+}
+
+if [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then
+  main "$@"
 fi
-printf 'The first run prepares configuration tools, guides configuration, and applies it.\n'

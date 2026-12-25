@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  lint:
+    name: Lint (fmt, clippy, shellcheck)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Rust toolchain and linters
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --component rustfmt,clippy
+            echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+            export PATH="${HOME}/.cargo/bin:${PATH}"
+          else
+            rustup component add rustfmt clippy
+          fi
+          command -v shellcheck >/dev/null 2>&1 || {
+            apt-get update -qq
+            apt-get install -y -qq shellcheck
+          }
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Installer syntax and shellcheck
+        run: |
+          bash -n scripts/install.sh
+          shellcheck scripts/install.sh
+
+  yamllint:
+    name: Lint YAML
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure yamllint
+        run: |
+          set -euo pipefail
+          if ! command -v yamllint >/dev/null 2>&1; then
+            apt-get update -qq
+            apt-get install -y -qq yamllint
+          fi
+
+      - name: Run yamllint
+        run: |
+          yamllint -d '{extends: relaxed, rules: {line-length: disable}}' \
+            vm-init.yml .github/workflows/ .forgejo/workflows/
+
+  test:
+    name: Rust tests
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Rust toolchain
+        run: |
+          set -euo pipefail
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+            echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+          fi
+
+      - name: Run cargo test
+        run: cargo test --locked
+
+  build-musl:
+    name: Build static musl binaries
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure build prerequisites (Rust, musl targets, zig, cargo-zigbuild)
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+            echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+            export PATH="${HOME}/.cargo/bin:${PATH}"
+          fi
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          if ! command -v file >/dev/null 2>&1 || ! command -v xz >/dev/null 2>&1; then
+            apt-get update -qq
+            apt-get install -y -qq file xz-utils
+          fi
+          if ! command -v zig >/dev/null 2>&1; then
+            zig_ver="0.14.1"
+            zig_arch="$(uname -m)"
+            case "$zig_arch" in
+              x86_64) zig_pkg="zig-x86_64-linux-${zig_ver}" ;;
+              aarch64|arm64) zig_pkg="zig-aarch64-linux-${zig_ver}" ;;
+              *) echo "Unsupported runner arch: $zig_arch" >&2; exit 1 ;;
+            esac
+            curl -fsSL "https://ziglang.org/download/${zig_ver}/${zig_pkg}.tar.xz" -o /tmp/zig.tar.xz
+            mkdir -p "${HOME}/.local/opt"
+            tar -xJf /tmp/zig.tar.xz -C "${HOME}/.local/opt"
+            rm -f /tmp/zig.tar.xz
+            echo "${HOME}/.local/opt/${zig_pkg}" >> "${GITHUB_PATH}"
+            export PATH="${HOME}/.local/opt/${zig_pkg}:${PATH}"
+          fi
+          if ! command -v cargo-zigbuild >/dev/null 2>&1; then
+            cargo install --locked cargo-zigbuild
+          fi
+
+      - name: Compile and verify static Linux binaries
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cargo zigbuild --release --locked --target x86_64-unknown-linux-musl
+          cargo zigbuild --release --locked --target aarch64-unknown-linux-musl
+          cp target/x86_64-unknown-linux-musl/release/vm-init dist/vm-init-linux-amd64
+          cp target/aarch64-unknown-linux-musl/release/vm-init dist/vm-init-linux-arm64
+          chmod 0755 dist/vm-init-linux-amd64 dist/vm-init-linux-arm64
+          file dist/vm-init-linux-amd64 dist/vm-init-linux-arm64
+          file dist/vm-init-linux-amd64 | grep -q 'statically linked'
+          file dist/vm-init-linux-arm64 | grep -q 'statically linked'
+          (cd dist && sha256sum vm-init-linux-amd64 > vm-init-linux-amd64.sha256)
+          (cd dist && sha256sum vm-init-linux-arm64 > vm-init-linux-arm64.sha256)

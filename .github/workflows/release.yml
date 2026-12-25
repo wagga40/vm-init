@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to release (must match VERSION, e.g. vX.Y.Z)'
+        description: 'Tag to release (must match VERSION and Cargo.toml, e.g. vX.Y.Z)'
         required: true
 
 permissions:
@@ -26,7 +26,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           ref: ${{ github.event.inputs.tag && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
@@ -42,46 +42,51 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Verify VERSION matches tag
+      - name: Verify VERSION and Cargo.toml match tag
         run: |
           set -euo pipefail
-          version_in_file=$(tr -d '[:space:]' < VERSION)
           expected="${{ steps.tag.outputs.version }}"
+          version_in_file=$(tr -d '[:space:]' < VERSION)
+          cargo_version=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
           if [[ "$version_in_file" != "$expected" ]]; then
             echo "::error::VERSION file says '${version_in_file}' but tag is '${{ steps.tag.outputs.tag }}' (expected '$expected')"
             exit 1
           fi
+          if [[ "$cargo_version" != "$expected" ]]; then
+            echo "::error::Cargo.toml version says '${cargo_version}' but tag is '${{ steps.tag.outputs.tag }}' (expected '$expected')"
+            exit 1
+          fi
 
-      - name: Install Task
-        run: |
-          curl -fsSL https://taskfile.dev/install.sh | sudo sh -s -- -b /usr/local/bin
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
 
-      - name: Build tarball
-        run: task package
+      - uses: Swatinem/rust-cache@v2
 
-      - name: Build single-file bundle
-        run: task build-single
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
 
-      - name: Verify release artifacts
-        run: |
-          task verify
-          task verify-single
+      - name: Install cargo-zigbuild
+        run: cargo install --locked cargo-zigbuild
 
-      - name: Prepare release assets (unversioned filenames)
+      - name: Build static release binaries
         run: |
           set -euo pipefail
-          version="${{ steps.tag.outputs.version }}"
-          cd dist
-          cp "vm-init-${version}"        "vm-init"
-          cp "vm-init-${version}.tar.gz" "vm-init.tar.gz"
-          sha256sum vm-init        > vm-init.sha256
-          sha256sum vm-init.tar.gz > vm-init.tar.gz.sha256
-
-      - name: Summarize artifacts
-        run: |
+          mkdir -p dist
+          cargo zigbuild --release --locked --target x86_64-unknown-linux-musl
+          cargo zigbuild --release --locked --target aarch64-unknown-linux-musl
+          cp target/x86_64-unknown-linux-musl/release/vm-init dist/vm-init-linux-amd64
+          cp target/aarch64-unknown-linux-musl/release/vm-init dist/vm-init-linux-arm64
+          chmod 0755 dist/vm-init-linux-amd64 dist/vm-init-linux-arm64
+          file dist/vm-init-linux-amd64 dist/vm-init-linux-arm64
+          file dist/vm-init-linux-amd64 | grep -q 'statically linked'
+          file dist/vm-init-linux-arm64 | grep -q 'statically linked'
+          (cd dist && sha256sum vm-init-linux-amd64 > vm-init-linux-amd64.sha256)
+          (cd dist && sha256sum vm-init-linux-arm64 > vm-init-linux-arm64.sha256)
           ls -la dist/
-          cat dist/vm-init.tar.gz.sha256
-          cat dist/vm-init.sha256
+          cat dist/vm-init-linux-amd64.sha256
+          cat dist/vm-init-linux-arm64.sha256
 
       - name: Create GitHub release
         env:
@@ -89,16 +94,20 @@ jobs:
         run: |
           set -euo pipefail
           tag="${{ steps.tag.outputs.tag }}"
-          tarball="dist/vm-init.tar.gz"
-          tarball_sha="${tarball}.sha256"
-          bundle="dist/vm-init"
-          bundle_sha="${bundle}.sha256"
+          assets=(
+            dist/vm-init-linux-amd64
+            dist/vm-init-linux-amd64.sha256
+            dist/vm-init-linux-arm64
+            dist/vm-init-linux-arm64.sha256
+          )
 
           notes_file=$(mktemp)
           {
             echo "## vm-init ${tag}"
             echo ""
-            echo "### Install"
+            echo "Single static Rust binary with zero runtime prerequisites and an integrated terminal UI."
+            echo ""
+            echo "### Install from GitHub"
             echo ""
             echo '```bash'
             echo "curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/scripts/install.sh | sudo bash"
@@ -106,19 +115,20 @@ jobs:
             echo "sudo vm-init status"
             echo '```'
             echo ""
-            echo "The installer verifies the release tarball. The first vm-init run prepares tools, guides configuration, and applies it."
-            echo "Standalone bundles also include offline recovery: sudo vm-init repair dns."
-            echo "See README.md for checksum-verified single-file installation, account selection, and automation."
+            echo "### Install from Forgejo"
+            echo ""
+            echo '```bash'
+            echo "curl -fsSL https://git.example.com/${GITHUB_REPOSITORY}/raw/branch/main/scripts/install.sh | \\"
+            echo "  sudo bash -s -- --forge-url https://git.example.com --repo ${GITHUB_REPOSITORY}"
+            echo '```'
             echo ""
             echo "### Checksums"
             echo ""
             echo '```'
-            cat "$tarball_sha"
-            cat "$bundle_sha"
+            cat dist/vm-init-linux-amd64.sha256
+            cat dist/vm-init-linux-arm64.sha256
             echo '```'
           } > "$notes_file"
-
-          assets=("$tarball" "$tarball_sha" "$bundle" "$bundle_sha")
 
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${assets[@]}" --clobber

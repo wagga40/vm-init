@@ -2,11 +2,11 @@ version: "3"
 
 vars:
   DIST_DIR: dist
-  PACKAGE_NAME: vm-init
+  BINARY_NAME: vm-init
   VERSION:
     sh: |
       if [ -f VERSION ]; then
-        cat VERSION | tr -d '[:space:]'
+        tr -d '[:space:]' < VERSION
       elif command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         echo "0.0.0-dev.g$(git rev-parse --short HEAD)"
       else
@@ -24,88 +24,66 @@ tasks:
     cmds:
       - echo "{{.VERSION}}"
 
-  package:
-    desc: Package vm-init into a versioned tarball with sha256 checksum
+  lint:
+    desc: Run Rust formatting, clippy, and installer shell checks
+    cmds:
+      - cargo fmt --check
+      - cargo clippy --all-targets -- -D warnings
+      - bash -n scripts/install.sh
+      - |
+        if command -v shellcheck >/dev/null 2>&1; then
+          shellcheck scripts/install.sh
+        else
+          echo "shellcheck not installed; skipping"
+        fi
+
+  test:
+    desc: Run the Rust test suite
+    cmds:
+      - cargo test --locked
+
+  build:
+    desc: Build the release binary for the host target
+    cmds:
+      - cargo build --release --locked
+
+  build-musl:
+    desc: Build static Linux amd64 and arm64 binaries with cargo-zigbuild and sha256 sidecars
     cmds:
       - |
         set -euo pipefail
-        stage="{{.DIST_DIR}}/{{.PACKAGE_NAME}}-{{.VERSION}}"
-        tarball="{{.DIST_DIR}}/{{.PACKAGE_NAME}}-{{.VERSION}}.tar.gz"
-
-        rm -rf "$stage" "$tarball" "$tarball.sha256"
-        mkdir -p "$stage"
-
-        cp vm-init.sh vm-init.yml VERSION "$stage/"
-        cp -r modules "$stage/"
-        cp -r scripts "$stage/"
-        mkdir -p "$stage/docs"
-        cp docs/configuration.md docs/operations.md docs/development.md "$stage/docs/"
-        [ -d examples ] && cp -r examples "$stage/" || true
-        [ -f README.md ] && cp README.md "$stage/" || true
-        [ -f LICENSE ]   && cp LICENSE   "$stage/" || true
-
-        export COPYFILE_DISABLE=1
-        tar czf "$tarball" --no-xattrs -C "{{.DIST_DIR}}" "$(basename "$stage")"
-        rm -rf "$stage"
-
-        # Emit portable sha256 (works with both GNU sha256sum and BSD shasum)
+        mkdir -p "{{.DIST_DIR}}"
+        cargo zigbuild --release --locked --target x86_64-unknown-linux-musl
+        cargo zigbuild --release --locked --target aarch64-unknown-linux-musl
+        cp target/x86_64-unknown-linux-musl/release/{{.BINARY_NAME}} "{{.DIST_DIR}}/{{.BINARY_NAME}}-linux-amd64"
+        cp target/aarch64-unknown-linux-musl/release/{{.BINARY_NAME}} "{{.DIST_DIR}}/{{.BINARY_NAME}}-linux-arm64"
+        cd "{{.DIST_DIR}}"
         if command -v sha256sum >/dev/null 2>&1; then
-          (cd "{{.DIST_DIR}}" && sha256sum "$(basename "$tarball")") > "$tarball.sha256"
+          sha256sum {{.BINARY_NAME}}-linux-amd64 > {{.BINARY_NAME}}-linux-amd64.sha256
+          sha256sum {{.BINARY_NAME}}-linux-arm64 > {{.BINARY_NAME}}-linux-arm64.sha256
         else
-          (cd "{{.DIST_DIR}}" && shasum -a 256 "$(basename "$tarball")") > "$tarball.sha256"
+          shasum -a 256 {{.BINARY_NAME}}-linux-amd64 > {{.BINARY_NAME}}-linux-amd64.sha256
+          shasum -a 256 {{.BINARY_NAME}}-linux-arm64 > {{.BINARY_NAME}}-linux-arm64.sha256
         fi
-
-        echo ""
-        echo "Packaged: $tarball"
-        echo "Checksum: $(cat "$tarball.sha256")"
-        echo ""
-        echo "To deploy on a target machine:"
-        echo "  tar xzf $(basename "$tarball")"
-        echo "  cd {{.PACKAGE_NAME}}-{{.VERSION}} && sudo ./vm-init.sh"
+        ls -la {{.BINARY_NAME}}-linux-*
 
   verify:
-    desc: Verify the latest packaged tarball against its sha256 file
+    desc: Verify built static Linux binaries against their sha256 sidecars
     cmds:
       - |
         set -euo pipefail
-        tarball="{{.DIST_DIR}}/{{.PACKAGE_NAME}}-{{.VERSION}}.tar.gz"
-        [ -f "$tarball" ] || { echo "No tarball at $tarball (run 'task package' first)"; exit 1; }
-        [ -f "$tarball.sha256" ] || { echo "No checksum at $tarball.sha256"; exit 1; }
         cd "{{.DIST_DIR}}"
-        if command -v sha256sum >/dev/null 2>&1; then
-          sha256sum -c "$(basename "$tarball").sha256"
-        else
-          shasum -a 256 -c "$(basename "$tarball").sha256"
-        fi
-
-  build-single:
-    desc: Build the single-file bundle (dist/vm-init-<version>)
-    cmds:
-      - |
-        set -euo pipefail
-        bundle="{{.DIST_DIR}}/{{.PACKAGE_NAME}}-{{.VERSION}}"
-        rm -f "$bundle" "$bundle.sha256"
-        mkdir -p "{{.DIST_DIR}}"
-        scripts/build-single.sh "{{.DIST_DIR}}"
-
-  verify-single:
-    desc: Verify the latest single-file bundle against its sha256 file
-    cmds:
-      - |
-        set -euo pipefail
-        bundle="{{.DIST_DIR}}/{{.PACKAGE_NAME}}-{{.VERSION}}"
-        [ -f "$bundle" ] || { echo "No bundle at $bundle (run 'task build-single' first)"; exit 1; }
-        [ -f "$bundle.sha256" ] || { echo "No checksum at $bundle.sha256"; exit 1; }
-        cd "{{.DIST_DIR}}"
-        if command -v sha256sum >/dev/null 2>&1; then
-          sha256sum -c "$(basename "$bundle").sha256"
-        else
-          shasum -a 256 -c "$(basename "$bundle").sha256"
-        fi
-        bash -n "$(basename "$bundle")"
-        echo "Syntax OK"
+        for asset in {{.BINARY_NAME}}-linux-amd64 {{.BINARY_NAME}}-linux-arm64; do
+          [ -f "$asset" ] || { echo "Missing $asset (run 'task build-musl' first)"; exit 1; }
+          [ -f "$asset.sha256" ] || { echo "Missing $asset.sha256"; exit 1; }
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c "$asset.sha256"
+          else
+            shasum -a 256 -c "$asset.sha256"
+          fi
+        done
 
   clean:
-    desc: Remove build artifacts
+    desc: Remove build artifacts in dist/
     cmds:
       - rm -rf {{.DIST_DIR}}
