@@ -84,7 +84,7 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
           cargo test --locked
-          bash -n scripts/install.sh
+          bash -n scripts/install.sh scripts/build-legacy-bridge.sh
 
       - name: Build static Linux binaries
         run: |
@@ -100,6 +100,7 @@ jobs:
           file dist/vm-init-linux-arm64 | grep -q 'statically linked'
           (cd dist && sha256sum vm-init-linux-amd64 > vm-init-linux-amd64.sha256)
           (cd dist && sha256sum vm-init-linux-arm64 > vm-init-linux-arm64.sha256)
+          bash scripts/build-legacy-bridge.sh --version "${{ steps.tag.outputs.version }}" --output-dir dist
 
       - name: Publish Forgejo release and upload assets
         env:
@@ -141,6 +142,7 @@ jobs:
               echo '```'
               cat dist/vm-init-linux-amd64.sha256
               cat dist/vm-init-linux-arm64.sha256
+              cat dist/vm-init.tar.gz.sha256
               echo '```'
             }
           )
@@ -171,7 +173,9 @@ jobs:
             dist/vm-init-linux-amd64 \
             dist/vm-init-linux-amd64.sha256 \
             dist/vm-init-linux-arm64 \
-            dist/vm-init-linux-arm64.sha256; do
+            dist/vm-init-linux-arm64.sha256 \
+            dist/vm-init.tar.gz \
+            dist/vm-init.tar.gz.sha256; do
             asset_name=$(basename "$asset_path")
             old_id=$(printf '%s' "$existing_assets" | jq -r --arg n "$asset_name" '.[] | select(.name == $n) | .id' | head -n 1)
             if [[ -n "$old_id" && "$old_id" != "null" ]]; then

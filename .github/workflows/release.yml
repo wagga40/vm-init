@@ -84,9 +84,11 @@ jobs:
           file dist/vm-init-linux-arm64 | grep -q 'statically linked'
           (cd dist && sha256sum vm-init-linux-amd64 > vm-init-linux-amd64.sha256)
           (cd dist && sha256sum vm-init-linux-arm64 > vm-init-linux-arm64.sha256)
+          bash scripts/build-legacy-bridge.sh --version "${{ steps.tag.outputs.version }}" --output-dir dist
           ls -la dist/
           cat dist/vm-init-linux-amd64.sha256
           cat dist/vm-init-linux-arm64.sha256
+          cat dist/vm-init.tar.gz.sha256
 
       - name: Create GitHub release
         env:
@@ -99,6 +101,8 @@ jobs:
             dist/vm-init-linux-amd64.sha256
             dist/vm-init-linux-arm64
             dist/vm-init-linux-arm64.sha256
+            dist/vm-init.tar.gz
+            dist/vm-init.tar.gz.sha256
           )
 
           notes_file=$(mktemp)
@@ -120,6 +124,7 @@ jobs:
             echo '```'
             cat dist/vm-init-linux-amd64.sha256
             cat dist/vm-init-linux-arm64.sha256
+            cat dist/vm-init.tar.gz.sha256
             echo '```'
           } > "$notes_file"
 

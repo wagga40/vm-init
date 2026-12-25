@@ -44,10 +44,17 @@ jobs:
             exit 1
           }
 
-      - name: Installer syntax and shellcheck
+      - name: Installer and bridge syntax and shellcheck
         run: |
-          bash -n scripts/install.sh
-          shellcheck scripts/install.sh
+          set -euo pipefail
+          bash -n scripts/install.sh scripts/build-legacy-bridge.sh
+          shellcheck scripts/install.sh scripts/build-legacy-bridge.sh
+          tmp_bridge=$(mktemp -d)
+          trap 'rm -rf "$tmp_bridge"' EXIT
+          bash scripts/build-legacy-bridge.sh --output-dir "$tmp_bridge/dist"
+          mkdir -p "$tmp_bridge/out"
+          tar xzf "$tmp_bridge/dist/vm-init.tar.gz" -C "$tmp_bridge/out" --strip-components=1
+          shellcheck "$tmp_bridge/out/vm-init.sh" "$tmp_bridge/out/scripts/install.sh" "$tmp_bridge"/out/modules/*.sh
 
   yamllint:
     name: Lint YAML

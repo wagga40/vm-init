@@ -29,10 +29,10 @@ tasks:
     cmds:
       - cargo fmt --check
       - cargo clippy --all-targets -- -D warnings
-      - bash -n scripts/install.sh
+      - bash -n scripts/install.sh scripts/build-legacy-bridge.sh
       - |
         if command -v shellcheck >/dev/null 2>&1; then
-          shellcheck scripts/install.sh
+          shellcheck scripts/install.sh scripts/build-legacy-bridge.sh
         else
           echo "shellcheck not installed; skipping"
         fi

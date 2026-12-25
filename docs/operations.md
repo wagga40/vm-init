@@ -99,11 +99,15 @@ copy the checkout together with `vendor/` and `.cargo/config.toml`.
 
 ### Upgrading from v1.x
 
-Running `scripts/install.sh` or `vm-init update` upgrades v1.x installations in place:
+Running `sudo vm-init --update` on an existing v1.x installation (or running
+`scripts/install.sh`) upgrades in place:
+- Releases include a small `vm-init.tar.gz` compatibility bridge so v1.11–v1.12
+  installations switch directly to the v2 static binary in one command, and v1.6–v1.10
+  installations finish switching automatically on the next `sudo vm-init` run.
 - Preserves `/opt/vm-init/{config,state,logs}` and converts two-line `.vm-init-managed`
   metadata to the v2 `key=value` format.
-- Retires legacy `<prefix>/app/`, `<prefix>/.app-previous`, and `<prefix>/bin/yq`
-  after the new binary validates.
+- Retires legacy `<prefix>/app/`, `<prefix>/.app-previous`, `<prefix>/bin/yq`, and
+  legacy flat v1 scripts after the new binary validates.
 - Migrates legacy `/etc/vm-init`, `/var/lib/vm-init`, and `vm-init-*.log` paths with
   compatibility symlinks on mutating runs unless a conflict or pending firewall
   confirmation exists.

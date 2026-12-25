@@ -783,13 +783,33 @@ create_command_symlink() {
 }
 
 retire_v1_artifacts() {
-  local prefix="$1"
+  local prefix="${1%/}"
   local entry=""
-  for entry in app .app-previous bin/yq; do
+  for entry in app .app-previous bin/yq vm-init.sh modules scripts VERSION README.md LICENSE docs; do
     if [[ -e "${prefix}/${entry}" || -L "${prefix}/${entry}" ]]; then
       rm -rf "${prefix:?}/${entry}"
     fi
   done
+
+  if [[ -n "${VM_INIT_BIN_DIR:-}" ]]; then
+    local recover_link="${VM_INIT_BIN_DIR}/vm-init-recover-dns"
+    if [[ -L "$recover_link" ]]; then
+      local recover_target=""
+      recover_target="$(readlink "$recover_link" 2>/dev/null || true)"
+      if [[ "$recover_target" == "${prefix}/"* ]]; then
+        rm -f "$recover_link"
+      fi
+    fi
+  fi
+}
+
+require_root_and_ubuntu() {
+  if [[ "$EUID" -ne 0 ]]; then
+    err "This installer must run as root (use: curl ... | sudo bash)" || return 1
+  fi
+  if [[ ! -f /etc/os-release ]] || ! grep -qi ubuntu /etc/os-release; then
+    err "This installer supports Ubuntu" || return 1
+  fi
 }
 
 install_binary_atomically() {
@@ -803,8 +823,22 @@ install_binary_atomically() {
   install -d -m 0700 "${VM_INIT_PREFIX}/state"
 
   if command -v flock >/dev/null 2>&1; then
-    exec 9>"${VM_INIT_PREFIX}/state/run.lock"
-    flock -n 9 || { err "Another vm-init operation is running" || return 1; }
+    local lock_file="${VM_INIT_PREFIX}/state/run.lock"
+    local inherited_lock=0
+    if [[ "${VM_INIT_LOCK_FD:-}" =~ ^[0-9]+$ ]] && (( VM_INIT_LOCK_FD >= 3 )); then
+      if [[ -e "/proc/self/fd/${VM_INIT_LOCK_FD}" ]]; then
+        if [[ "/proc/self/fd/${VM_INIT_LOCK_FD}" -ef "$lock_file" ]] \
+           && flock -n "$VM_INIT_LOCK_FD" 2>/dev/null; then
+          inherited_lock=1
+        fi
+      elif flock -n "$VM_INIT_LOCK_FD" 2>/dev/null; then
+        inherited_lock=1
+      fi
+    fi
+    if (( ! inherited_lock )); then
+      exec 9>"$lock_file"
+      flock -n 9 || { err "Another vm-init operation is running" || return 1; }
+    fi
   fi
 
   if [[ -L "$pending" || ( -e "$pending" && ! -f "$pending" ) ]]; then
@@ -925,13 +959,7 @@ main() {
     err "VM_INIT_NO_SYMLINK must be 0 or 1" || exit 1
   fi
 
-  if [[ "$EUID" -ne 0 ]]; then
-    err "This installer must run as root (use: curl ... | sudo bash)" || exit 1
-  fi
-
-  if [[ ! -f /etc/os-release ]] || ! grep -qi ubuntu /etc/os-release; then
-    err "This installer supports Ubuntu" || exit 1
-  fi
+  require_root_and_ubuntu || exit 1
 
   local tmp_dir=""
   tmp_dir="$(mktemp -d)"
