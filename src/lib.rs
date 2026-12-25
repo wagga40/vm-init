@@ -2,6 +2,7 @@ pub mod cli;
 pub mod config;
 pub mod events;
 pub mod forge;
+pub mod inventory;
 pub mod layout;
 pub mod modules;
 pub mod orchestrator;

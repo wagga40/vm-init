@@ -1040,6 +1040,12 @@ fn observe_spec(
     })
 }
 
+pub fn shell_account_key(name: &str, uid: u32, home: &Path) -> String {
+    // Exact baseline key parity: sha256("name:uid:home") with NO trailing newline.
+    let identity = format!("{name}:{uid}:{}", home.display());
+    format!("shell.account.{}", sha256_hex(identity.as_bytes()))
+}
+
 fn inspect_shell_account(
     ctx: &mut ModuleCtx<'_>,
     account: &TargetAccount,
@@ -1061,9 +1067,14 @@ fn inspect_shell_account(
         String::new()
     };
 
-    // Exact baseline key parity: sha256("name:uid:home") with NO trailing newline.
-    let identity = format!("{}:{}:{}", passwd.name, passwd.uid, passwd.home);
-    let key = format!("shell.account.{}", sha256_hex(identity.as_bytes()));
+    let uid = passwd
+        .uid
+        .parse::<u32>()
+        .map_err(|_| ModuleError::CommandFailed {
+            command: format!("getent passwd {}", account.name),
+            message: format!("invalid uid in passwd entry: {}", passwd.uid),
+        })?;
+    let key = shell_account_key(&passwd.name, uid, &home_dir);
 
     let desired_spec = ShellSpec {
         content: sha256_hex(rendered.as_bytes()),

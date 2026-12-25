@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::PermissionsExt;
@@ -81,8 +81,62 @@ impl StateStore {
         found.filter(|v| !v.is_empty()).map(ToOwned::to_owned)
     }
 
+    pub fn entries_with_prefix(&self, prefix: &str) -> Vec<(String, String)> {
+        let Ok(content) = fs::read_to_string(&self.path) else {
+            return Vec::new();
+        };
+        let mut entries = BTreeMap::new();
+        for line in content.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            if key.starts_with(prefix) {
+                if value.is_empty() {
+                    entries.remove(key);
+                } else {
+                    entries.insert(key.to_string(), value.to_string());
+                }
+            }
+        }
+        entries.into_iter().collect()
+    }
+
     pub fn set(&self, key: &str, value: &str) -> Result<(), StateError> {
         self.set_many(&[(key, value)])
+    }
+
+    pub fn remove(&self, key: &str) -> Result<(), StateError> {
+        validate_key(key)?;
+        let existing = match fs::read_to_string(&self.path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(source) => {
+                return Err(StateError::Io {
+                    path: self.path.clone(),
+                    source,
+                });
+            }
+        };
+
+        let mut output = String::new();
+        let mut removed = false;
+        for line in existing.lines() {
+            let key_part = line.split('=').next().unwrap_or("");
+            if key_part == key {
+                removed = true;
+            } else {
+                output.push_str(line);
+                output.push('\n');
+            }
+        }
+        if !removed {
+            return Ok(());
+        }
+
+        write_atomic_file(&self.path, output.as_bytes(), 0o600).map_err(|source| StateError::Io {
+            path: self.path.clone(),
+            source,
+        })
     }
 
     pub fn set_many(&self, pairs: &[(&str, &str)]) -> Result<(), StateError> {
@@ -251,7 +305,7 @@ impl StateStore {
     }
 }
 
-fn validate_entry(key: &str, value: &str) -> Result<(), StateError> {
+fn validate_key(key: &str) -> Result<(), StateError> {
     if key.is_empty()
         || key
             .chars()
@@ -259,6 +313,11 @@ fn validate_entry(key: &str, value: &str) -> Result<(), StateError> {
     {
         return Err(StateError::InvalidEntry(format!("invalid key '{key}'")));
     }
+    Ok(())
+}
+
+fn validate_entry(key: &str, value: &str) -> Result<(), StateError> {
+    validate_key(key)?;
     if value.contains('\n') || value.contains('\r') || value.contains('\0') {
         return Err(StateError::InvalidEntry(format!(
             "value for '{key}' contains forbidden control characters"
