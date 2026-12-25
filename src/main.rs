@@ -49,6 +49,18 @@ fn main() -> ExitCode {
             println!("vm-init {VERSION}");
             ExitCode::SUCCESS
         }
+        Action::InternalWriteUserFile(dest) => {
+            match vm_init::runtime::user_exec::internal_write_user_file(
+                &dest,
+                std::io::stdin().lock(),
+            ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         other => {
             eprintln!("Action not yet implemented: {other:?}");
             ExitCode::from(1)
