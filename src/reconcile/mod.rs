@@ -1,3 +1,4 @@
+pub mod diff;
 pub mod file;
 pub mod report;
 pub mod repository;
@@ -17,6 +18,7 @@ use crate::events::{AppEvent, LogLevel};
 use crate::layout::write_atomic_file;
 use crate::reconcile::report::{ModuleConfigSummary, ModuleReportInput, StatusMessage};
 
+pub use diff::{DiffHunk, DiffLine, DriftDetails, DriftField, DriftFileDiff};
 pub use report::{build_status_json, has_failure, has_failure_for_mode, ReportRow, StatusJson};
 
 #[derive(Debug, Error)]

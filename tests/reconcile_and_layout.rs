@@ -15,6 +15,11 @@ use vm_init::layout::{
     migrate_legacy_layout, select_config, validate_prefix, ConfigOrigin, Layout, LayoutError,
     ManagedMeta,
 };
+use vm_init::reconcile::diff::{
+    compute_unified_hunks, diff_file_content, format_drift_summary_lines, observe_path_for_diff,
+    short_sha256, DiffLine, DriftDetails, DriftField, FileObservation, DEFAULT_DIFF_CONTEXT,
+    MAX_DIFF_BYTES, MAX_DIFF_LINES,
+};
 use vm_init::reconcile::file::{
     file_value, reconcile_system_file, reconcile_system_file_with_hook, FileReconcileRequest,
 };
@@ -1898,4 +1903,215 @@ fn remove_repository_recovers_lingering_comment_list_and_mid_step_failures_and_c
         assert!(matches!(err, ReconcileError::Toctou(ref p) if p == &list_path));
         assert_eq!(fs::read_link(&list_path).unwrap(), target_b);
     }
+}
+
+#[test]
+fn diff_hunks_single_insertion_does_not_shift_rest() {
+    let expected = (1..=12)
+        .map(|i| format!("line-{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let observed = format!("inserted-top\n{expected}");
+
+    let (hunks, truncated) = compute_unified_hunks(&expected, &observed, DEFAULT_DIFF_CONTEXT);
+    assert!(!truncated);
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(hunks[0].header, "@@ -1,3 +1,4 @@");
+    assert_eq!(
+        hunks[0].lines,
+        vec![
+            DiffLine::Added("inserted-top".to_string()),
+            DiffLine::Context("line-1".to_string()),
+            DiffLine::Context("line-2".to_string()),
+            DiffLine::Context("line-3".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn diff_hunks_multiple_separated_hunks() {
+    let expected_lines: Vec<String> = (1..=20).map(|i| format!("line-{i}")).collect();
+    let mut observed_lines = expected_lines.clone();
+    observed_lines[1] = "line-2-edited".to_string();
+    observed_lines[17] = "line-18-edited".to_string();
+
+    let expected = expected_lines.join("\n");
+    let observed = observed_lines.join("\n");
+
+    let (hunks, truncated) = compute_unified_hunks(&expected, &observed, DEFAULT_DIFF_CONTEXT);
+    assert!(!truncated);
+    assert_eq!(hunks.len(), 2);
+    assert_eq!(hunks[0].header, "@@ -1,5 +1,5 @@");
+    assert_eq!(hunks[1].header, "@@ -15,6 +15,6 @@");
+    assert!(hunks[0]
+        .lines
+        .contains(&DiffLine::Removed("line-2".to_string())));
+    assert!(hunks[0]
+        .lines
+        .contains(&DiffLine::Added("line-2-edited".to_string())));
+    assert!(hunks[1]
+        .lines
+        .contains(&DiffLine::Removed("line-18".to_string())));
+    assert!(hunks[1]
+        .lines
+        .contains(&DiffLine::Added("line-18-edited".to_string())));
+}
+
+#[test]
+fn diff_file_content_handles_absent_symlink_binary_oversized_and_large_lines() {
+    // 1. Absent observed vs expected text
+    let absent_diff = diff_file_content(
+        "/etc/test.conf",
+        Some(b"alpha\nbeta\n"),
+        FileObservation::Absent,
+    );
+    assert_eq!(absent_diff.observed_status, "absent");
+    assert!(!absent_diff.truncated);
+    assert_eq!(absent_diff.hunks.len(), 1);
+    assert_eq!(absent_diff.hunks[0].header, "@@ -1,2 +0,0 @@");
+    assert_eq!(
+        absent_diff.hunks[0].lines,
+        vec![
+            DiffLine::Removed("alpha".to_string()),
+            DiffLine::Removed("beta".to_string()),
+        ]
+    );
+
+    // 2. Symlink observed without dereferencing
+    let tmp = TempDir::new().unwrap();
+    let link_path = tmp.path().join("dangling-link");
+    symlink("/etc/shadow", &link_path).unwrap();
+    let obs_link = observe_path_for_diff(&link_path);
+    assert_eq!(
+        obs_link,
+        FileObservation::Symlink("/etc/shadow".to_string())
+    );
+    let link_diff = diff_file_content("/etc/test.conf", Some(b"alpha\n"), obs_link);
+    assert_eq!(link_diff.observed_status, "symlink -> /etc/shadow");
+    assert!(link_diff.hunks.is_empty());
+
+    // 3. Binary bytes (NUL + invalid UTF-8)
+    let bin_bytes = b"\x00\xff\xfe";
+    let expected_prefix = short_sha256(bin_bytes);
+    assert_eq!(expected_prefix.len(), 12);
+    let bin_diff = diff_file_content(
+        "/etc/bin.dat",
+        Some(b"text"),
+        FileObservation::Regular(bin_bytes.to_vec()),
+    );
+    assert!(
+        bin_diff
+            .observed_status
+            .starts_with(&format!("binary (sha256: {expected_prefix}")),
+        "unexpected observed_status: {}",
+        bin_diff.observed_status
+    );
+    assert!(bin_diff.hunks.is_empty());
+
+    // 4. Oversized file (> MAX_DIFF_BYTES)
+    let big_path = tmp.path().join("oversized.bin");
+    let big_bytes = vec![b'A'; MAX_DIFF_BYTES + 10];
+    fs::write(&big_path, &big_bytes).unwrap();
+    let obs_big = observe_path_for_diff(&big_path);
+    assert_eq!(
+        obs_big,
+        FileObservation::TooLarge {
+            sha256_prefix: short_sha256(&big_bytes),
+        }
+    );
+    let big_diff = diff_file_content("/etc/big.conf", Some(b"small"), obs_big);
+    assert!(
+        big_diff.observed_status.contains(">256 KiB"),
+        "unexpected observed_status: {}",
+        big_diff.observed_status
+    );
+    assert!(big_diff.hunks.is_empty());
+
+    // 5. Huge line count (> MAX_DIFF_LINES)
+    let large_old = (0..(MAX_DIFF_LINES + 100))
+        .map(|i| format!("old-{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let large_new = (0..(MAX_DIFF_LINES + 100))
+        .map(|i| format!("new-{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (large_hunks, truncated) =
+        compute_unified_hunks(&large_old, &large_new, DEFAULT_DIFF_CONTEXT);
+    assert!(truncated);
+    assert!(!large_hunks.is_empty());
+}
+
+#[test]
+fn format_drift_summary_lines_respects_cap_and_shows_fields_and_headers() {
+    let file_diff = diff_file_content(
+        "/etc/example.conf",
+        Some(b"a\nb\nc\nd\ne\nf\ng\n"),
+        FileObservation::Regular(b"a\nb\nX\nd\ne\nf\nY\n".to_vec()),
+    );
+    let details = DriftDetails {
+        fields: vec![DriftField {
+            name: "mode".to_string(),
+            expected: "0644".to_string(),
+            observed: "0600".to_string(),
+        }],
+        files: vec![file_diff],
+        notes: vec!["file permissions drifted".to_string()],
+    };
+    assert!(!details.is_empty());
+
+    let full = format_drift_summary_lines(&details, None);
+    assert!(full
+        .iter()
+        .any(|l| l == "mode: expected 0644 | observed 0600"));
+    assert!(full.iter().any(|l| l == "--- expected (/etc/example.conf)"));
+    assert!(full.iter().any(|l| l == "+++ observed (/etc/example.conf)"));
+    assert!(full.iter().any(|l| l.starts_with("@@ ")));
+    assert!(full.iter().any(|l| l == "-c"));
+    assert!(full.iter().any(|l| l == "+X"));
+
+    let capped = format_drift_summary_lines(&details, Some(5));
+    assert!(capped.len() <= 5);
+    assert!(
+        capped.iter().any(|l| l.contains("truncated")),
+        "expected truncation notice in capped output: {capped:?}"
+    );
+}
+
+#[test]
+fn diff_edge_cases_empty_and_nul_bytes() {
+    // Both empty -> no hunks
+    let (hunks, truncated) = compute_unified_hunks("", "", DEFAULT_DIFF_CONTEXT);
+    assert!(hunks.is_empty());
+    assert!(!truncated);
+
+    // Expected absent -> observed text gives 0,0 old header
+    let added_diff = diff_file_content(
+        "/etc/new.conf",
+        None,
+        FileObservation::Regular(b"first\nsecond\n".to_vec()),
+    );
+    assert_eq!(added_diff.expected_status, "absent");
+    assert_eq!(added_diff.hunks.len(), 1);
+    assert_eq!(added_diff.hunks[0].header, "@@ -0,0 +1,2 @@");
+    assert_eq!(
+        added_diff.hunks[0].lines,
+        vec![
+            DiffLine::Added("first".to_string()),
+            DiffLine::Added("second".to_string()),
+        ]
+    );
+
+    // Valid UTF-8 containing a NUL byte is still treated as binary
+    let nul_bytes = b"hello\x00world";
+    let nul_diff = diff_file_content(
+        "/etc/nul.bin",
+        Some(b"hello"),
+        FileObservation::Regular(nul_bytes.to_vec()),
+    );
+    assert_eq!(
+        nul_diff.observed_status,
+        format!("binary (sha256: {})", short_sha256(nul_bytes))
+    );
+    assert!(nul_diff.hunks.is_empty());
 }
