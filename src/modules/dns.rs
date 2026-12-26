@@ -22,8 +22,9 @@ use crate::modules::{
     protected_apt_packages, require_commands, restore_paths, snapshot_paths, Module, ModuleCtx,
     ModuleError, ModuleOutcome,
 };
+use crate::reconcile::diff::{diff_file_content, observe_path_for_diff, FileObservation};
 use crate::reconcile::file::file_value;
-use crate::reconcile::{ReconcileAction, ResourceState};
+use crate::reconcile::{DriftDetails, DriftField, DriftFileDiff, ReconcileAction, ResourceState};
 use crate::runtime::CommandRunner;
 
 const DNS_KEY: &str = "dns.configuration";
@@ -119,6 +120,15 @@ impl Module for DnsModule {
         let (action, desired, observed) = dns_prepare(ctx, stage.path())?;
         if action == ReconcileAction::Drift {
             return Ok(ModuleOutcome::Drift);
+        }
+        if action == ReconcileAction::AcceptedDrift {
+            ctx.inventory.dns.managed = true;
+            ctx.emit_log(
+                Some(ModuleId::Dns),
+                LogLevel::Ok,
+                "Accepted local DNS drift preserved",
+            );
+            return Ok(ctx.outcome_since(ModuleId::Dns, note_start));
         }
         if action == ReconcileAction::Unchanged && !ctx.flags.should_force() {
             for service in DNS_SERVICES {
@@ -915,7 +925,7 @@ fn dns_prepare(
 
     let (mut observed, mut routing_issue) = dns_observe_spec(ctx, &desired)?;
     if let Some(saved) = ctx.reconciler.load_baseline(DNS_KEY)? {
-        if observed != desired {
+        if !saved.accepted_drift && observed != desired {
             if let Ok((old_observed, _)) = dns_observe_spec(ctx, &saved.desired) {
                 if old_observed == saved.observed {
                     observed = old_observed;
@@ -925,23 +935,186 @@ fn dns_prepare(
         }
     }
 
+    let details = if desired != observed {
+        build_dns_drift_details(
+            ctx,
+            stage_root,
+            &desired,
+            &observed,
+            routing_issue.as_deref(),
+        )
+    } else {
+        DriftDetails::default()
+    };
+
     let legacy = module_is_legacy(ctx, ModuleId::Dns)
         || ctx
             .system_path("/etc/systemd/system/dnsproxy.service")
             .is_file();
-    let action =
-        ctx.reconciler
-            .decide(ModuleId::Dns, DNS_KEY, None, &desired, &observed, legacy)?;
-    if action == ReconcileAction::Drift {
-        if let Some(issue) = routing_issue {
-            ctx.emit_log(
-                Some(ModuleId::Dns),
-                LogLevel::Info,
-                format!("DNS runtime check: {issue}"),
-            );
+    let action = ctx.reconciler.decide_with_details(
+        ModuleId::Dns,
+        DNS_KEY,
+        None,
+        &desired,
+        &observed,
+        legacy,
+        details,
+    )?;
+    Ok((action, desired, observed))
+}
+
+fn format_json_field_value(value: Option<&Value>) -> String {
+    match value {
+        None => "absent".to_string(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Bool(b)) => b.to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .map(|item| format_json_field_value(Some(item)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn diff_staged_vs_live(suffix: &str, staged_path: &Path, live_path: &Path) -> DriftFileDiff {
+    match fs::symlink_metadata(staged_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let expected_status = match fs::read_link(staged_path) {
+                Ok(target) => format!("symlink -> {}", target.to_string_lossy()),
+                Err(err) => format!("unreadable ({err})"),
+            };
+            let obs = observe_path_for_diff(live_path);
+            let observed_status = diff_file_content(suffix, None, obs).observed_status;
+            DriftFileDiff {
+                path: suffix.to_string(),
+                expected_status,
+                observed_status,
+                hunks: Vec::new(),
+                truncated: false,
+            }
+        }
+        Ok(meta) if meta.file_type().is_file() => {
+            let expected = fs::read(staged_path).ok();
+            diff_file_content(
+                suffix,
+                expected.as_deref(),
+                observe_path_for_diff(live_path),
+            )
+        }
+        _ => diff_file_content(suffix, None, observe_path_for_diff(live_path)),
+    }
+}
+
+fn build_dns_drift_details(
+    ctx: &ModuleCtx<'_>,
+    stage_root: &Path,
+    desired_json: &str,
+    observed_json: &str,
+    routing_issue: Option<&str>,
+) -> DriftDetails {
+    let mut details = DriftDetails::default();
+    let desired_val = serde_json::from_str::<Value>(desired_json).ok();
+    let observed_val = serde_json::from_str::<Value>(observed_json).ok();
+    if let (Some(desired), Some(observed)) = (desired_val.as_ref(), observed_val.as_ref()) {
+        for field in ["upstream", "listen", "port", "bootstrap"] {
+            let d = desired.get(field);
+            let o = observed.get(field);
+            if d != o {
+                details.fields.push(DriftField {
+                    name: field.to_string(),
+                    expected: format_json_field_value(d),
+                    observed: format_json_field_value(o),
+                });
+            }
+        }
+        for svc in DNS_SERVICES {
+            let d = desired.get("services").and_then(|s| s.get(svc));
+            let o = observed.get("services").and_then(|s| s.get(svc));
+            if d != o {
+                details.fields.push(DriftField {
+                    name: format!("service.{svc}"),
+                    expected: format_json_field_value(d),
+                    observed: format_json_field_value(o),
+                });
+            }
+        }
+        let d_eff = desired.get("effective");
+        let o_eff = observed.get("effective");
+        if d_eff != o_eff {
+            details.fields.push(DriftField {
+                name: "effective".to_string(),
+                expected: format_json_field_value(d_eff),
+                observed: format_json_field_value(o_eff),
+            });
+        }
+        let d_rec = desired.get("files").and_then(|f| f.get("recovery"));
+        let o_rec = observed.get("files").and_then(|f| f.get("recovery"));
+        if d_rec != o_rec {
+            let expected_rec = match d_rec.and_then(Value::as_str) {
+                Some("absent") | None => "absent".to_string(),
+                Some(_) => "present".to_string(),
+            };
+            let observed_rec = match o_rec.and_then(Value::as_str) {
+                Some("absent") | None => "absent".to_string(),
+                Some(_) => "present".to_string(),
+            };
+            details.fields.push(DriftField {
+                name: "recovery".to_string(),
+                expected: expected_rec,
+                observed: observed_rec,
+            });
+        }
+        for suffix in DNS_CONFIG_PATHS {
+            let d_hash = desired.get("files").and_then(|f| f.get(suffix));
+            let o_hash = observed.get("files").and_then(|f| f.get(suffix));
+            if d_hash != o_hash {
+                details.files.push(diff_staged_vs_live(
+                    suffix,
+                    &root_join(Some(stage_root), suffix),
+                    &ctx.system_path(suffix),
+                ));
+            }
         }
     }
-    Ok((action, desired, observed))
+    if let Some(issue) = routing_issue {
+        details.notes.push(format!("DNS runtime check: {issue}"));
+    }
+    details
+}
+
+fn build_dns_remove_drift_details(
+    ctx: &ModuleCtx<'_>,
+    observed_json: Option<&str>,
+) -> DriftDetails {
+    let mut details = DriftDetails::default();
+    if let Some(json) = observed_json {
+        if let Ok(observed) = serde_json::from_str::<Value>(json) {
+            for svc in DNS_SERVICES {
+                if let Some(state) = observed
+                    .get("services")
+                    .and_then(|s| s.get(svc))
+                    .and_then(Value::as_str)
+                {
+                    if !matches!(state, "absent" | "disabled" | "not-found") {
+                        details.fields.push(DriftField {
+                            name: format!("service.{svc}"),
+                            expected: "absent / disabled".to_string(),
+                            observed: state.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for suffix in DNS_CONFIG_PATHS {
+        let obs = observe_path_for_diff(&ctx.system_path(suffix));
+        if !matches!(obs, FileObservation::Absent) {
+            details.files.push(diff_file_content(suffix, None, obs));
+        }
+    }
+    details
 }
 
 fn module_is_legacy(ctx: &ModuleCtx<'_>, id: ModuleId) -> bool {
@@ -1031,13 +1204,19 @@ fn inspect_dns_remove(ctx: &mut ModuleCtx<'_>) -> Result<ReconcileAction> {
         );
         return Ok(ReconcileAction::Apply);
     }
-    let action = ctx.reconciler.decide(
+    let details = if observed != "absent" {
+        build_dns_remove_drift_details(ctx, saved.as_ref().map(|_| observed.as_str()))
+    } else {
+        DriftDetails::default()
+    };
+    let action = ctx.reconciler.decide_removal_with_details(
         ModuleId::Dns,
         DNS_KEY,
         None,
         "absent",
         &observed,
         saved.is_none() && !broken_without_dnsproxy,
+        details,
     )?;
     Ok(action)
 }
@@ -1746,6 +1925,14 @@ fn default_route_interfaces(runner: &dyn CommandRunner) -> Vec<String> {
 }
 
 fn verify_dns(ctx: &mut ModuleCtx<'_>) -> Result<bool> {
+    if ctx.reconciler.is_accepted_drift(DNS_KEY) {
+        ctx.emit_log(
+            Some(ModuleId::Dns),
+            LogLevel::Ok,
+            "DNS configuration matches accepted local drift",
+        );
+        return Ok(true);
+    }
     require_commands(
         ctx,
         ModuleId::Dns,

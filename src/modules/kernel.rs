@@ -8,7 +8,7 @@ use crate::config::ModuleId;
 use crate::events::{LogLevel, NoteKind};
 use crate::layout::write_atomic_file;
 use crate::modules::{require_commands, Module, ModuleCtx, ModuleError, ModuleOutcome};
-use crate::reconcile::ReconcileAction;
+use crate::reconcile::{DriftDetails, DriftField, ReconcileAction};
 
 const KERNEL_KEY: &str = "kernel.mitigations_off";
 const MITIGATIONS_TOKEN: &str = "mitigations=off";
@@ -54,6 +54,15 @@ impl Module for KernelModule {
         let (action, desired, observed) = inspect_kernel(ctx)?;
         if action == ReconcileAction::Drift {
             return Ok(ModuleOutcome::Drift);
+        }
+        if action == ReconcileAction::AcceptedDrift {
+            ctx.inventory.kernel.managed = true;
+            ctx.emit_log(
+                Some(ModuleId::Kernel),
+                LogLevel::Ok,
+                "Accepted local kernel drift preserved",
+            );
+            return Ok(ctx.outcome_since(ModuleId::Kernel, note_start));
         }
 
         if action == ReconcileAction::Unchanged {
@@ -336,28 +345,32 @@ fn inspect_kernel(
     ctx: &mut ModuleCtx<'_>,
 ) -> Result<(ReconcileAction, &'static str, &'static str)> {
     let grub_path = ctx.grub_defaults_path();
-    let desired = if ctx.config.kernel.mitigations_off {
-        "true"
-    } else {
-        "false"
-    };
-    let observed = match fs::read_to_string(&grub_path) {
-        Ok(content) if grub_cmdline_has(&content, MITIGATIONS_TOKEN) => "true",
-        _ => "false",
-    };
+    let want = ctx.config.kernel.mitigations_off;
+    let desired = if want { "true" } else { "false" };
+    let grub_content = fs::read_to_string(&grub_path).ok();
+    let has = grub_content
+        .as_deref()
+        .is_some_and(|content| grub_cmdline_has(content, MITIGATIONS_TOKEN));
+    let observed = if has { "true" } else { "false" };
     let status_cleared = ctx
         .state
         .get("module.kernel.status")
         .is_some_and(|status| status == "removed" || status == "skipped");
     let legacy = !status_cleared
         && (ctx.is_legacy(ModuleId::Kernel) || grub_backup_path(&grub_path).is_file());
-    let action = ctx.reconciler.decide(
+    let details = if desired != observed {
+        build_kernel_drift_details(grub_content.as_deref(), want, has)
+    } else {
+        DriftDetails::default()
+    };
+    let action = ctx.reconciler.decide_with_details(
         ModuleId::Kernel,
         KERNEL_KEY,
         None,
         desired,
         observed,
         legacy,
+        details,
     )?;
     Ok((action, desired, observed))
 }
@@ -371,21 +384,91 @@ fn inspect_kernel_remove(
         source,
     })?;
     let desired = "false";
-    let observed = if grub_cmdline_has(&content, MITIGATIONS_TOKEN) {
-        "true"
-    } else {
-        "false"
-    };
+    let has = grub_cmdline_has(&content, MITIGATIONS_TOKEN);
+    let observed = if has { "true" } else { "false" };
     let saved_missing = ctx.reconciler.load_baseline(KERNEL_KEY)?.is_none();
-    let action = ctx.reconciler.decide(
+    let details = if desired != observed {
+        build_kernel_drift_details(Some(&content), false, has)
+    } else {
+        DriftDetails::default()
+    };
+    let action = ctx.reconciler.decide_removal_with_details(
         ModuleId::Kernel,
         KERNEL_KEY,
         None,
         desired,
         observed,
         saved_missing,
+        details,
     )?;
     Ok((action, desired, observed))
+}
+
+fn build_kernel_drift_details(
+    grub_content: Option<&str>,
+    want_mitigations: bool,
+    has_mitigations: bool,
+) -> DriftDetails {
+    let expected_state = if want_mitigations {
+        "enabled (mitigations=off)"
+    } else {
+        "disabled"
+    };
+    let observed_state = if has_mitigations {
+        "enabled (mitigations=off)"
+    } else {
+        "disabled"
+    };
+    let observed_line = grub_content
+        .and_then(extract_grub_cmdline_line)
+        .unwrap_or_else(|| "(absent)".to_string());
+    let expected_line = match grub_content {
+        Some(content) => {
+            let updated = if want_mitigations && !has_mitigations {
+                grub_cmdline_add(content, MITIGATIONS_TOKEN).ok()
+            } else if !want_mitigations && has_mitigations {
+                grub_cmdline_remove(content, MITIGATIONS_TOKEN).ok()
+            } else {
+                Some(content.to_string())
+            };
+            updated
+                .as_deref()
+                .and_then(extract_grub_cmdline_line)
+                .unwrap_or_else(|| {
+                    if want_mitigations {
+                        format!("{GRUB_VAR}\"{MITIGATIONS_TOKEN}\"")
+                    } else {
+                        "(without mitigations=off)".to_string()
+                    }
+                })
+        }
+        None if want_mitigations => format!("{GRUB_VAR}\"{MITIGATIONS_TOKEN}\""),
+        None => "(absent)".to_string(),
+    };
+    DriftDetails {
+        fields: vec![
+            DriftField {
+                name: "mitigations_off".to_string(),
+                expected: expected_state.to_string(),
+                observed: observed_state.to_string(),
+            },
+            DriftField {
+                name: "GRUB_CMDLINE_LINUX_DEFAULT".to_string(),
+                expected: expected_line,
+                observed: observed_line,
+            },
+        ],
+        files: Vec::new(),
+        notes: Vec::new(),
+    }
+}
+
+fn extract_grub_cmdline_line(content: &str) -> Option<String> {
+    content
+        .lines()
+        .map(str::trim_start)
+        .find(|line| line.starts_with(GRUB_VAR))
+        .map(|line| line.trim_end_matches('\r').to_string())
 }
 
 fn remove_grub_backup(ctx: &mut ModuleCtx<'_>, grub_path: &Path) -> Result<bool> {
@@ -442,6 +525,14 @@ fn run_update_grub(ctx: &ModuleCtx<'_>) -> Result<()> {
 }
 
 fn verify_kernel(ctx: &mut ModuleCtx<'_>) -> Result<bool> {
+    if ctx.reconciler.is_accepted_drift(KERNEL_KEY) {
+        ctx.emit_log(
+            Some(ModuleId::Kernel),
+            LogLevel::Ok,
+            "kernel configuration matches accepted local drift",
+        );
+        return Ok(true);
+    }
     let grub_path = ctx.grub_defaults_path();
     if !grub_path.is_file() {
         ctx.emit_log(

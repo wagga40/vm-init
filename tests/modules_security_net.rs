@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,7 +25,9 @@ use vm_init::modules::ufw::{
     UfwApplyOptions, UfwModule,
 };
 use vm_init::modules::{registry, Module, ModuleCtx, ModuleFlags, ModuleOutcome};
-use vm_init::reconcile::{CmdExec, CmdOutput, ReconcileError, ReconcileOptions, Reconciler};
+use vm_init::reconcile::{
+    CmdExec, CmdOutput, DiffLine, ReconcileError, ReconcileOptions, Reconciler,
+};
 use vm_init::runtime::{CommandRunner, FileLock, RuntimeError};
 use vm_init::state::StateStore;
 
@@ -3576,4 +3578,1307 @@ dns:
         }),
         "expected DNS runtime check log with bootstrap mismatch and drop-in path, got: {log_lines:#?}"
     );
+}
+
+#[test]
+fn kernel_drift_emits_grub_details_and_accept_drift_converges_and_verifies() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let grub_path = tmp.path().join("etc/default/grub");
+    fs::create_dir_all(grub_path.parent().expect("etc/default")).expect("mkdir");
+    fs::write(
+        &grub_path,
+        "GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT=\"quiet splash\"\n",
+    )
+    .expect("seed grub");
+    let cmdline_path = tmp.path().join("proc/cmdline");
+    fs::create_dir_all(cmdline_path.parent().expect("proc")).expect("mkdir proc");
+    fs::write(&cmdline_path, "BOOT_IMAGE=/vmlinuz quiet splash\n").expect("seed cmdline");
+
+    let cfg_on = load_and_validate("kernel:\n  mitigations_off: true\n").expect("cfg on");
+    let sys = FakeSystem::new(&["update-grub"]);
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
+
+    // Baseline converged with mitigations_off: true.
+    {
+        let mut ctx = make_ctx(
+            &cfg_on,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            KernelModule.apply(&mut ctx).expect("initial kernel apply"),
+            ModuleOutcome::NeedsAction
+        );
+    }
+    let applied_grub = fs::read_to_string(&grub_path).expect("read grub");
+    assert!(applied_grub.contains("mitigations=off"));
+
+    // Local edit removes mitigations=off from /etc/default/grub.
+    let local_grub = "GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT=\"quiet splash pci=nomsi\"\n";
+    fs::write(&grub_path, local_grub).expect("drift grub");
+
+    let (tx, rx) = unbounded();
+    let mut rec_drift = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default())
+        .with_events(tx.clone());
+    {
+        let mut ctx = make_ctx(
+            &cfg_on,
+            &layout,
+            &state,
+            &mut rec_drift,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            Some(&tx),
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            KernelModule.apply(&mut ctx).expect("kernel drift"),
+            ModuleOutcome::Drift
+        );
+    }
+    let diffs: Vec<_> = rx
+        .try_iter()
+        .filter_map(|e| match e {
+            AppEvent::ReconcileDiff {
+                key,
+                acceptable,
+                details,
+                ..
+            } => Some((key, acceptable, details)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(diffs.len(), 1);
+    let (key, acceptable, details) = &diffs[0];
+    assert_eq!(key, "kernel.mitigations_off");
+    assert!(*acceptable);
+    assert!(
+        details.fields.iter().any(|f| {
+            f.name == "mitigations_off"
+                && f.expected.contains("enabled")
+                && f.observed.contains("disabled")
+        }),
+        "expected mitigations_off field, got: {details:#?}"
+    );
+    assert!(
+        details.fields.iter().any(|f| {
+            f.name == "GRUB_CMDLINE_LINUX_DEFAULT"
+                && f.expected.contains("mitigations=off")
+                && f.observed.contains("pci=nomsi")
+        }),
+        "expected GRUB_CMDLINE_LINUX_DEFAULT field, got: {details:#?}"
+    );
+
+    // Apply with accept_drift = true preserves local grub and skips update-grub.
+    let update_grub_before = sys
+        .recorded()
+        .iter()
+        .filter(|c| c.program == "update-grub")
+        .count();
+    let mut rec_accept = Reconciler::new(
+        layout.state_dir.clone(),
+        ReconcileOptions {
+            accept_drift: true,
+            ..ReconcileOptions::default()
+        },
+    );
+    inv.kernel.managed = false;
+    {
+        let mut ctx = make_ctx(
+            &cfg_on,
+            &layout,
+            &state,
+            &mut rec_accept,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                accept_drift: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            KernelModule.apply(&mut ctx).expect("accept kernel drift"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(inv.kernel.managed);
+    assert_eq!(fs::read_to_string(&grub_path).expect("grub"), local_grub);
+    assert_eq!(
+        sys.recorded()
+            .iter()
+            .filter(|c| c.program == "update-grub")
+            .count(),
+        update_grub_before,
+        "update-grub must not run on accepted drift"
+    );
+
+    // Subsequent apply (without accept_drift), inspect, and verify pass quietly with zero drift.
+    let (tx2, rx2) = unbounded();
+    let mut rec_next = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default())
+        .with_events(tx2.clone());
+    {
+        let mut ctx = make_ctx(
+            &cfg_on,
+            &layout,
+            &state,
+            &mut rec_next,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            Some(&tx2),
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            KernelModule.apply(&mut ctx).expect("repeat apply"),
+            ModuleOutcome::Ok
+        );
+    }
+    let (tx3, rx3) = unbounded();
+    let mut rec_status = Reconciler::new(
+        layout.state_dir.clone(),
+        ReconcileOptions {
+            verify: true,
+            ..ReconcileOptions::default()
+        },
+    )
+    .with_events(tx3.clone());
+    {
+        let mut ctx = make_ctx(
+            &cfg_on,
+            &layout,
+            &state,
+            &mut rec_status,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                verify: true,
+                ..ModuleFlags::default()
+            },
+            Some(&tx3),
+            Some(tmp.path().to_path_buf()),
+        );
+        KernelModule.inspect(&mut ctx).expect("inspect");
+        assert!(KernelModule.verify(&mut ctx).expect("verify"));
+    }
+    assert!(!rx2
+        .try_iter()
+        .any(|e| matches!(e, AppEvent::ReconcileDiff { .. })));
+    assert!(!rx3
+        .try_iter()
+        .any(|e| matches!(e, AppEvent::ReconcileDiff { .. })));
+
+    // Flipping /etc/default/grub back to desired (or flipping config.kernel.mitigations_off to match)
+    // converges and clears accepted_drift so a subsequent edit re-triggers Drift.
+    let cfg_off = load_and_validate("kernel:\n  mitigations_off: false\n").expect("cfg off");
+    {
+        let mut rec_yaml = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec_yaml,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            KernelModule.apply(&mut ctx).expect("yaml flip converges"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(
+        !rec_next
+            .load_baseline("kernel.mitigations_off")
+            .expect("load baseline")
+            .expect("baseline present")
+            .accepted_drift,
+        "converging on YAML flip must clear accepted_drift"
+    );
+    fs::write(
+        &grub_path,
+        "GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT=\"quiet mitigations=off\"\n",
+    )
+    .expect("re-edit grub");
+    {
+        let mut rec_edit = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec_edit,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            KernelModule.apply(&mut ctx).expect("post-clear grub edit"),
+            ModuleOutcome::Drift
+        );
+    }
+
+    // Disabling kernel after acceptance emits DriftDetails with acceptable == false
+    // and refuses to remove even with accept_drift = true.
+    let grub_with_mit = "GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT=\"quiet mitigations=off\"\n";
+    fs::write(&grub_path, grub_with_mit).expect("grub with mitigations");
+    inv.kernel.mitigations_off_added = true;
+    let (tx_rem, rx_rem) = unbounded();
+    let mut rec_rem = Reconciler::new(
+        layout.state_dir.clone(),
+        ReconcileOptions {
+            accept_drift: true,
+            ..ReconcileOptions::default()
+        },
+    )
+    .with_events(tx_rem.clone());
+    {
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec_rem,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                accept_drift: true,
+                ..ModuleFlags::default()
+            },
+            Some(&tx_rem),
+            Some(tmp.path().to_path_buf()),
+        );
+        KernelModule
+            .inspect_remove(&mut ctx)
+            .expect("inspect remove");
+        assert_eq!(
+            KernelModule.remove(&mut ctx).expect("remove refused"),
+            ModuleOutcome::Drift
+        );
+    }
+    let rem_diffs: Vec<_> = rx_rem
+        .try_iter()
+        .filter_map(|e| match e {
+            AppEvent::ReconcileDiff {
+                acceptable,
+                details,
+                ..
+            } => Some((acceptable, details)),
+            _ => None,
+        })
+        .collect();
+    assert!(!rem_diffs.is_empty());
+    assert!(rem_diffs.iter().all(|(acc, _)| !*acc));
+    assert!(rem_diffs.iter().any(|(_, d)| d
+        .fields
+        .iter()
+        .any(|f| f.name == "GRUB_CMDLINE_LINUX_DEFAULT")));
+    assert_eq!(
+        fs::read_to_string(&grub_path).expect("still there"),
+        grub_with_mit
+    );
+}
+
+#[test]
+fn fail2ban_drift_emits_file_diff_and_accept_drift_converges_and_verifies() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let local_path = tmp.path().join("etc/fail2ban/jail.d/vm-init.local");
+    let cfg = load_and_validate(
+        r#"
+fail2ban:
+  enabled: true
+  bantime: 1h
+  findtime: 10m
+  maxretry: 5
+  backend: systemd
+  banaction: auto
+  ignoreip: [127.0.0.1/8, "::1"]
+  jails:
+    sshd:
+      enabled: true
+"#,
+    )
+    .expect("cfg");
+
+    let enabled_state = Rc::new(RefCell::new("enabled".to_string()));
+    let enabled_probe = enabled_state.clone();
+    let maxretry_state = Rc::new(RefCell::new("5".to_string()));
+    let maxretry_probe = maxretry_state.clone();
+    let sys = FakeSystem::new(&["apt-get", "systemctl", "ufw", "fail2ban-client"])
+        .with_probe(move |prog, args| match (prog, args) {
+            ("systemctl", ["is-enabled", "fail2ban"]) => ok_out(&enabled_probe.borrow()),
+            ("fail2ban-client", ["status", "sshd"]) => ok_out("Status\n"),
+            ("fail2ban-client", ["get", "sshd", "bantime"]) => ok_out("3600\n"),
+            ("fail2ban-client", ["get", "sshd", "findtime"]) => ok_out("600\n"),
+            ("fail2ban-client", ["get", "sshd", "maxretry"]) => {
+                ok_out(&format!("{}\n", maxretry_probe.borrow()))
+            }
+            ("fail2ban-client", ["get", "sshd", "actions"]) => ok_out("ufw\n"),
+            ("fail2ban-client", ["get", "sshd", "ignoreip"]) => ok_out("|- 127.0.0.1/8\n`- ::1\n"),
+            ("fail2ban-client", ["-d"]) => ok_out("['add', 'sshd', 'systemd']\n"),
+            ("fail2ban-client", ["get", "sshd", "journalmatch"]) => {
+                ok_out("_SYSTEMD_UNIT=sshd.service\n")
+            }
+            _ => ok_out(""),
+        })
+        .with_status(|_, _| 0);
+
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            Fail2banModule.apply(&mut ctx).expect("initial fail2ban"),
+            ModuleOutcome::Ok
+        );
+    }
+
+    // Edit file locally, disable service, and diverge runtime maxretry.
+    let edited = fs::read_to_string(&local_path)
+        .expect("read local")
+        .replace("bantime = 1h", "bantime = 2h");
+    fs::write(&local_path, &edited).expect("write edited local");
+    *enabled_state.borrow_mut() = "disabled".to_string();
+    *maxretry_state.borrow_mut() = "9".to_string();
+
+    let (tx, rx) = unbounded();
+    let mut rec_drift = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default())
+        .with_events(tx.clone());
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec_drift,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            Some(&tx),
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            Fail2banModule.apply(&mut ctx).expect("fail2ban drift"),
+            ModuleOutcome::Drift
+        );
+    }
+    let diffs: Vec<_> = rx
+        .try_iter()
+        .filter_map(|e| match e {
+            AppEvent::ReconcileDiff {
+                key,
+                acceptable,
+                details,
+                ..
+            } => Some((key, acceptable, details)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(diffs.len(), 1);
+    let (key, acceptable, details) = &diffs[0];
+    assert_eq!(key, "fail2ban.configuration");
+    assert!(*acceptable);
+    assert!(
+        details.files.iter().any(|f| {
+            f.path == "/etc/fail2ban/jail.d/vm-init.local"
+                && f.hunks.iter().any(|h| {
+                    h.lines
+                        .iter()
+                        .any(|l| matches!(l, DiffLine::Removed(s) if s.contains("bantime = 1h")))
+                        && h.lines
+                            .iter()
+                            .any(|l| matches!(l, DiffLine::Added(s) if s.contains("bantime = 2h")))
+                })
+        }),
+        "expected unified INI file diff, got: {details:#?}"
+    );
+    assert!(
+        details.fields.iter().any(|f| {
+            f.name == "service_enabled" && f.expected == "enabled" && f.observed == "disabled"
+        }),
+        "expected service_enabled field, got: {details:#?}"
+    );
+    assert!(
+        details.fields.iter().any(|f| {
+            f.name == "runtime_policy" && f.expected == "matching" && f.observed == "different"
+        }),
+        "expected runtime_policy field, got: {details:#?}"
+    );
+    assert!(
+        details
+            .notes
+            .iter()
+            .any(|n| n.contains("bantime") || n.contains("maxretry")),
+        "expected specific mismatch reason note, got: {details:#?}"
+    );
+
+    // Accept drift preserves local file and skips systemctl enable/restart/start.
+    let before_calls = sys.recorded().len();
+    inv.fail2ban.managed = false;
+    let mut rec_accept = Reconciler::new(
+        layout.state_dir.clone(),
+        ReconcileOptions {
+            accept_drift: true,
+            ..ReconcileOptions::default()
+        },
+    );
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec_accept,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                accept_drift: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            Fail2banModule.apply(&mut ctx).expect("accept fail2ban"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(inv.fail2ban.managed);
+    assert_eq!(fs::read_to_string(&local_path).expect("local"), edited);
+    let new_calls = &sys.recorded()[before_calls..];
+    assert!(!new_calls.iter().any(|c| {
+        c.program == "systemctl"
+            && c.args
+                .first()
+                .is_some_and(|a| matches!(a.as_str(), "enable" | "restart" | "start" | "unmask"))
+    }));
+
+    // Subsequent inspect + verify passes even though runtime policy differs from YAML.
+    let (tx2, rx2) = unbounded();
+    let mut rec_status = Reconciler::new(
+        layout.state_dir.clone(),
+        ReconcileOptions {
+            verify: true,
+            ..ReconcileOptions::default()
+        },
+    )
+    .with_events(tx2.clone());
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec_status,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                verify: true,
+                ..ModuleFlags::default()
+            },
+            Some(&tx2),
+            Some(tmp.path().to_path_buf()),
+        );
+        Fail2banModule.inspect(&mut ctx).expect("inspect");
+        assert!(Fail2banModule.verify(&mut ctx).expect("verify"));
+    }
+    assert!(!rx2
+        .try_iter()
+        .any(|e| matches!(e, AppEvent::ReconcileDiff { .. })));
+
+    // Removal emits DriftFileDiff with acceptable == false.
+    let (tx_rem, rx_rem) = unbounded();
+    let mut rec_rem = Reconciler::new(
+        layout.state_dir.clone(),
+        ReconcileOptions {
+            accept_drift: true,
+            ..ReconcileOptions::default()
+        },
+    )
+    .with_events(tx_rem.clone());
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec_rem,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                accept_drift: true,
+                ..ModuleFlags::default()
+            },
+            Some(&tx_rem),
+            Some(tmp.path().to_path_buf()),
+        );
+        Fail2banModule
+            .inspect_remove(&mut ctx)
+            .expect("inspect_remove");
+        assert_eq!(
+            Fail2banModule.remove(&mut ctx).expect("remove drift"),
+            ModuleOutcome::Drift
+        );
+    }
+    let rem_diffs: Vec<_> = rx_rem
+        .try_iter()
+        .filter_map(|e| match e {
+            AppEvent::ReconcileDiff {
+                acceptable,
+                details,
+                ..
+            } => Some((acceptable, details)),
+            _ => None,
+        })
+        .collect();
+    assert!(!rem_diffs.is_empty());
+    assert!(rem_diffs.iter().all(|(acc, _)| !*acc));
+    assert!(rem_diffs.iter().any(|(_, d)| {
+        d.files
+            .iter()
+            .any(|f| f.path == "/etc/fail2ban/jail.d/vm-init.local" && !f.hunks.is_empty())
+    }));
+}
+
+#[test]
+fn ufw_drift_emits_parsed_fields_and_accept_drift_converges_and_verifies() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    fs::create_dir_all(&layout.state_dir).expect("state dir");
+    fs::create_dir_all(tmp.path().join("etc/ufw")).expect("etc/ufw");
+    fs::create_dir_all(tmp.path().join("etc/default")).expect("etc/default");
+    fs::write(tmp.path().join("etc/default/ufw"), "IPV6=yes\n").expect("default ufw");
+
+    let cfg = load_and_validate(
+        r#"
+ufw:
+  enabled: true
+  ipv6: true
+  defaults: {incoming: deny, outgoing: allow}
+  allow: [OpenSSH, 22/tcp, 443/tcp]
+"#,
+    )
+    .expect("cfg");
+
+    let clean_verbose = "\
+Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), disabled (routed)
+
+To                         Action      From
+--                         ------      ----
+22/tcp (OpenSSH)           ALLOW IN    Anywhere
+443/tcp                    ALLOW IN    Anywhere                   # vm-init
+22/tcp (OpenSSH) (v6)      ALLOW IN    Anywhere (v6)
+443/tcp (v6)               ALLOW IN    Anywhere (v6)              # vm-init
+";
+    let drifted_verbose = "\
+Status: active
+Logging: on (low)
+Default: reject (incoming), allow (outgoing), disabled (routed)
+
+To                         Action      From
+--                         ------      ----
+22/tcp (OpenSSH)           ALLOW IN    Anywhere
+22/tcp (OpenSSH) (v6)      ALLOW IN    Anywhere (v6)
+";
+    let clean_numbered = "Status: active\n\n[ 1] 22/tcp (OpenSSH) ALLOW IN Anywhere # vm-init\n";
+    let drifted_numbered = "\
+Status: active
+
+[ 1] 22/tcp (OpenSSH)           ALLOW IN    Anywhere                   # vm-init
+[ 2] 9000/tcp                   ALLOW IN    Anywhere                   # vm-init
+";
+    let verbose_state = Rc::new(RefCell::new(clean_verbose.to_string()));
+    let verbose_probe = verbose_state.clone();
+    let numbered_state = Rc::new(RefCell::new(clean_numbered.to_string()));
+    let numbered_probe = numbered_state.clone();
+
+    let sys = FakeSystem::new(&["ufw"]).with_probe(move |prog, args| match (prog, args) {
+        ("ufw", ["app", "info", "OpenSSH"]) => ok_out("Profile: OpenSSH\n\nPort:\n  22/tcp\n"),
+        ("ufw", ["status"]) => ok_out("Status: active\n"),
+        ("ufw", ["status", "verbose"]) => ok_out(&verbose_probe.borrow()),
+        ("ufw", ["status", "numbered"]) => ok_out(&numbered_probe.borrow()),
+        ("ufw", ["show", "added"]) => ok_out("ufw allow OpenSSH\n"),
+        _ => ok_out(""),
+    });
+
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            apply_ufw_with_options(
+                &mut ctx,
+                &UfwApplyOptions {
+                    ssh_connection: None,
+                    confirm_seconds: 60,
+                    schedule_timer: false,
+                    rollback_exe: None,
+                },
+            )
+            .expect("initial ufw apply"),
+            ModuleOutcome::Ok
+        );
+    }
+
+    // Alter default_incoming, ipv6, missing allow rule 443/tcp, and add stale # vm-init rule.
+    *verbose_state.borrow_mut() = drifted_verbose.to_string();
+    *numbered_state.borrow_mut() = drifted_numbered.to_string();
+    fs::write(tmp.path().join("etc/default/ufw"), "IPV6=no\n").expect("drift ipv6");
+
+    let (tx, rx) = unbounded();
+    let mut rec_drift = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default())
+        .with_events(tx.clone());
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec_drift,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            Some(&tx),
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            apply_ufw_with_options(
+                &mut ctx,
+                &UfwApplyOptions {
+                    ssh_connection: None,
+                    confirm_seconds: 60,
+                    schedule_timer: false,
+                    rollback_exe: None,
+                },
+            )
+            .expect("ufw drift"),
+            ModuleOutcome::Drift
+        );
+    }
+    let diffs: Vec<_> = rx
+        .try_iter()
+        .filter_map(|e| match e {
+            AppEvent::ReconcileDiff {
+                key,
+                acceptable,
+                details,
+                ..
+            } => Some((key, acceptable, details)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(diffs.len(), 1);
+    let (key, acceptable, details) = &diffs[0];
+    assert_eq!(key, "ufw.configuration");
+    assert!(*acceptable);
+    for expected_field in [
+        "default_incoming",
+        "ipv6",
+        "missing_allow_rules",
+        "stale_vm_init_rules",
+    ] {
+        assert!(
+            details.fields.iter().any(|f| f.name == expected_field),
+            "expected field {expected_field}, got: {details:#?}"
+        );
+    }
+    assert!(details
+        .fields
+        .iter()
+        .any(|f| f.name == "default_incoming" && f.expected == "deny" && f.observed == "reject"));
+    assert!(details
+        .fields
+        .iter()
+        .any(|f| f.name == "ipv6" && f.expected == "yes" && f.observed == "no"));
+    assert!(details
+        .fields
+        .iter()
+        .any(|f| f.name == "missing_allow_rules" && f.expected.contains("443/tcp")));
+    assert!(details
+        .fields
+        .iter()
+        .any(|f| f.name == "stale_vm_init_rules" && f.observed.contains("9000/tcp")));
+
+    // Accept drift leaves UFW untouched, schedules no rollback timer, marks managed = true.
+    let before_calls = sys.recorded().len();
+    inv.ufw.managed = false;
+    let mut rec_accept = Reconciler::new(
+        layout.state_dir.clone(),
+        ReconcileOptions {
+            accept_drift: true,
+            ..ReconcileOptions::default()
+        },
+    );
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec_accept,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                accept_drift: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            apply_ufw_with_options(
+                &mut ctx,
+                &UfwApplyOptions {
+                    ssh_connection: Some("198.51.100.1 5000 192.0.2.1 22"),
+                    confirm_seconds: 60,
+                    schedule_timer: true,
+                    rollback_exe: Some(PathBuf::from("/usr/local/bin/vm-init")),
+                },
+            )
+            .expect("accept ufw"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(inv.ufw.managed);
+    let new_calls = &sys.recorded()[before_calls..];
+    assert!(!new_calls
+        .iter()
+        .any(|c| c.program == "systemd-run" || c.kind == "run_quiet"));
+    assert!(!layout.state_dir.join("firewall-pending").exists());
+
+    // Subsequent apply + inspect + verify pass quietly (and verify keeps firewall-pending note).
+    let (tx2, rx2) = unbounded();
+    let mut rec_next = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default())
+        .with_events(tx2.clone());
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec_next,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            Some(&tx2),
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            apply_ufw_with_options(
+                &mut ctx,
+                &UfwApplyOptions {
+                    ssh_connection: Some("198.51.100.1 5000 192.0.2.1 22"),
+                    confirm_seconds: 60,
+                    schedule_timer: false,
+                    rollback_exe: None,
+                },
+            )
+            .expect("repeat ufw apply"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(!rx2
+        .try_iter()
+        .any(|e| matches!(e, AppEvent::ReconcileDiff { .. })));
+
+    // Wait: SSH port 22/tcp is in ssh_connection above; align cfg check via inspect+verify without SSH.
+    fs::write(layout.state_dir.join("firewall-pending"), "dummy\n").expect("pending marker");
+    let mut rec_status = Reconciler::new(
+        layout.state_dir.clone(),
+        ReconcileOptions {
+            verify: true,
+            ..ReconcileOptions::default()
+        },
+    );
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec_status,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                verify: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        UfwModule.inspect(&mut ctx).expect("ufw inspect");
+        assert!(UfwModule.verify(&mut ctx).expect("ufw verify"));
+        assert!(ctx.notes.iter().any(|n| n.summary == "confirm firewall"));
+    }
+    fs::remove_file(layout.state_dir.join("firewall-pending")).expect("rm pending");
+
+    // Pre-decide guard: when saved.accepted_drift == true and live UFW is edited again,
+    // inspect_ufw must NOT substitute saved.observed; it re-triggers Drift.
+    *verbose_state.borrow_mut() = drifted_verbose.replace("reject", "drop");
+    let (tx_re, rx_re) = unbounded();
+    let mut rec_redrift = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default())
+        .with_events(tx_re.clone());
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec_redrift,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            Some(&tx_re),
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            apply_ufw_with_options(
+                &mut ctx,
+                &UfwApplyOptions {
+                    ssh_connection: None,
+                    confirm_seconds: 60,
+                    schedule_timer: false,
+                    rollback_exe: None,
+                },
+            )
+            .expect("ufw redrift"),
+            ModuleOutcome::Drift
+        );
+    }
+    assert!(rx_re.try_iter().any(|e| match e {
+        AppEvent::ReconcileDiff { details, .. } => details
+            .notes
+            .iter()
+            .any(|n| n.contains("local state changed again since drift was accepted")),
+        _ => false,
+    }));
+
+    // inspect_ufw_remove emits readable details with acceptable == false.
+    let (tx_rem, rx_rem) = unbounded();
+    let mut rec_rem = Reconciler::new(
+        layout.state_dir.clone(),
+        ReconcileOptions {
+            accept_drift: true,
+            ..ReconcileOptions::default()
+        },
+    )
+    .with_events(tx_rem.clone());
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec_rem,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                accept_drift: true,
+                ..ModuleFlags::default()
+            },
+            Some(&tx_rem),
+            Some(tmp.path().to_path_buf()),
+        );
+        UfwModule.inspect_remove(&mut ctx).expect("inspect remove");
+    }
+    let rem_diffs: Vec<_> = rx_rem
+        .try_iter()
+        .filter_map(|e| match e {
+            AppEvent::ReconcileDiff {
+                acceptable,
+                details,
+                ..
+            } => Some((acceptable, details)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rem_diffs.len(), 1);
+    assert!(!rem_diffs[0].0);
+    assert!(rem_diffs[0].1.fields.iter().any(|f| f.name == "status"));
+}
+
+#[test]
+fn dns_drift_emits_field_and_file_diffs_and_accept_drift_converges_and_verifies() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_dir.join("state"));
+    let cfg = load_and_validate(
+        r#"
+dns:
+  enabled: true
+  server: https://dns.nextdns.io/486be1
+  listen_address: 127.0.0.1
+  listen_port: 5353
+  bootstrap:
+    - 1.1.1.1
+"#,
+    )
+    .expect("valid dns cfg");
+
+    fs::create_dir_all(tmp.path().join("etc")).expect("mkdir etc");
+    fs::write(tmp.path().join("etc/resolv.conf"), "nameserver 1.1.1.1\n").expect("seed resolv");
+
+    let proxy_active = Rc::new(RefCell::new(false));
+    let proxy_probe = proxy_active.clone();
+    let proxy_restart = proxy_active.clone();
+    let pin_enabled = Rc::new(RefCell::new("enabled".to_string()));
+    let pin_probe = pin_enabled.clone();
+    let routing_bad = Rc::new(RefCell::new(false));
+    let routing_probe = routing_bad.clone();
+
+    let sys = FakeSystem::new(&[
+        "dpkg",
+        "systemctl",
+        "getent",
+        "ss",
+        "dig",
+        "resolvectl",
+        "ip",
+        "dnsproxy",
+    ])
+    .with_probe(move |prog, args| match (prog, args) {
+        ("systemctl", ["is-enabled", "dnsproxy"])
+        | ("systemctl", ["is-enabled", "systemd-resolved"]) => ok_out("enabled\n"),
+        ("systemctl", ["is-enabled", "vm-init-dns-pin"]) => {
+            ok_out(&format!("{}\n", pin_probe.borrow()))
+        }
+        ("systemctl", ["is-active", "--quiet", "dnsproxy"]) => {
+            if *proxy_probe.borrow() {
+                ok_out("")
+            } else {
+                fail_out(3, "inactive")
+            }
+        }
+        ("systemctl", ["is-active", "--quiet", "systemd-resolved"])
+        | ("systemctl", ["is-active", "--quiet", "vm-init-dns-pin"]) => ok_out(""),
+        ("systemctl", ["restart", "dnsproxy"]) => {
+            *proxy_restart.borrow_mut() = true;
+            ok_out("")
+        }
+        ("systemctl", ["show", "dnsproxy", "--property=ExecStart", "--value"]) => {
+            if *routing_probe.borrow() {
+                ok_out("{ path=/usr/local/bin/dnsproxy ; argv[]=/usr/local/bin/dnsproxy --upstream=https://dns.nextdns.io/486be1 --listen=127.0.0.1 --port=5353 --bootstrap 9.9.9.9 --cache --upstream-mode=parallel ; }\n")
+            } else {
+                ok_out("{ path=/usr/local/bin/dnsproxy ; argv[]=/usr/local/bin/dnsproxy --upstream=https://dns.nextdns.io/486be1 --listen=127.0.0.1 --port=5353 --bootstrap 1.1.1.1 --cache --upstream-mode=parallel ; }\n")
+            }
+        }
+        ("systemctl", ["list-unit-files", "systemd-resolved.service"]) => {
+            ok_out("systemd-resolved.service enabled\n")
+        }
+        ("systemctl", ["cat", "systemd-resolved.service"]) => ok_out("[Unit]\n"),
+        ("ss", ["-lunH", "sport = :5353"]) => ok_out("UNCONN 0 0 127.0.0.1:5353 0.0.0.0:*\n"),
+        ("resolvectl", ["dns"]) => ok_out("Global: 127.0.0.1:5353\nLink 2 (ens3): 127.0.0.1:5353\n"),
+        ("resolvectl", ["domain"]) => ok_out("Global: ~.\nLink 2 (ens3): ~.\n"),
+        ("resolvectl", ["default-route"]) => ok_out("Link 2 (ens3): yes\n"),
+        ("ip", ["-4", "route", "show", "default"]) => ok_out("default via 51.91.52.1 dev ens3\n"),
+        ("ip", ["-6", "route", "show", "default"]) => ok_out(""),
+        ("getent", ["hosts", "example.com"]) => ok_out("93.184.216.34 example.com\n"),
+        ("dig", _) => ok_out("93.184.216.34\n"),
+        _ => ok_out(""),
+    });
+
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            DnsModule.apply(&mut ctx).expect("initial dns apply"),
+            ModuleOutcome::Ok
+        );
+    }
+
+    // Locally edit drop-in, repoint /etc/resolv.conf symlink, disable pin service, and break routing.
+    let dropin = tmp
+        .path()
+        .join("etc/systemd/resolved.conf.d/99-vm-init-dnsproxy.conf");
+    let edited_dropin = fs::read_to_string(&dropin)
+        .expect("read dropin")
+        .replace("DNSStubListener=yes", "DNSStubListener=no");
+    fs::write(&dropin, &edited_dropin).expect("write edited dropin");
+    let resolv = tmp.path().join("etc/resolv.conf");
+    fs::remove_file(&resolv).expect("rm resolv");
+    symlink("/etc/resolv.conf.local", &resolv).expect("symlink resolv");
+    *pin_enabled.borrow_mut() = "disabled".to_string();
+    *routing_bad.borrow_mut() = true;
+
+    let (tx, rx) = unbounded();
+    let mut rec_drift = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default())
+        .with_events(tx.clone());
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec_drift,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            Some(&tx),
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            DnsModule.apply(&mut ctx).expect("dns drift"),
+            ModuleOutcome::Drift
+        );
+    }
+    let diffs: Vec<_> = rx
+        .try_iter()
+        .filter_map(|e| match e {
+            AppEvent::ReconcileDiff {
+                key,
+                acceptable,
+                details,
+                ..
+            } => Some((key, acceptable, details)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(diffs.len(), 1);
+    let (key, acceptable, details) = &diffs[0];
+    assert_eq!(key, "dns.configuration");
+    assert!(*acceptable);
+    assert!(
+        details.files.iter().any(|f| {
+            f.path == "/etc/systemd/resolved.conf.d/99-vm-init-dnsproxy.conf"
+                && f.hunks.iter().any(|h| {
+                    h.lines.iter().any(
+                        |l| matches!(l, DiffLine::Removed(s) if s.contains("DNSStubListener=yes")),
+                    ) && h.lines.iter().any(
+                        |l| matches!(l, DiffLine::Added(s) if s.contains("DNSStubListener=no")),
+                    )
+                })
+        }),
+        "expected drop-in text hunk, got: {details:#?}"
+    );
+    assert!(
+        details.files.iter().any(|f| {
+            f.path == "/etc/resolv.conf"
+                && f.expected_status
+                    .contains("symlink -> /run/systemd/resolve/stub-resolv.conf")
+                && f.observed_status
+                    .contains("symlink -> /etc/resolv.conf.local")
+        }),
+        "expected resolv.conf symlink diff, got: {details:#?}"
+    );
+    assert!(details
+        .fields
+        .iter()
+        .any(|f| f.name == "service.vm-init-dns-pin"
+            && f.expected == "enabled"
+            && f.observed == "disabled"));
+    assert!(details
+        .fields
+        .iter()
+        .any(|f| f.name == "effective" && f.expected == "true" && f.observed == "false"));
+    assert!(details
+        .notes
+        .iter()
+        .any(|n| n.contains("bootstrap") && n.contains("9.9.9.9")));
+
+    // Accept drift preserves local DNS files, skips restarts/snapshot, marks managed = true.
+    let before_calls = sys.recorded().len();
+    inv.dns.managed = false;
+    let mut rec_accept = Reconciler::new(
+        layout.state_dir.clone(),
+        ReconcileOptions {
+            accept_drift: true,
+            ..ReconcileOptions::default()
+        },
+    );
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec_accept,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                accept_drift: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            DnsModule.apply(&mut ctx).expect("accept dns"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert!(inv.dns.managed);
+    assert_eq!(fs::read_to_string(&dropin).expect("dropin"), edited_dropin);
+    assert_eq!(
+        fs::read_link(&resolv).expect("link").to_string_lossy(),
+        "/etc/resolv.conf.local"
+    );
+    let new_calls = &sys.recorded()[before_calls..];
+    assert!(!new_calls.iter().any(|c| {
+        c.program == "systemctl"
+            && c.args
+                .first()
+                .is_some_and(|a| matches!(a.as_str(), "restart" | "start" | "daemon-reload"))
+    }));
+
+    // Subsequent apply + inspect + verify pass quietly.
+    let (tx2, rx2) = unbounded();
+    let mut rec_status = Reconciler::new(
+        layout.state_dir.clone(),
+        ReconcileOptions {
+            verify: true,
+            ..ReconcileOptions::default()
+        },
+    )
+    .with_events(tx2.clone());
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec_status,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                verify: true,
+                ..ModuleFlags::default()
+            },
+            Some(&tx2),
+            Some(tmp.path().to_path_buf()),
+        );
+        DnsModule.inspect(&mut ctx).expect("dns inspect");
+        assert!(DnsModule.verify(&mut ctx).expect("dns verify"));
+    }
+    assert!(!rx2
+        .try_iter()
+        .any(|e| matches!(e, AppEvent::ReconcileDiff { .. })));
+
+    // Pre-decide guard: further local edit re-triggers Drift.
+    fs::write(&dropin, format!("{edited_dropin}# extra local edit\n")).expect("re-edit dropin");
+    let mut rec_redrift = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec_redrift,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            DnsModule.apply(&mut ctx).expect("dns redrift"),
+            ModuleOutcome::Drift
+        );
+    }
+
+    // inspect_dns_remove emits details with acceptable == false.
+    let (tx_rem, rx_rem) = unbounded();
+    let mut rec_rem = Reconciler::new(
+        layout.state_dir.clone(),
+        ReconcileOptions {
+            accept_drift: true,
+            ..ReconcileOptions::default()
+        },
+    )
+    .with_events(tx_rem.clone());
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec_rem,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                accept_drift: true,
+                ..ModuleFlags::default()
+            },
+            Some(&tx_rem),
+            Some(tmp.path().to_path_buf()),
+        );
+        DnsModule.inspect_remove(&mut ctx).expect("inspect remove");
+    }
+    let rem_diffs: Vec<_> = rx_rem
+        .try_iter()
+        .filter_map(|e| match e {
+            AppEvent::ReconcileDiff {
+                acceptable,
+                details,
+                ..
+            } => Some((acceptable, details)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rem_diffs.len(), 1);
+    assert!(!rem_diffs[0].0);
+    assert!(rem_diffs[0]
+        .1
+        .files
+        .iter()
+        .any(|f| f.path == "/etc/systemd/resolved.conf.d/99-vm-init-dnsproxy.conf"));
 }

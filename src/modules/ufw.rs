@@ -20,7 +20,7 @@ use crate::modules::{
     apt_is_installed, apt_remove_packages, is_pkg_protected, protected_apt_packages,
     require_commands, restore_paths, snapshot_paths, Module, ModuleCtx, ModuleError, ModuleOutcome,
 };
-use crate::reconcile::{ReconcileAction, ResourceState};
+use crate::reconcile::{DriftDetails, DriftField, ReconcileAction, ResourceState};
 use crate::runtime::{CommandRunner, FileLock, RuntimeError};
 
 const UFW_KEY: &str = "ufw.configuration";
@@ -608,7 +608,7 @@ fn inspect_ufw(
     } else if ufw_config_matches_json(ctx, &desired) {
         desired.clone()
     } else if let Some(ref baseline) = saved {
-        if ufw_config_matches_json(ctx, &baseline.desired) {
+        if !baseline.accepted_drift && ufw_config_matches_json(ctx, &baseline.desired) {
             baseline.observed.clone()
         } else {
             raw_ufw_observed(ctx)?
@@ -616,15 +616,45 @@ fn inspect_ufw(
     } else {
         raw_ufw_observed(ctx)?
     };
+    let details = if desired != observed {
+        if !ctx.runner.is_installed("ufw") {
+            build_ufw_drift_details(ctx, &rules, None, None, None)
+        } else {
+            let status_out = ctx.runner.probe("ufw", &["status", "verbose"]).ok();
+            let numbered_out = ctx.runner.probe("ufw", &["status", "numbered"]).ok();
+            let ipv6_actual = read_ufw_ipv6_setting(&ctx.system_path("/etc/default/ufw")).ok();
+            build_ufw_drift_details(
+                ctx,
+                &rules,
+                status_out
+                    .as_ref()
+                    .filter(|o| o.success())
+                    .map(|o| o.stdout.as_str()),
+                numbered_out
+                    .as_ref()
+                    .filter(|o| o.success())
+                    .map(|o| o.stdout.as_str()),
+                ipv6_actual.as_deref(),
+            )
+        }
+    } else {
+        DriftDetails::default()
+    };
     let legacy_added = ctx
         .runner
         .probe("ufw", &["show", "added"])
         .map(|o| o.stdout.contains("vm-init"))
         .unwrap_or(false);
     let legacy = module_is_legacy(ctx, ModuleId::Ufw) || legacy_added;
-    let action =
-        ctx.reconciler
-            .decide(ModuleId::Ufw, UFW_KEY, None, &desired, &observed, legacy)?;
+    let action = ctx.reconciler.decide_with_details(
+        ModuleId::Ufw,
+        UFW_KEY,
+        None,
+        &desired,
+        &observed,
+        legacy,
+        details,
+    )?;
     Ok((action, desired, observed))
 }
 
@@ -703,6 +733,9 @@ fn inspect_ufw_remove(ctx: &mut ModuleCtx<'_>) -> Result<(ReconcileAction, &'sta
         false
     };
 
+    let mut status_for_details: Option<String> = None;
+    let mut numbered_for_details: Option<String> = None;
+
     let observed = if !ctx.runner.is_installed("ufw") {
         if needs_pkg_remove {
             saved
@@ -728,14 +761,16 @@ fn inspect_ufw_remove(ctx: &mut ModuleCtx<'_>) -> Result<(ReconcileAction, &'sta
             }
             .into());
         }
-        if is_ufw_active_text(&status_out.stdout) {
+        let obs = if is_ufw_active_text(&status_out.stdout) {
             if let Some(ref baseline) = saved {
-                if ufw_config_matches_outputs(
-                    ctx,
-                    &baseline.desired,
-                    &status_out.stdout,
-                    &numbered_out.stdout,
-                ) {
+                if !baseline.accepted_drift
+                    && ufw_config_matches_outputs(
+                        ctx,
+                        &baseline.desired,
+                        &status_out.stdout,
+                        &numbered_out.stdout,
+                    )
+                {
                     baseline.observed.clone()
                 } else {
                     let ipv6 = read_ufw_ipv6_setting(&ctx.system_path("/etc/default/ufw"))
@@ -757,18 +792,240 @@ fn inspect_ufw_remove(ctx: &mut ModuleCtx<'_>) -> Result<(ReconcileAction, &'sta
             } else {
                 "absent".to_string()
             }
-        }
+        };
+        status_for_details = Some(status_out.stdout);
+        numbered_for_details = Some(numbered_out.stdout);
+        obs
     };
 
-    let action = ctx.reconciler.decide(
+    let details = if desired != observed {
+        build_ufw_remove_drift_details(
+            ctx,
+            status_for_details.as_deref(),
+            numbered_for_details.as_deref(),
+            needs_pkg_remove,
+        )
+    } else {
+        DriftDetails::default()
+    };
+
+    let action = ctx.reconciler.decide_removal_with_details(
         ModuleId::Ufw,
         UFW_KEY,
         None,
         desired,
         &observed,
         saved.is_none(),
+        details,
     )?;
     Ok((action, desired, observed))
+}
+
+fn parse_ufw_defaults(status_stdout: &str) -> (Option<String>, Option<String>) {
+    for line in status_stdout.lines() {
+        let Some(rest) = line.trim().strip_prefix("Default: ") else {
+            continue;
+        };
+        let mut incoming = None;
+        let mut outgoing = None;
+        for part in rest.split(',') {
+            let trimmed = part.trim();
+            if let Some(val) = trimmed.strip_suffix(" (incoming)") {
+                incoming = Some(val.trim().to_string());
+            } else if let Some(val) = trimmed.strip_suffix(" (outgoing)") {
+                outgoing = Some(val.trim().to_string());
+            }
+        }
+        return (incoming, outgoing);
+    }
+    (None, None)
+}
+
+fn stale_ufw_rule_lines(
+    desired: &[String],
+    numbered: &str,
+    runner: &dyn CommandRunner,
+) -> Vec<String> {
+    let stale_nums: BTreeSet<u32> = ufw_stale_rule_numbers(desired, numbered, runner)
+        .into_iter()
+        .collect();
+    if stale_nums.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    for raw in numbered.lines() {
+        let trimmed = raw.trim();
+        let Some(caps) = numbered_rule_re().captures(trimmed) else {
+            continue;
+        };
+        if let Ok(num) = caps[1].parse::<u32>() {
+            if stale_nums.contains(&num) {
+                let normalized = multi_space_re().replace_all(&caps[2], " ");
+                lines.push(normalized.trim().to_string());
+            }
+        }
+    }
+    lines
+}
+
+fn append_ufw_status_notes(notes: &mut Vec<String>, status_stdout: &str) {
+    const MAX_STATUS_LINES: usize = 10;
+    let useful: Vec<&str> = status_stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    for line in useful.iter().take(MAX_STATUS_LINES) {
+        notes.push(format!("observed ufw: {line}"));
+    }
+    if useful.len() > MAX_STATUS_LINES {
+        notes.push(format!(
+            "observed ufw: ... ({} more lines omitted)",
+            useful.len() - MAX_STATUS_LINES
+        ));
+    }
+}
+
+fn build_ufw_drift_details(
+    ctx: &ModuleCtx<'_>,
+    rules: &[String],
+    status_stdout: Option<&str>,
+    numbered_stdout: Option<&str>,
+    ipv6_actual: Option<&str>,
+) -> DriftDetails {
+    let mut details = DriftDetails::default();
+    let Some(status) = status_stdout else {
+        details.fields.push(DriftField {
+            name: "status".to_string(),
+            expected: "active".to_string(),
+            observed: "absent".to_string(),
+        });
+        return details;
+    };
+
+    let active = is_ufw_active_text(status);
+    if !active {
+        details.fields.push(DriftField {
+            name: "status".to_string(),
+            expected: "active".to_string(),
+            observed: "inactive".to_string(),
+        });
+    }
+
+    let incoming = &ctx.config.ufw.defaults.incoming;
+    let outgoing = &ctx.config.ufw.defaults.outgoing;
+    let (obs_in, obs_out) = parse_ufw_defaults(status);
+    if active || obs_in.is_some() || obs_out.is_some() {
+        if obs_in.as_deref() != Some(incoming.as_str()) {
+            details.fields.push(DriftField {
+                name: "default_incoming".to_string(),
+                expected: incoming.clone(),
+                observed: obs_in.unwrap_or_else(|| "unknown".to_string()),
+            });
+        }
+        if obs_out.as_deref() != Some(outgoing.as_str()) {
+            details.fields.push(DriftField {
+                name: "default_outgoing".to_string(),
+                expected: outgoing.clone(),
+                observed: obs_out.unwrap_or_else(|| "unknown".to_string()),
+            });
+        }
+    }
+
+    let ipv6 = ctx.config.ufw.ipv6;
+    let expected_ipv6 = if ipv6 { "yes" } else { "no" };
+    let obs_ipv6 = ipv6_actual.filter(|s| !s.is_empty()).unwrap_or("unknown");
+    if obs_ipv6 != expected_ipv6 {
+        details.fields.push(DriftField {
+            name: "ipv6".to_string(),
+            expected: expected_ipv6.to_string(),
+            observed: obs_ipv6.to_string(),
+        });
+    }
+
+    if active {
+        let mut missing = Vec::new();
+        for rule in rules {
+            let v4 = ufw_rule_present(rule, status, 4, ctx.runner);
+            let v6 = !ipv6 || ufw_rule_present(rule, status, 6, ctx.runner);
+            if !v4 && !v6 {
+                missing.push(if ipv6 {
+                    format!("{rule} (v4, v6)")
+                } else {
+                    rule.clone()
+                });
+            } else if !v4 {
+                missing.push(if ipv6 {
+                    format!("{rule} (v4)")
+                } else {
+                    rule.clone()
+                });
+            } else if !v6 {
+                missing.push(format!("{rule} (v6)"));
+            }
+        }
+        if !missing.is_empty() {
+            details.fields.push(DriftField {
+                name: "missing_allow_rules".to_string(),
+                expected: missing.join(", "),
+                observed: "missing".to_string(),
+            });
+        }
+    }
+
+    if let Some(numbered) = numbered_stdout {
+        let stale = stale_ufw_rule_lines(rules, numbered, ctx.runner);
+        if !stale.is_empty() {
+            details.fields.push(DriftField {
+                name: "stale_vm_init_rules".to_string(),
+                expected: "none".to_string(),
+                observed: stale.join(", "),
+            });
+        }
+    }
+
+    append_ufw_status_notes(&mut details.notes, status);
+    details
+}
+
+fn build_ufw_remove_drift_details(
+    ctx: &ModuleCtx<'_>,
+    status_stdout: Option<&str>,
+    numbered_stdout: Option<&str>,
+    needs_pkg_remove: bool,
+) -> DriftDetails {
+    let mut details = DriftDetails::default();
+    if let Some(status) = status_stdout {
+        let active = is_ufw_active_text(status);
+        details.fields.push(DriftField {
+            name: "status".to_string(),
+            expected: "inactive / absent".to_string(),
+            observed: if active {
+                "active".to_string()
+            } else {
+                "inactive".to_string()
+            },
+        });
+        if let Some(numbered) = numbered_stdout {
+            let stale = stale_ufw_rule_lines(&[], numbered, ctx.runner);
+            if !stale.is_empty() {
+                details.fields.push(DriftField {
+                    name: "vm_init_rules".to_string(),
+                    expected: "none".to_string(),
+                    observed: stale.join(", "),
+                });
+            }
+        }
+        append_ufw_status_notes(&mut details.notes, status);
+    }
+    if needs_pkg_remove {
+        details.fields.push(DriftField {
+            name: "package".to_string(),
+            expected: "absent".to_string(),
+            observed: "ufw installed".to_string(),
+        });
+    }
+    details
 }
 
 fn raw_ufw_observed(ctx: &ModuleCtx<'_>) -> Result<String> {
@@ -975,6 +1232,16 @@ pub fn apply_ufw_with_options(
     let (action, desired, observed) = inspect_ufw(ctx, opts.ssh_connection)?;
     if action == ReconcileAction::Drift {
         return Ok(ModuleOutcome::Drift);
+    }
+    if action == ReconcileAction::AcceptedDrift {
+        ctx.inventory.ufw.managed = true;
+        ctx.inventory.ufw.installed_package |= !was_installed;
+        ctx.emit_log(
+            Some(ModuleId::Ufw),
+            LogLevel::Ok,
+            "Accepted local firewall drift preserved",
+        );
+        return Ok(ModuleOutcome::Ok);
     }
     if action == ReconcileAction::Unchanged {
         ctx.reconciler
@@ -1379,7 +1646,36 @@ pub fn internal_ufw_rollback(
     Ok(())
 }
 
+fn emit_pending_firewall_confirmation_note(ctx: &mut ModuleCtx<'_>) {
+    if ctx.layout.state_dir.join("firewall-pending").is_file() {
+        let exe = &ctx.reconciler.options().executable;
+        let confirm_cmd = format!("sudo {exe} confirm-firewall");
+        ctx.emit_log(
+            Some(ModuleId::Ufw),
+            LogLevel::Info,
+            "Firewall confirmation is pending; reconnect and run confirm-firewall before automatic rollback",
+        );
+        ctx.add_note(
+            NoteKind::Action,
+            ModuleId::Ufw,
+            "confirm firewall",
+            format!(
+                "From a new SSH session, run: {confirm_cmd} before the scheduled automatic rollback."
+            ),
+        );
+    }
+}
+
 fn verify_ufw_internal(ctx: &mut ModuleCtx<'_>, rules: &[String], applying: bool) -> Result<bool> {
+    if !applying && ctx.reconciler.is_accepted_drift(UFW_KEY) {
+        ctx.emit_log(
+            Some(ModuleId::Ufw),
+            LogLevel::Ok,
+            "Firewall configuration matches accepted local drift",
+        );
+        emit_pending_firewall_confirmation_note(ctx);
+        return Ok(true);
+    }
     require_commands(ctx, ModuleId::Ufw, &["ufw"])?;
     let status = ctx.runner.probe("ufw", &["status", "verbose"])?;
     if !status.success() {
@@ -1466,22 +1762,8 @@ fn verify_ufw_internal(ctx: &mut ModuleCtx<'_>, rules: &[String], applying: bool
         );
     }
 
-    if !applying && ctx.layout.state_dir.join("firewall-pending").is_file() {
-        let exe = &ctx.reconciler.options().executable;
-        let confirm_cmd = format!("sudo {exe} confirm-firewall");
-        ctx.emit_log(
-            Some(ModuleId::Ufw),
-            LogLevel::Info,
-            "Firewall confirmation is pending; reconnect and run confirm-firewall before automatic rollback",
-        );
-        ctx.add_note(
-            NoteKind::Action,
-            ModuleId::Ufw,
-            "confirm firewall",
-            format!(
-                "From a new SSH session, run: {confirm_cmd} before the scheduled automatic rollback."
-            ),
-        );
+    if !applying {
+        emit_pending_firewall_confirmation_note(ctx);
     }
     Ok(ok)
 }

@@ -15,7 +15,8 @@ use crate::modules::{
     apt_is_installed, apt_remove_packages, is_pkg_protected, protected_apt_packages,
     require_commands, sha256_hex, Module, ModuleCtx, ModuleError, ModuleOutcome,
 };
-use crate::reconcile::{ReconcileAction, ResourceState};
+use crate::reconcile::diff::{diff_file_content, observe_path_for_diff};
+use crate::reconcile::{DriftDetails, DriftField, ReconcileAction, ResourceState};
 use crate::runtime::{PolicyRcGuard, DEFAULT_POLICY_RC_PATH};
 
 const FAIL2BAN_KEY: &str = "fail2ban.configuration";
@@ -125,30 +126,43 @@ impl Module for Fail2banModule {
 
         let desired = fail2ban_spec(Some(&rendered), "enabled", "matching");
         let actual_enabled = probe_enabled_state(ctx);
-        let mut observed = fail2ban_spec(existing.as_deref(), &actual_enabled, "matching");
+        let (observed, runtime_mismatch) =
+            observe_fail2ban_with_reason(ctx, &destination, &actual_enabled);
+        let details = if desired != observed {
+            build_fail2ban_drift_details(
+                &destination,
+                Some(&rendered),
+                "enabled",
+                &actual_enabled,
+                &desired,
+                &observed,
+                runtime_mismatch,
+            )
+        } else {
+            DriftDetails::default()
+        };
 
-        let saved = ctx.reconciler.load_baseline(FAIL2BAN_KEY)?;
-        if is_fail2ban_active(ctx) && !fail2ban_policy_matches(ctx, &rendered) {
-            // A YAML change is safe when the running policy still matches the previous
-            // generated file; runtime-only changes otherwise remain protected as drift.
-            let matches_existing = existing
-                .as_deref()
-                .is_some_and(|text| fail2ban_policy_matches(ctx, text));
-            if saved.is_none() || !matches_existing {
-                observed = fail2ban_spec(existing.as_deref(), &actual_enabled, "different");
-            }
-        }
-
-        let action = ctx.reconciler.decide(
+        let action = ctx.reconciler.decide_with_details(
             ModuleId::Fail2ban,
             FAIL2BAN_KEY,
             None,
             &desired,
             &observed,
             legacy,
+            details,
         )?;
         if action == ReconcileAction::Drift {
             return Ok(ModuleOutcome::Drift);
+        }
+        if action == ReconcileAction::AcceptedDrift {
+            ctx.inventory.fail2ban.managed = true;
+            ctx.inventory.fail2ban.installed_package |= !was_installed;
+            ctx.emit_log(
+                Some(ModuleId::Fail2ban),
+                LogLevel::Ok,
+                "Accepted local fail2ban drift preserved",
+            );
+            return Ok(ctx.outcome_since(ModuleId::Fail2ban, note_start));
         }
 
         let mut changed = false;
@@ -595,17 +609,79 @@ fn fail2ban_spec(content: Option<&str>, enabled: &str, runtime: &str) -> String 
 }
 
 fn observe_fail2ban(ctx: &ModuleCtx<'_>, destination: &Path, enabled: &str) -> String {
+    observe_fail2ban_with_reason(ctx, destination, enabled).0
+}
+
+fn observe_fail2ban_with_reason(
+    ctx: &ModuleCtx<'_>,
+    destination: &Path,
+    enabled: &str,
+) -> (String, Option<String>) {
     let existing = fs::read_to_string(destination).ok();
-    let runtime = if is_fail2ban_active(ctx)
-        && !existing
-            .as_deref()
-            .is_some_and(|text| fail2ban_policy_matches(ctx, text))
-    {
+    let runtime_mismatch = if is_fail2ban_active(ctx) {
+        match existing.as_deref() {
+            Some(text) => fail2ban_policy_mismatch(ctx, text),
+            None => Some("fail2ban is active without vm-init.local".to_string()),
+        }
+    } else {
+        None
+    };
+    let runtime = if runtime_mismatch.is_some() {
         "different"
     } else {
         "matching"
     };
-    fail2ban_spec(existing.as_deref(), enabled, runtime)
+    (
+        fail2ban_spec(existing.as_deref(), enabled, runtime),
+        runtime_mismatch,
+    )
+}
+
+fn spec_field(spec_json: &str, key: &str) -> Option<String> {
+    serde_json::from_str::<Value>(spec_json)
+        .ok()
+        .and_then(|v| v.get(key).and_then(Value::as_str).map(ToOwned::to_owned))
+}
+
+fn build_fail2ban_drift_details(
+    destination: &Path,
+    expected_content: Option<&str>,
+    expected_enabled: &str,
+    observed_enabled: &str,
+    desired_spec: &str,
+    observed_spec: &str,
+    runtime_mismatch: Option<String>,
+) -> DriftDetails {
+    let mut details = DriftDetails::default();
+    if spec_field(desired_spec, "content") != spec_field(observed_spec, "content") {
+        details.files.push(diff_file_content(
+            FAIL2BAN_CONFIG_PATH,
+            expected_content.map(str::as_bytes),
+            observe_path_for_diff(destination),
+        ));
+    }
+    if expected_enabled != observed_enabled {
+        details.fields.push(DriftField {
+            name: "service_enabled".to_string(),
+            expected: expected_enabled.to_string(),
+            observed: observed_enabled.to_string(),
+        });
+    }
+    let desired_runtime =
+        spec_field(desired_spec, "runtime").unwrap_or_else(|| "matching".to_string());
+    let observed_runtime =
+        spec_field(observed_spec, "runtime").unwrap_or_else(|| "matching".to_string());
+    if desired_runtime != observed_runtime {
+        details.fields.push(DriftField {
+            name: "runtime_policy".to_string(),
+            expected: desired_runtime,
+            observed: observed_runtime,
+        });
+        if let Some(reason) = runtime_mismatch {
+            details.notes.push(reason);
+        }
+    }
+    details
 }
 
 fn inspect_fail2ban(ctx: &mut ModuleCtx<'_>) -> Result<ReconcileAction> {
@@ -613,15 +689,29 @@ fn inspect_fail2ban(ctx: &mut ModuleCtx<'_>) -> Result<ReconcileAction> {
     let rendered = render_fail2ban_config(ctx);
     let enabled = probe_enabled_state(ctx);
     let desired = fail2ban_spec(Some(&rendered), "enabled", "matching");
-    let observed = observe_fail2ban(ctx, &destination, &enabled);
+    let (observed, runtime_mismatch) = observe_fail2ban_with_reason(ctx, &destination, &enabled);
     let legacy = module_is_legacy(ctx, ModuleId::Fail2ban) || destination.is_file();
-    let action = ctx.reconciler.decide(
+    let details = if desired != observed {
+        build_fail2ban_drift_details(
+            &destination,
+            Some(&rendered),
+            "enabled",
+            &enabled,
+            &desired,
+            &observed,
+            runtime_mismatch,
+        )
+    } else {
+        DriftDetails::default()
+    };
+    let action = ctx.reconciler.decide_with_details(
         ModuleId::Fail2ban,
         FAIL2BAN_KEY,
         None,
         &desired,
         &observed,
         legacy,
+        details,
     )?;
     Ok(action)
 }
@@ -636,22 +726,36 @@ fn inspect_fail2ban_remove(ctx: &mut ModuleCtx<'_>) -> Result<ReconcileAction> {
     let destination = ctx.system_path(FAIL2BAN_CONFIG_PATH);
     let desired = fail2ban_spec(None, "absent", "matching");
     let enabled = probe_enabled_state(ctx);
-    let observed = if !destination.is_file()
+    let (observed, runtime_mismatch) = if !destination.is_file()
         && !is_fail2ban_active(ctx)
         && matches!(enabled.as_str(), "absent" | "disabled" | "not-found")
     {
-        desired.clone()
+        (desired.clone(), None)
     } else {
-        observe_fail2ban(ctx, &destination, &enabled)
+        observe_fail2ban_with_reason(ctx, &destination, &enabled)
     };
     let saved_missing = ctx.reconciler.load_baseline(FAIL2BAN_KEY)?.is_none();
-    let action = ctx.reconciler.decide(
+    let details = if desired != observed {
+        build_fail2ban_drift_details(
+            &destination,
+            None,
+            "absent",
+            &enabled,
+            &desired,
+            &observed,
+            runtime_mismatch,
+        )
+    } else {
+        DriftDetails::default()
+    };
+    let action = ctx.reconciler.decide_removal_with_details(
         ModuleId::Fail2ban,
         FAIL2BAN_KEY,
         None,
         &desired,
         &observed,
         saved_missing,
+        details,
     )?;
     Ok(action)
 }
@@ -706,30 +810,31 @@ fn ini_value(content: &str, key: &str) -> Option<String> {
         .find_map(|line| line.strip_prefix(&prefix).map(|v| v.trim().to_string()))
 }
 
-fn fail2ban_policy_matches(ctx: &ModuleCtx<'_>, content: &str) -> bool {
+fn fail2ban_policy_mismatch(ctx: &ModuleCtx<'_>, content: &str) -> Option<String> {
     let enabled = ini_value(content, "enabled").unwrap_or_default();
     if enabled != "true" {
-        return !ctx
+        return ctx
             .runner
             .probe("fail2ban-client", &["status", "sshd"])
-            .is_ok_and(|o| o.success());
+            .is_ok_and(|o| o.success())
+            .then(|| "jail sshd is active in runtime but disabled in file".to_string());
     }
     if !ctx
         .runner
         .probe("fail2ban-client", &["status", "sshd"])
         .is_ok_and(|o| o.success())
     {
-        return false;
+        return Some("jail sshd is not active in fail2ban runtime".to_string());
     }
 
     for option in ["bantime", "findtime", "maxretry"] {
         let Some(raw_expected) = ini_value(content, option) else {
-            return false;
+            return Some(format!("missing {option} in file"));
         };
         let expected = if option != "maxretry" {
             match parse_fail2ban_duration(&raw_expected) {
                 Ok(secs) => secs.to_string(),
-                Err(_) => return false,
+                Err(_) => return Some(format!("invalid {option} duration '{raw_expected}'")),
             }
         } else {
             raw_expected
@@ -738,24 +843,36 @@ fn fail2ban_policy_matches(ctx: &ModuleCtx<'_>, content: &str) -> bool {
             .runner
             .probe("fail2ban-client", &["get", "sshd", option])
         else {
-            return false;
+            return Some(format!("failed to query runtime {option} for sshd"));
         };
-        if !actual_out.success() || actual_out.stdout.trim() != expected {
-            return false;
+        let actual = actual_out.stdout.trim();
+        if !actual_out.success() || actual != expected {
+            return Some(format!(
+                "runtime {option}: expected {expected}, observed {actual}"
+            ));
         }
     }
 
     let Some(action) = ini_value(content, "banaction") else {
-        return false;
+        return Some("missing banaction in file".to_string());
     };
     let Ok(actions_out) = ctx
         .runner
         .probe("fail2ban-client", &["get", "sshd", "actions"])
     else {
-        return false;
+        return Some("failed to query runtime actions for sshd".to_string());
     };
     if !actions_out.success() || !actions_out.stdout.lines().any(|l| l.trim() == action) {
-        return false;
+        let observed_actions: Vec<&str> = actions_out
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        return Some(format!(
+            "runtime banaction: expected {action}, observed [{}]",
+            observed_actions.join(", ")
+        ));
     }
 
     let expected_ips = normalize_ignoreip_list(&ini_value(content, "ignoreip").unwrap_or_default());
@@ -763,10 +880,10 @@ fn fail2ban_policy_matches(ctx: &ModuleCtx<'_>, content: &str) -> bool {
         .runner
         .probe("fail2ban-client", &["get", "sshd", "ignoreip"])
     else {
-        return false;
+        return Some("failed to query runtime ignoreip for sshd".to_string());
     };
     if !actual_ips_out.success() {
-        return false;
+        return Some("failed to query runtime ignoreip for sshd".to_string());
     }
     let cleaned_ips: Vec<&str> = actual_ips_out
         .stdout
@@ -776,23 +893,30 @@ fn fail2ban_policy_matches(ctx: &ModuleCtx<'_>, content: &str) -> bool {
             !l.is_empty() && !l.starts_with("These IP addresses") && !l.starts_with("No IP address")
         })
         .collect();
-    if normalize_ignoreip_list(&cleaned_ips.join(" ")) != expected_ips {
-        return false;
+    let observed_ips = normalize_ignoreip_list(&cleaned_ips.join(" "));
+    if observed_ips != expected_ips {
+        return Some(format!(
+            "runtime ignoreip: expected {}, observed {}",
+            expected_ips.replace('\n', " "),
+            observed_ips.replace('\n', " ")
+        ));
     }
 
     let Some(expected_backend) = ini_value(content, "backend") else {
-        return false;
+        return Some("missing backend in file".to_string());
     };
     let Ok(dump_out) = ctx.runner.probe("fail2ban-client", &["-d"]) else {
-        return false;
+        return Some("failed to inspect runtime backend via fail2ban-client -d".to_string());
     };
     if !dump_out.success() {
-        return false;
+        return Some("failed to inspect runtime backend via fail2ban-client -d".to_string());
     }
-    if parse_fail2ban_dump_sshd_backend(&dump_out.stdout).as_deref()
-        != Some(expected_backend.as_str())
-    {
-        return false;
+    let observed_backend = parse_fail2ban_dump_sshd_backend(&dump_out.stdout);
+    if observed_backend.as_deref() != Some(expected_backend.as_str()) {
+        return Some(format!(
+            "runtime backend: expected {expected_backend}, observed {}",
+            observed_backend.as_deref().unwrap_or("unknown")
+        ));
     }
 
     if expected_backend == "systemd"
@@ -801,9 +925,9 @@ fn fail2ban_policy_matches(ctx: &ModuleCtx<'_>, content: &str) -> bool {
             .probe("fail2ban-client", &["get", "sshd", "journalmatch"])
             .is_ok_and(|o| o.success())
     {
-        return false;
+        return Some("runtime journalmatch unavailable for systemd backend".to_string());
     }
-    true
+    None
 }
 
 /// Pure-Rust parser for `fail2ban-client -d` lines like `['add', 'sshd', 'systemd']`.
@@ -849,9 +973,17 @@ fn parse_quoted_list_items(inner: &str) -> Vec<String> {
 }
 
 fn verify_fail2ban(ctx: &mut ModuleCtx<'_>) -> Result<bool> {
+    if ctx.reconciler.is_accepted_drift(FAIL2BAN_KEY) {
+        ctx.emit_log(
+            Some(ModuleId::Fail2ban),
+            LogLevel::Ok,
+            "fail2ban configuration matches accepted local drift",
+        );
+        return Ok(true);
+    }
     require_commands(ctx, ModuleId::Fail2ban, &["systemctl"])?;
     let expected = render_fail2ban_config(ctx);
-    if !fail2ban_policy_matches(ctx, &expected) {
+    if fail2ban_policy_mismatch(ctx, &expected).is_some() {
         ctx.emit_log(
             Some(ModuleId::Fail2ban),
             LogLevel::Fail,
