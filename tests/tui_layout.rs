@@ -24,8 +24,11 @@ use vm_init::modules::{NoteRecord, ToolTally};
 use vm_init::orchestrator::{ModuleRunRecord, RunMode, RunSummary};
 use vm_init::output::LogFileSink;
 use vm_init::reconcile::report::{ModuleStatus, StatusJson};
-use vm_init::reconcile::{DiffHunk, DiffLine, DriftDetails, DriftField, DriftFileDiff};
-use vm_init::runtime::{Cancellation, Redactor};
+use vm_init::reconcile::{
+    Baseline, DiffHunk, DiffLine, DriftDetails, DriftField, DriftFileDiff, ReconcileAction,
+    ReconcileOptions, Reconciler,
+};
+use vm_init::runtime::{Cancellation, FileLock, Redactor};
 use vm_init::tui::hit_map::{HitMap, HitTarget, KeyAction};
 use vm_init::tui::layout::{compute_layout, LayoutTier, UiAreas};
 use vm_init::tui::state::{
@@ -35,8 +38,8 @@ use vm_init::tui::state::{
 };
 use vm_init::tui::theme::{Theme, ThemeId};
 use vm_init::tui::{
-    commit_setup_config, finalize_stopping_state, format_tui_exit_recap,
-    install_scoped_panic_restore_hook, render_ui, run_deferred_self_install,
+    commit_setup_config, execute_accept_drift_action, finalize_stopping_state,
+    format_tui_exit_recap, install_scoped_panic_restore_hook, render_ui, run_deferred_self_install,
     run_with_worker_cleanup, ActiveWorker, DeferredSelfInstall, TerminalGuard, TerminalOps,
 };
 
@@ -4966,4 +4969,421 @@ fn tui_drift_deduplicates_by_module_and_key_and_sanitizes_details() {
     assert!(state.mark_drift_accepted(ModuleId::Shell, "shell.account.2"));
     assert!(!state.has_unresolved_acceptable_drifts(ModuleId::Shell));
     assert_eq!(state.unacknowledged_drift_count(), 0);
+}
+
+fn sample_layout(tmp: &TempDir) -> Layout {
+    let prefix = tmp.path().join("opt-vm-init");
+    let bin_dir = tmp.path().join("bin");
+    Layout::new(prefix, bin_dir, false, None)
+}
+
+#[test]
+fn tui_drift_inspector_renders_fields_hunks_resource_pills_and_action_chips_across_tiers() {
+    let shell_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::Shell)
+        .expect("shell index");
+    let mut state = make_finished_clean_state(TuiMode::Apply);
+    state.tick(Duration::from_millis(1600));
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Shell,
+        key: "shell.account.alice".to_string(),
+        resource: "shell configuration for alice (/home/alice/.config/fish/conf.d/90-vm-init.fish)"
+            .to_string(),
+        expected: "expected-alice".to_string(),
+        observed: "observed-alice".to_string(),
+        reason: "local change or unverified previous configuration".to_string(),
+        acceptable: true,
+        details: DriftDetails {
+            fields: vec![DriftField {
+                name: "login_shell".to_string(),
+                expected: "/usr/bin/fish".to_string(),
+                observed: "/bin/bash".to_string(),
+            }],
+            files: vec![DriftFileDiff {
+                path: "/home/alice/.config/fish/conf.d/90-vm-init.fish".to_string(),
+                expected_status: "text (120 bytes)".to_string(),
+                observed_status: "text (132 bytes)".to_string(),
+                hunks: vec![DiffHunk {
+                    header: "@@ -2,4 +2,5 @@".to_string(),
+                    lines: vec![
+                        DiffLine::Context("alias -- ll 'ls -ahlF'".to_string()),
+                        DiffLine::Removed("alias -- cat 'batcat'".to_string()),
+                        DiffLine::Added("alias -- cat 'bat --style=plain'".to_string()),
+                    ],
+                }],
+                truncated: false,
+            }],
+            notes: vec!["local fish alias edit preserved".to_string()],
+        },
+    });
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Shell,
+        key: "shell.account.bob".to_string(),
+        resource: "shell configuration for bob (/home/bob/.config/fish/conf.d/90-vm-init.fish)"
+            .to_string(),
+        expected: "expected-bob".to_string(),
+        observed: "observed-bob".to_string(),
+        reason: "local change or unverified previous configuration".to_string(),
+        acceptable: true,
+        details: DriftDetails {
+            fields: vec![DriftField {
+                name: "login_shell".to_string(),
+                expected: "/usr/bin/fish".to_string(),
+                observed: "/bin/zsh".to_string(),
+            }],
+            files: Vec::new(),
+            notes: Vec::new(),
+        },
+    });
+    state.selected_module_idx = shell_idx;
+    state.activity_collapse = CollapseState::PinnedCollapsed;
+    assert!(state.is_showing_selected_drift());
+
+    let cases = [
+        (Theme::midnight_cobalt(), 120u16, 34u16, true),
+        (Theme::catppuccin_mocha(), 90u16, 24u16, false),
+        (Theme::nordic_slate(), 40u16, 12u16, false),
+        (Theme::no_color(), 120u16, 34u16, true),
+    ];
+
+    for (theme, w, h, assert_full) in cases {
+        let areas = compute_layout(Rect::new(0, 0, w, h), &state);
+        assert_no_overlaps(&areas);
+        let (screen, buf) = render_with_buffer(&state, &theme, w, h);
+
+        if assert_full {
+            for needle in [
+                "Resources:",
+                "Changes:",
+                "login_shell",
+                "/usr/bin/fish",
+                "/bin/bash",
+                "File: /home/alice/.config/fish/conf.d/90-vm-init.fish",
+                "--- expected (vm-init.yml)",
+                "+++ observed (on machine)",
+                "@@ -",
+                "- alias -- cat 'batcat'",
+                "+ alias -- cat 'bat --style=plain'",
+                "Notes:",
+                "local fish alias edit preserved",
+                "[ a Accept drift ]",
+                "[ A Accept all (2) ]",
+            ] {
+                assert!(
+                    screen.contains(needle),
+                    "theme={:?} {w}x{h} missing {needle:?}:\n{screen}",
+                    theme.id
+                );
+            }
+            let hm = state.hit_map.borrow();
+            assert!(
+                !hm.rects_for(|t| *t == HitTarget::SelectDriftResource(0))
+                    .is_empty(),
+                "missing SelectDriftResource(0) hit rect"
+            );
+            assert!(
+                !hm.rects_for(|t| *t == HitTarget::SelectDriftResource(1))
+                    .is_empty(),
+                "missing SelectDriftResource(1) hit rect"
+            );
+            assert!(
+                !hm.rects_for(|t| *t == HitTarget::TriggerKey(KeyAction::AcceptDrift))
+                    .is_empty(),
+                "missing AcceptDrift hit rect"
+            );
+            assert!(
+                !hm.rects_for(|t| *t == HitTarget::TriggerKey(KeyAction::AcceptModuleDrifts))
+                    .is_empty(),
+                "missing AcceptModuleDrifts hit rect"
+            );
+            let footer_line = screen.lines().last().expect("footer row");
+            assert!(
+                footer_line.contains("Accept") && footer_line.contains("Next"),
+                "expected Accept & Next footer pills, got {footer_line:?}"
+            );
+            if theme.is_no_color {
+                for y in 0..buf.area.height {
+                    for x in 0..buf.area.width {
+                        assert_eq!(buf[(x, y)].fg, Color::Reset);
+                        assert_eq!(buf[(x, y)].bg, Color::Reset);
+                    }
+                }
+            }
+        } else {
+            assert!(
+                !screen.trim().is_empty(),
+                "theme={:?} {w}x{h} produced empty frame",
+                theme.id
+            );
+        }
+    }
+}
+
+#[test]
+fn tui_drift_inspector_hides_accept_chip_for_removal_drift_and_shows_guidance() {
+    let ufw_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::Ufw)
+        .expect("ufw index");
+    let mut state = make_finished_clean_state(TuiMode::Apply);
+    state.tick(Duration::from_millis(1600));
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Ufw,
+        key: "ufw.rules".to_string(),
+        resource: "ufw removal".to_string(),
+        expected: "absent".to_string(),
+        observed: "active".to_string(),
+        reason: "local change".to_string(),
+        acceptable: false,
+        details: DriftDetails {
+            fields: vec![DriftField {
+                name: "firewall".to_string(),
+                expected: "absent".to_string(),
+                observed: "active".to_string(),
+            }],
+            files: Vec::new(),
+            notes: Vec::new(),
+        },
+    });
+    state.selected_module_idx = ufw_idx;
+    state.activity_collapse = CollapseState::PinnedCollapsed;
+
+    let (screen, _) = render_with_buffer(&state, &Theme::midnight_cobalt(), 120, 34);
+    assert!(
+        screen.contains("Removal drift cannot be accepted"),
+        "expected removal drift guidance text:\n{screen}"
+    );
+    let hm = state.hit_map.borrow();
+    assert!(
+        hm.rects_for(|t| *t == HitTarget::TriggerKey(KeyAction::AcceptDrift))
+            .is_empty(),
+        "removal drift must NOT register AcceptDrift hit target"
+    );
+    assert!(
+        hm.rects_for(|t| *t == HitTarget::TriggerKey(KeyAction::AcceptModuleDrifts))
+            .is_empty(),
+        "removal drift must NOT register AcceptModuleDrifts hit target"
+    );
+}
+
+#[test]
+fn tui_execute_accept_drift_lock_behavior_and_partial_vs_final_accept() {
+    let tmp = TempDir::new().expect("tempdir");
+    let layout = sample_layout(&tmp);
+    fs::create_dir_all(&layout.state_dir).expect("create state_dir");
+    let lock_path = layout.state_dir.join("run.lock");
+    let mut log_sink: Option<LogFileSink> = None;
+
+    // 1. Already holding run.lock (holds_run_lock = true, TuiMode::Apply): no self-deadlock,
+    // partial accept returns None, final accept returns Some(RunMode::Apply).
+    let external_lock = FileLock::try_acquire(&lock_path).expect("acquire external run.lock");
+    let mut apply_state = make_finished_clean_state(TuiMode::Apply);
+    apply_state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Shell,
+        key: "shell.account.alice".to_string(),
+        resource: "alice fish".to_string(),
+        expected: "d1".to_string(),
+        observed: "o1".to_string(),
+        reason: "local change".to_string(),
+        acceptable: true,
+        details: DriftDetails::default(),
+    });
+    apply_state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Shell,
+        key: "shell.account.bob".to_string(),
+        resource: "bob fish".to_string(),
+        expected: "d2".to_string(),
+        observed: "o2".to_string(),
+        reason: "local change".to_string(),
+        acceptable: true,
+        details: DriftDetails::default(),
+    });
+
+    let partial_res = execute_accept_drift_action(
+        &mut apply_state,
+        &layout,
+        "run-apply-1",
+        true,
+        &mut log_sink,
+        ModuleId::Shell,
+        Some("shell.account.alice"),
+    );
+    assert_eq!(partial_res, None, "partial accept must stay in Inspector");
+    let alice_path = layout
+        .state_dir
+        .join("baselines")
+        .join("shell.account.alice.json");
+    let alice_b: Baseline =
+        serde_json::from_str(&fs::read_to_string(&alice_path).expect("read alice baseline"))
+            .expect("parse alice baseline");
+    assert!(alice_b.accepted_drift);
+    assert_eq!(alice_b.desired, "d1");
+    assert_eq!(alice_b.observed, "o1");
+    assert_eq!(
+        apply_state.drifts[0].resolution,
+        DriftResolution::AcceptedPersisted
+    );
+    assert_eq!(
+        apply_state.drifts[1].resolution,
+        DriftResolution::Unresolved
+    );
+
+    let final_res = execute_accept_drift_action(
+        &mut apply_state,
+        &layout,
+        "run-apply-1",
+        true,
+        &mut log_sink,
+        ModuleId::Shell,
+        Some("shell.account.bob"),
+    );
+    assert_eq!(
+        final_res,
+        Some(RunMode::Apply),
+        "final accept in Apply mode must request single-module Apply re-run"
+    );
+    let bob_path = layout
+        .state_dir
+        .join("baselines")
+        .join("shell.account.bob.json");
+    let bob_b: Baseline =
+        serde_json::from_str(&fs::read_to_string(&bob_path).expect("read bob baseline"))
+            .expect("parse bob baseline");
+    assert!(bob_b.accepted_drift);
+    assert_eq!(bob_b.desired, "d2");
+    assert_eq!(bob_b.observed, "o2");
+
+    // 2. Root Status TUI (holds_run_lock = false) with busy run.lock -> None, no baseline, Err banner.
+    let mut busy_status = make_finished_clean_state(TuiMode::Status).with_is_root(true);
+    busy_status.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Ufw,
+        key: "ufw.rules".to_string(),
+        resource: "ufw".to_string(),
+        expected: "active".to_string(),
+        observed: "inactive".to_string(),
+        reason: "local change".to_string(),
+        acceptable: true,
+        details: DriftDetails::default(),
+    });
+    let busy_res = execute_accept_drift_action(
+        &mut busy_status,
+        &layout,
+        "run-status-busy",
+        false,
+        &mut log_sink,
+        ModuleId::Ufw,
+        Some("ufw.rules"),
+    );
+    assert_eq!(busy_res, None);
+    assert!(
+        !layout
+            .state_dir
+            .join("baselines")
+            .join("ufw.rules.json")
+            .exists(),
+        "busy run.lock must prevent baseline write"
+    );
+    assert_eq!(
+        busy_status.drifts[0].resolution,
+        DriftResolution::Unresolved
+    );
+    let err_banner = busy_status.banner.as_ref().expect("busy lock banner");
+    assert_eq!(err_banner.tone, BannerTone::Err);
+    assert!(
+        err_banner.message.contains("run.lock"),
+        "expected run.lock mention in banner: {}",
+        err_banner.message
+    );
+
+    // 3. Root Status TUI (holds_run_lock = false) with free run.lock -> writes baseline,
+    // releases lock immediately, returns Some(RunMode::Status).
+    drop(external_lock);
+    let free_res = execute_accept_drift_action(
+        &mut busy_status,
+        &layout,
+        "run-status-free",
+        false,
+        &mut log_sink,
+        ModuleId::Ufw,
+        Some("ufw.rules"),
+    );
+    assert_eq!(free_res, Some(RunMode::Status));
+    let ufw_b: Baseline = serde_json::from_str(
+        &fs::read_to_string(layout.state_dir.join("baselines").join("ufw.rules.json"))
+            .expect("read ufw baseline"),
+    )
+    .expect("parse ufw baseline");
+    assert!(ufw_b.accepted_drift);
+    let _reacquired =
+        FileLock::try_acquire(&lock_path).expect("run.lock must be released immediately");
+}
+
+#[test]
+fn tui_accept_drift_persists_inspected_snapshot_so_toctou_edit_redrifts() {
+    let tmp = TempDir::new().expect("tempdir");
+    let layout = sample_layout(&tmp);
+    let mut log_sink: Option<LogFileSink> = None;
+
+    let mut state = make_finished_clean_state(TuiMode::Apply);
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Fail2ban,
+        key: "fail2ban.jail".to_string(),
+        resource: "/etc/fail2ban/jail.local".to_string(),
+        expected: "D1".to_string(),
+        observed: "O1".to_string(),
+        reason: "local change".to_string(),
+        acceptable: true,
+        details: DriftDetails::default(),
+    });
+
+    // Simulate external file edit on disk between inspection and acceptance.
+    let host_file = tmp.path().join("jail.local");
+    fs::write(&host_file, "O2").expect("simulate external edit");
+
+    let res = execute_accept_drift_action(
+        &mut state,
+        &layout,
+        "run-toctou",
+        true,
+        &mut log_sink,
+        ModuleId::Fail2ban,
+        Some("fail2ban.jail"),
+    );
+    assert_eq!(res, Some(RunMode::Apply));
+
+    let saved: Baseline = serde_json::from_str(
+        &fs::read_to_string(
+            layout
+                .state_dir
+                .join("baselines")
+                .join("fail2ban.jail.json"),
+        )
+        .expect("read baseline"),
+    )
+    .expect("parse baseline");
+    assert_eq!(saved.desired, "D1");
+    assert_eq!(
+        saved.observed, "O1",
+        "must persist inspected snapshot O1, not live edited state O2"
+    );
+
+    let mut reconciler = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let observed_now = fs::read_to_string(&host_file).expect("read live file");
+    let action = reconciler
+        .decide_with_details(
+            ModuleId::Fail2ban,
+            "fail2ban.jail",
+            Some("/etc/fail2ban/jail.local"),
+            "D1",
+            &observed_now,
+            false,
+            DriftDetails::default(),
+        )
+        .expect("reconcile decide");
+    assert_eq!(
+        action,
+        ReconcileAction::Drift,
+        "external edit O2 after accepting O1 must immediately re-drift"
+    );
 }

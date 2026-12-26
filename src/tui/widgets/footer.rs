@@ -139,30 +139,7 @@ pub fn render_footer(
                 hit: Some(HitTarget::TriggerKey(KeyAction::RepairFailed)),
             });
         }
-        if !state.drifts.is_empty() {
-            pills.push(FooterPill::standard(
-                "d",
-                "Drift",
-                Some(HitTarget::TriggerKey(KeyAction::FocusDrift)),
-                theme,
-            ));
-            if state.is_showing_selected_drift() {
-                pills.push(FooterPill::standard(
-                    "k",
-                    "Keep",
-                    Some(HitTarget::TriggerKey(KeyAction::KeepDrift)),
-                    theme,
-                ));
-            }
-            if !state.mode.is_readonly() {
-                pills.push(FooterPill::standard(
-                    "r",
-                    "Restore",
-                    Some(HitTarget::TriggerKey(KeyAction::RestoreModule)),
-                    theme,
-                ));
-            }
-        }
+        push_drift_footer_pills(&mut pills, state, theme);
         pills.push(FooterPill::mouse(state, theme));
         pills.push(FooterPill::standard(
             "i",
@@ -248,22 +225,7 @@ pub fn render_footer(
             Some(HitTarget::TriggerKey(KeyAction::OpenEditor)),
             theme,
         ));
-        if !state.drifts.is_empty() {
-            pills.push(FooterPill::standard(
-                "d",
-                "Drift",
-                Some(HitTarget::TriggerKey(KeyAction::FocusDrift)),
-                theme,
-            ));
-            if state.is_showing_selected_drift() {
-                pills.push(FooterPill::standard(
-                    "k",
-                    "Keep",
-                    Some(HitTarget::TriggerKey(KeyAction::KeepDrift)),
-                    theme,
-                ));
-            }
-        }
+        push_drift_footer_pills(&mut pills, state, theme);
         if tier == LayoutTier::Compact {
             pills.push(FooterPill::standard(
                 "m",
@@ -293,30 +255,7 @@ pub fn render_footer(
             theme,
         ));
         pills.push(FooterPill::standard("↑↓", "Select", None, theme));
-        if !state.drifts.is_empty() {
-            pills.push(FooterPill::standard(
-                "d",
-                "Drift",
-                Some(HitTarget::TriggerKey(KeyAction::FocusDrift)),
-                theme,
-            ));
-            if state.is_showing_selected_drift() {
-                pills.push(FooterPill::standard(
-                    "k",
-                    "Keep",
-                    Some(HitTarget::TriggerKey(KeyAction::KeepDrift)),
-                    theme,
-                ));
-            }
-            if !state.mode.is_readonly() {
-                pills.push(FooterPill::standard(
-                    "r",
-                    "Restore",
-                    Some(HitTarget::TriggerKey(KeyAction::RestoreModule)),
-                    theme,
-                ));
-            }
-        }
+        push_drift_footer_pills(&mut pills, state, theme);
         if !state.failed_modules.is_empty() && !state.mode.is_readonly() {
             pills.push(FooterPill {
                 key: "R",
@@ -411,4 +350,52 @@ pub fn render_footer(
         Paragraph::new(Line::from(left_spans)).style(theme.surface_style()),
         area,
     );
+}
+
+fn push_drift_footer_pills(pills: &mut Vec<FooterPill>, state: &AppState, theme: &Theme) {
+    if state.drifts.is_empty() {
+        return;
+    }
+    pills.push(FooterPill::standard(
+        "d",
+        "Drift",
+        Some(HitTarget::TriggerKey(KeyAction::FocusDrift)),
+        theme,
+    ));
+    if state.is_showing_selected_drift() {
+        if state
+            .selected_drift_for_current_module()
+            .is_some_and(|e| state.can_accept_entry(e))
+        {
+            pills.push(FooterPill {
+                key: "a",
+                desc: "Accept",
+                key_style: theme.pill_style(theme.ok),
+                desc_style: theme.dim_style(),
+                hit: Some(HitTarget::TriggerKey(KeyAction::AcceptDrift)),
+            });
+        }
+        if state.drifts_for_module(state.selected_module_id()).len() > 1 {
+            pills.push(FooterPill::standard(
+                "[ ]",
+                "Next",
+                Some(HitTarget::TriggerKey(KeyAction::NextDrift)),
+                theme,
+            ));
+        }
+        pills.push(FooterPill::standard(
+            "k",
+            "Keep",
+            Some(HitTarget::TriggerKey(KeyAction::KeepDrift)),
+            theme,
+        ));
+    }
+    if !state.mode.is_readonly() && state.phase != RunPhase::Setup {
+        pills.push(FooterPill::standard(
+            "r",
+            "Restore",
+            Some(HitTarget::TriggerKey(KeyAction::RestoreModule)),
+            theme,
+        ));
+    }
 }

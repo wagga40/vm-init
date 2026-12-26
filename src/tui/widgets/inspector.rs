@@ -10,6 +10,9 @@ use crate::modules::apt::configured_packages;
 use crate::modules::github_releases::desired_release_keys;
 use crate::modules::shell::shell_required_packages;
 use crate::modules::{is_pkg_protected, protected_apt_packages};
+use crate::reconcile::diff::{
+    compute_unified_hunks, DiffLine, DEFAULT_DIFF_CONTEXT, MAX_DIFF_LINES,
+};
 use crate::tui::hit_map::{HitTarget, KeyAction};
 use crate::tui::state::{
     AppState, BannerTone, DriftEntry, DriftResolution, FinishOutcome, FocusPane,
@@ -971,98 +974,352 @@ fn build_drift_lines(
     width: usize,
     theme: &Theme,
 ) {
-    for (idx, drift) in drifts.iter().enumerate() {
-        if idx > 0 {
-            body_lines.push(Line::default());
+    if drifts.is_empty() {
+        return;
+    }
+
+    let selected_idx = state.selected_drift_idx.min(drifts.len() - 1);
+    let drift = drifts[selected_idx];
+
+    if drifts.len() > 1 {
+        let mut chips: Vec<ChipSpec> = Vec::with_capacity(drifts.len() + 1);
+        chips.push(ChipSpec {
+            label: "Resources: ".to_string(),
+            style: theme.dim_style(),
+            gap_after: 0,
+            hit: None,
+        });
+        for (idx, item) in drifts.iter().enumerate() {
+            let is_sel = idx == selected_idx;
+            let marker = if is_sel { "●" } else { "○" };
+            let short = short_resource_label(&item.resource);
+            let style = match item.resolution {
+                DriftResolution::AcceptedPersisted => {
+                    if is_sel {
+                        theme.pill_style(theme.ok)
+                    } else {
+                        theme.ok_style()
+                    }
+                }
+                DriftResolution::KeptSession => {
+                    if is_sel {
+                        theme.pill_style(theme.accent2)
+                    } else {
+                        theme.accent2_style()
+                    }
+                }
+                DriftResolution::Unresolved => {
+                    if is_sel {
+                        theme.pill_style(theme.warn)
+                    } else {
+                        theme.dim_style()
+                    }
+                }
+            };
+            chips.push(ChipSpec {
+                label: format!("[ {marker} {} {short} ]", idx + 1),
+                style,
+                gap_after: if idx + 1 < drifts.len() { 1 } else { 0 },
+                hit: Some(HitTarget::SelectDriftResource(idx)),
+            });
         }
-        let ack_badge = match drift.resolution {
-            DriftResolution::AcceptedPersisted => {
-                Span::styled(" ✔ ACCEPTED (SAVED) ", theme.pill_style(theme.ok))
-            }
-            DriftResolution::KeptSession => {
-                Span::styled(" ✔ KEPT (SESSION) ", theme.pill_style(theme.accent2))
-            }
-            DriftResolution::Unresolved => Span::styled(" ▲ DRIFT ", theme.pill_style(theme.warn)),
-        };
+        if let Ok(start_y) = u16::try_from(body_lines.len()) {
+            let (res_lines, res_hits) = layout_chip_lines(None, chips, width, start_y, 0);
+            body_lines.extend(res_lines);
+            body_hits.extend(res_hits);
+        }
+        body_lines.push(Line::default());
+    }
+
+    let ack_badge = match drift.resolution {
+        DriftResolution::AcceptedPersisted => {
+            Span::styled(" ✔ ACCEPTED (SAVED) ", theme.pill_style(theme.ok))
+        }
+        DriftResolution::KeptSession => {
+            Span::styled(" ✔ KEPT (SESSION) ", theme.pill_style(theme.accent2))
+        }
+        DriftResolution::Unresolved => Span::styled(" ▲ DRIFT ", theme.pill_style(theme.warn)),
+    };
+    push_wrapped(
+        body_lines,
+        Line::from(vec![
+            ack_badge,
+            Span::styled(
+                format!(" {} ", drift.resource),
+                theme.text_style().add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        width,
+    );
+    push_wrapped(
+        body_lines,
+        Line::from(vec![
+            Span::styled("  Baseline: ", theme.dim_style()),
+            Span::styled(drift.baseline_status.clone(), theme.warn_style()),
+        ]),
+        width,
+    );
+    if drift.resolution == DriftResolution::KeptSession {
         push_wrapped(
             body_lines,
-            Line::from(vec![
-                ack_badge,
-                Span::styled(
-                    format!(" {} ", drift.resource),
+            Line::from(Span::styled(
+                "  Acknowledged for this session only — baseline hashes on disk unchanged.",
+                theme.accent2_style(),
+            )),
+            width,
+        );
+    } else if drift.resolution == DriftResolution::AcceptedPersisted {
+        push_wrapped(
+            body_lines,
+            Line::from(Span::styled(
+                "  Accepted and saved to baseline — future runs will keep this local state.",
+                theme.ok_style(),
+            )),
+            width,
+        );
+    }
+    if !drift.acceptable {
+        push_wrapped(
+            body_lines,
+            Line::from(Span::styled(
+                "  Removal drift cannot be accepted — re-enable the module to keep it, or press r / pass --restore-config to remove it.",
+                theme.accent2_style(),
+            )),
+            width,
+        );
+    }
+
+    if !drift.details.is_empty() {
+        if !drift.details.fields.is_empty() {
+            body_lines.push(Line::default());
+            push_wrapped(
+                body_lines,
+                Line::from(Span::styled(
+                    "  Changes:",
                     theme.text_style().add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            width,
-        );
-        push_wrapped(
-            body_lines,
-            Line::from(vec![
-                Span::styled("  Baseline: ", theme.dim_style()),
-                Span::styled(drift.baseline_status.clone(), theme.warn_style()),
-            ]),
-            width,
-        );
-        if drift.resolution == DriftResolution::KeptSession {
-            push_wrapped(
-                body_lines,
-                Line::from(Span::styled(
-                    "  Acknowledged for this session only — baseline hashes on disk unchanged.",
-                    theme.accent2_style(),
                 )),
                 width,
             );
-        } else if drift.resolution == DriftResolution::AcceptedPersisted {
-            push_wrapped(
-                body_lines,
-                Line::from(Span::styled(
-                    "  Accepted and saved to baseline — future runs will keep this local state.",
-                    theme.ok_style(),
-                )),
-                width,
-            );
+            for field in &drift.details.fields {
+                push_wrapped(
+                    body_lines,
+                    Line::from(vec![
+                        Span::styled(format!("    {}: ", field.name), theme.dim_style()),
+                        Span::styled(field.expected.clone(), theme.err_style()),
+                        Span::styled("  →  ", theme.dim_style()),
+                        Span::styled(field.observed.clone(), theme.warn_style()),
+                    ]),
+                    width,
+                );
+            }
         }
 
-        // 2-way unified text diff
-        for diff_line in build_unified_diff(&drift.expected, &drift.observed) {
-            match diff_line {
-                DiffLine::Expected(text) => push_wrapped(
+        for file in &drift.details.files {
+            body_lines.push(Line::default());
+            push_wrapped(
+                body_lines,
+                Line::from(Span::styled(
+                    format!("  File: {}", file.path),
+                    theme.accent2_style().add_modifier(Modifier::BOLD),
+                )),
+                width,
+            );
+            push_wrapped(
+                body_lines,
+                Line::from(Span::styled(
+                    "  --- expected (vm-init.yml)",
+                    theme.err_style(),
+                )),
+                width,
+            );
+            push_wrapped(
+                body_lines,
+                Line::from(Span::styled(
+                    "  +++ observed (on machine)",
+                    theme.warn_style(),
+                )),
+                width,
+            );
+            if file.hunks.is_empty()
+                && (file.expected_status != file.observed_status || file.truncated)
+            {
+                push_wrapped(
                     body_lines,
-                    Line::from(Span::styled(format!("  - {text}"), theme.err_style())),
+                    Line::from(Span::styled(
+                        format!(
+                            "    status: expected {} | observed {}",
+                            file.expected_status, file.observed_status
+                        ),
+                        theme.dim_style(),
+                    )),
                     width,
-                ),
-                DiffLine::Observed(text) => push_wrapped(
+                );
+            }
+            for hunk in &file.hunks {
+                push_wrapped(
                     body_lines,
-                    Line::from(Span::styled(format!("  + {text}"), theme.warn_style())),
+                    Line::from(Span::styled(
+                        format!("  {}", hunk.header),
+                        theme.accent2_style(),
+                    )),
                     width,
-                ),
-                DiffLine::Context(text) => push_wrapped(
+                );
+                push_diff_lines(body_lines, &hunk.lines, width, theme);
+            }
+            if file.truncated {
+                push_wrapped(
                     body_lines,
-                    Line::from(Span::styled(format!("    {text}"), theme.dim_style())),
+                    Line::from(Span::styled(
+                        format!("  ... (diff truncated at {MAX_DIFF_LINES} lines)"),
+                        theme.dim_style(),
+                    )),
                     width,
-                ),
+                );
+            }
+        }
+
+        if !drift.details.notes.is_empty() {
+            body_lines.push(Line::default());
+            push_wrapped(
+                body_lines,
+                Line::from(Span::styled(
+                    "  Notes:",
+                    theme.dim_style().add_modifier(Modifier::BOLD),
+                )),
+                width,
+            );
+            for note in &drift.details.notes {
+                push_wrapped(
+                    body_lines,
+                    Line::from(Span::styled(format!("    • {note}"), theme.dim_style())),
+                    width,
+                );
+            }
+        }
+    } else {
+        let (hunks, truncated) =
+            compute_unified_hunks(&drift.expected, &drift.observed, DEFAULT_DIFF_CONTEXT);
+        if hunks.is_empty() {
+            push_wrapped(
+                body_lines,
+                Line::from(Span::styled(
+                    format!("  - {}", drift.expected),
+                    theme.err_style(),
+                )),
+                width,
+            );
+            push_wrapped(
+                body_lines,
+                Line::from(Span::styled(
+                    format!("  + {}", drift.observed),
+                    theme.warn_style(),
+                )),
+                width,
+            );
+        } else {
+            for hunk in &hunks {
+                push_wrapped(
+                    body_lines,
+                    Line::from(Span::styled(
+                        format!("  {}", hunk.header),
+                        theme.accent2_style(),
+                    )),
+                    width,
+                );
+                push_diff_lines(body_lines, &hunk.lines, width, theme);
+            }
+            if truncated {
+                push_wrapped(
+                    body_lines,
+                    Line::from(Span::styled(
+                        format!("  ... (diff truncated at {MAX_DIFF_LINES} lines)"),
+                        theme.dim_style(),
+                    )),
+                    width,
+                );
             }
         }
     }
 
     body_lines.push(Line::default());
     let mid = state.selected_module_id();
+    let can_accept_mode = state.can_accept_drift();
+    let can_accept_selected = state.can_accept_entry(drift);
+    let unresolved_acceptable_count = drifts
+        .iter()
+        .filter(|d| d.acceptable && d.resolution != DriftResolution::AcceptedPersisted)
+        .count();
+
+    let mut action_chips: Vec<ChipSpec> = Vec::new();
+    if can_accept_selected {
+        action_chips.push(ChipSpec {
+            label: "[ a Accept drift ]".to_string(),
+            style: theme.pill_style(theme.ok),
+            gap_after: 1,
+            hit: Some(HitTarget::TriggerKey(KeyAction::AcceptDrift)),
+        });
+    }
+    if can_accept_mode && unresolved_acceptable_count > 1 {
+        action_chips.push(ChipSpec {
+            label: format!("[ A Accept all ({unresolved_acceptable_count}) ]"),
+            style: theme.pill_style(theme.ok),
+            gap_after: 1,
+            hit: Some(HitTarget::TriggerKey(KeyAction::AcceptModuleDrifts)),
+        });
+    }
+    if !state.mode.is_readonly() {
+        action_chips.push(ChipSpec {
+            label: "[ r Restore config ]".to_string(),
+            style: theme.pill_style(theme.warn),
+            gap_after: 1,
+            hit: Some(HitTarget::TriggerKey(KeyAction::RestoreModule)),
+        });
+        action_chips.push(ChipSpec {
+            label: "[ k Keep for session ]".to_string(),
+            style: theme.key_pill_style(),
+            gap_after: 0,
+            hit: Some(HitTarget::TriggerKey(KeyAction::KeepDrift)),
+        });
+    } else {
+        action_chips.push(ChipSpec {
+            label: if can_accept_mode {
+                "[ k Keep for session ]".to_string()
+            } else {
+                "[ k Keep for session (read-only) ]".to_string()
+            },
+            style: theme.key_pill_style(),
+            gap_after: 0,
+            hit: Some(HitTarget::TriggerKey(KeyAction::KeepDrift)),
+        });
+    }
+
+    if let Ok(start_y) = u16::try_from(body_lines.len()) {
+        let (action_lines, action_hits) = layout_chip_lines(None, action_chips, width, start_y, 0);
+        body_lines.extend(action_lines);
+        body_hits.extend(action_hits);
+    }
+
     if state.mode.is_readonly() {
-        if let Ok(start_y) = u16::try_from(body_lines.len()) {
-            let (action_lines, action_hits) = layout_chip_lines(
-                None,
-                vec![ChipSpec {
-                    label: " k Keep for session (read-only; baselines unchanged) ".to_string(),
-                    style: theme.key_pill_style(),
-                    gap_after: 0,
-                    hit: Some(HitTarget::TriggerKey(KeyAction::KeepDrift)),
-                }],
+        if !can_accept_mode
+            && drift.acceptable
+            && drift.resolution != DriftResolution::AcceptedPersisted
+        {
+            let label = if state.mode == TuiMode::Status && !state.is_root {
+                "Accept with sudo: "
+            } else {
+                "Accept outside preview: "
+            };
+            push_wrapped(
+                body_lines,
+                Line::from(vec![
+                    Span::styled(label, theme.warn_style()),
+                    Span::styled(
+                        state.format_accept_hint(mid),
+                        theme.text_style().add_modifier(Modifier::BOLD),
+                    ),
+                ]),
                 width,
-                start_y,
-                0,
             );
-            body_lines.extend(action_lines);
-            body_hits.extend(action_hits);
         }
         push_wrapped(
             body_lines,
@@ -1075,30 +1332,58 @@ fn build_drift_lines(
             ]),
             width,
         );
-    } else if let Ok(start_y) = u16::try_from(body_lines.len()) {
-        let (action_lines, action_hits) = layout_chip_lines(
-            None,
-            vec![
-                ChipSpec {
-                    label: " r Restore config (--restore-config) ".to_string(),
-                    style: theme.pill_style(theme.warn),
-                    gap_after: 2,
-                    hit: Some(HitTarget::TriggerKey(KeyAction::RestoreModule)),
-                },
-                ChipSpec {
-                    label: " k Keep for session ".to_string(),
-                    style: theme.key_pill_style(),
-                    gap_after: 0,
-                    hit: Some(HitTarget::TriggerKey(KeyAction::KeepDrift)),
-                },
-            ],
-            width,
-            start_y,
-            0,
-        );
-        body_lines.extend(action_lines);
-        body_hits.extend(action_hits);
     }
+}
+
+fn push_diff_lines(
+    body_lines: &mut Vec<Line<'static>>,
+    diff_lines: &[DiffLine],
+    width: usize,
+    theme: &Theme,
+) {
+    for diff_line in diff_lines {
+        match diff_line {
+            DiffLine::Removed(text) => push_wrapped(
+                body_lines,
+                Line::from(Span::styled(format!("  - {text}"), theme.err_style())),
+                width,
+            ),
+            DiffLine::Added(text) => push_wrapped(
+                body_lines,
+                Line::from(Span::styled(format!("  + {text}"), theme.warn_style())),
+                width,
+            ),
+            DiffLine::Context(text) => push_wrapped(
+                body_lines,
+                Line::from(Span::styled(format!("    {text}"), theme.dim_style())),
+                width,
+            ),
+        }
+    }
+}
+
+fn short_resource_label(resource: &str) -> String {
+    if let Some((_, rest)) = resource.split_once("configuration for ") {
+        if let Some((acct, path_part)) = rest.split_once(" (") {
+            let trimmed_path = path_part.trim_end_matches(')');
+            let base = trimmed_path
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(trimmed_path);
+            return truncate_right(&format!("{acct} ({base})"), 28);
+        }
+    }
+    let label = if resource.contains('/') {
+        resource
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(resource)
+    } else {
+        resource
+    };
+    truncate_right(label, 28)
 }
 
 fn build_summary_lines(
@@ -1277,36 +1562,6 @@ fn build_summary_lines(
             ),
         ]));
     }
-}
-
-enum DiffLine {
-    Expected(String),
-    Observed(String),
-    Context(String),
-}
-
-fn build_unified_diff(expected: &str, observed: &str) -> Vec<DiffLine> {
-    let exp_lines: Vec<&str> = expected.lines().collect();
-    let obs_lines: Vec<&str> = observed.lines().collect();
-    let mut out = Vec::new();
-    let max_len = exp_lines.len().max(obs_lines.len());
-    for i in 0..max_len {
-        match (exp_lines.get(i), obs_lines.get(i)) {
-            (Some(e), Some(o)) if e == o => out.push(DiffLine::Context((*e).to_string())),
-            (Some(e), Some(o)) => {
-                out.push(DiffLine::Expected((*e).to_string()));
-                out.push(DiffLine::Observed((*o).to_string()));
-            }
-            (Some(e), None) => out.push(DiffLine::Expected((*e).to_string())),
-            (None, Some(o)) => out.push(DiffLine::Observed((*o).to_string())),
-            (None, None) => {}
-        }
-    }
-    if out.is_empty() {
-        out.push(DiffLine::Expected(expected.to_string()));
-        out.push(DiffLine::Observed(observed.to_string()));
-    }
-    out
 }
 
 fn preview_config_lines(state: &AppState, module: ModuleId) -> Vec<String> {

@@ -4,7 +4,9 @@ pub mod state;
 pub mod theme;
 pub mod widgets;
 
+use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
@@ -31,14 +33,16 @@ use crate::layout::{ConfigOrigin, Layout};
 use crate::modules::ModuleFlags;
 use crate::orchestrator::{save_setup_config, Orchestrator, RunMode, RunSummary};
 use crate::output::{detect_unicode, EventSink, LogFileSink};
-use crate::runtime::{Cancellation, EnvConfig, RealSystem, Redactor};
+use crate::reconcile::persist_accepted_drift_baseline;
+use crate::runtime::{Cancellation, EnvConfig, FileLock, RealSystem, Redactor, RuntimeError};
 use crate::state::StateStore;
 use crate::update::install_self_if_standalone;
 
 use crate::tui::hit_map::HitTarget;
 use crate::tui::layout::compute_layout;
 use crate::tui::state::{
-    AppState, BannerTone, FinishOutcome, ModuleVisualStatus, RunPhase, TuiMode, UserAction,
+    AppState, BannerTone, DriftResolution, FinishOutcome, ModuleVisualStatus, RunPhase, TuiMode,
+    UserAction,
 };
 use crate::tui::theme::Theme;
 use crate::tui::widgets::{
@@ -604,7 +608,8 @@ pub fn run_tui(initial_mode: TuiMode, mut ctx: TuiLaunchContext) -> Result<i32, 
     )
     .with_inventory(ctx.inventory_load_state.clone())
     .with_purge(ctx.purge)
-    .with_mouse_enabled(ctx.mouse_enabled);
+    .with_mouse_enabled(ctx.mouse_enabled)
+    .with_is_root(ctx.is_root);
 
     if let Some(ref notice) = ctx.update_notice {
         state.push_system_log(None, LogLevel::Info, notice);
@@ -641,6 +646,7 @@ pub fn run_tui(initial_mode: TuiMode, mut ctx: TuiLaunchContext) -> Result<i32, 
                 ctx.verbose,
                 ctx.purge,
                 ctx.cli_users_explicit,
+                ctx.holds_run_lock,
                 &ctx.run_id,
                 &ctx.executable,
                 log_sink,
@@ -718,6 +724,7 @@ fn run_tui_event_loop(
     verbose: bool,
     purge: bool,
     cli_users_explicit: bool,
+    holds_run_lock: bool,
     run_id: &str,
     executable: &str,
     log_sink: &mut Option<LogFileSink>,
@@ -743,6 +750,7 @@ fn run_tui_event_loop(
         verbose,
         purge,
         cli_users_explicit,
+        holds_run_lock,
         run_id,
         executable,
     };
@@ -936,6 +944,148 @@ fn run_tui_event_loop(
     }
 }
 
+/// Persist accepted drift baseline(s) using the exact inspected `(expected, observed)`
+/// snapshot stored in `state.drifts`. Acquires `run.lock` only when `!holds_run_lock`
+/// (root `status` TUI) to avoid self-deadlocking under an active `apply` run lock.
+///
+/// Returns `Some(RunMode::Apply)` or `Some(RunMode::Status)` once all acceptable drifts
+/// on `module` have been persisted so the event loop can spawn a single-module re-run.
+pub fn execute_accept_drift_action(
+    state: &mut AppState,
+    layout: &Layout,
+    run_id: &str,
+    holds_run_lock: bool,
+    log_sink: &mut Option<LogFileSink>,
+    module: ModuleId,
+    target_key: Option<&str>,
+) -> Option<RunMode> {
+    if !state.can_accept_drift() {
+        return None;
+    }
+
+    let targets: Vec<(String, String, String, String)> = state
+        .drifts
+        .iter()
+        .filter(|d| {
+            d.module == module
+                && target_key.is_none_or(|k| d.key == k)
+                && d.acceptable
+                && d.resolution != DriftResolution::AcceptedPersisted
+        })
+        .map(|d| {
+            (
+                d.key.clone(),
+                d.resource.clone(),
+                d.expected.clone(),
+                d.observed.clone(),
+            )
+        })
+        .collect();
+    if targets.is_empty() {
+        return None;
+    }
+
+    let run_lock = if !holds_run_lock {
+        if let Err(err) = ensure_private_dir(&layout.state_dir) {
+            let msg = format!("Cannot prepare state directory for run.lock: {err}");
+            state.set_banner(BannerTone::Err, msg.clone());
+            state.push_system_log(Some(module), LogLevel::Fail, &msg);
+            return None;
+        }
+        match FileLock::try_acquire(&layout.state_dir.join("run.lock")) {
+            Ok(lock) => Some(lock),
+            Err(RuntimeError::LockBusy(_)) => {
+                let msg =
+                    "Another vm-init run is active (run.lock busy) — try again when it finishes";
+                state.set_banner(BannerTone::Err, msg);
+                state.push_system_log(Some(module), LogLevel::Fail, msg);
+                return None;
+            }
+            Err(err) => {
+                let msg = format!("Cannot acquire run.lock: {err}");
+                state.set_banner(BannerTone::Err, msg.clone());
+                state.push_system_log(Some(module), LogLevel::Fail, &msg);
+                return None;
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut persisted: Vec<(String, String)> = Vec::with_capacity(targets.len());
+    let mut persist_err: Option<String> = None;
+    for (key, resource, expected, observed) in targets {
+        match persist_accepted_drift_baseline(&layout.state_dir, run_id, &key, &expected, &observed)
+        {
+            Ok(()) => persisted.push((key, resource)),
+            Err(err) => {
+                persist_err = Some(format!(
+                    "Failed to save accepted drift for {resource}: {err}"
+                ));
+                break;
+            }
+        }
+    }
+
+    // Drop lock immediately after disk writes complete.
+    drop(run_lock);
+
+    for (key, resource) in &persisted {
+        state.mark_drift_accepted(module, key);
+        let msg = format!("{resource}: drift accepted and saved to baseline");
+        state.push_system_log(Some(module), LogLevel::Ok, &msg);
+        if let Some(sink) = log_sink.as_mut() {
+            sink.handle(&AppEvent::LogLine {
+                module: Some(module),
+                level: LogLevel::Ok,
+                message: msg,
+            });
+        }
+    }
+
+    if let Some(err_msg) = persist_err {
+        state.set_banner(BannerTone::Err, err_msg.clone());
+        state.push_system_log(Some(module), LogLevel::Fail, &err_msg);
+        return None;
+    }
+
+    if persisted.len() == 1 {
+        state.set_banner(
+            BannerTone::Ok,
+            format!(
+                "Accepted drift on {} and saved to baseline.",
+                persisted[0].1
+            ),
+        );
+    } else {
+        state.set_banner(
+            BannerTone::Ok,
+            format!(
+                "Accepted {} drift(s) on {} and saved to baseline.",
+                persisted.len(),
+                module.as_str()
+            ),
+        );
+    }
+
+    if !state.has_unresolved_acceptable_drifts(module) {
+        return match state.mode {
+            TuiMode::Apply | TuiMode::RepairFailed => Some(RunMode::Apply),
+            TuiMode::Status if state.is_root => Some(RunMode::Status),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    if !path.exists() {
+        fs::create_dir_all(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_user_action(
     action: UserAction,
@@ -957,7 +1107,56 @@ fn dispatch_user_action(
 ) -> Result<Option<i32>, TuiError> {
     match action {
         UserAction::None => {}
-        UserAction::AcceptDrift { .. } | UserAction::AcceptModuleDrifts(_) => {}
+        UserAction::AcceptDrift { module, key } => {
+            if worker.is_none() {
+                if let Some(next_mode) = execute_accept_drift_action(
+                    state,
+                    spawn_ctx.layout,
+                    run_id,
+                    spawn_ctx.holds_run_lock,
+                    log_sink,
+                    module,
+                    Some(&key),
+                ) {
+                    *last_worker_mode = Some(next_mode);
+                    *worker = start_run_worker(
+                        state,
+                        spawn_ctx,
+                        config_path.as_ref(),
+                        *config_origin,
+                        next_mode,
+                        Some(vec![module]),
+                        false,
+                        next_mode == RunMode::Apply,
+                    );
+                }
+            }
+        }
+        UserAction::AcceptModuleDrifts(module) => {
+            if worker.is_none() {
+                if let Some(next_mode) = execute_accept_drift_action(
+                    state,
+                    spawn_ctx.layout,
+                    run_id,
+                    spawn_ctx.holds_run_lock,
+                    log_sink,
+                    module,
+                    None,
+                ) {
+                    *last_worker_mode = Some(next_mode);
+                    *worker = start_run_worker(
+                        state,
+                        spawn_ctx,
+                        config_path.as_ref(),
+                        *config_origin,
+                        next_mode,
+                        Some(vec![module]),
+                        false,
+                        next_mode == RunMode::Apply,
+                    );
+                }
+            }
+        }
         UserAction::SetMouseCapture(enabled) => {
             guard.set_mouse_capture(enabled)?;
         }
@@ -1086,6 +1285,7 @@ struct WorkerLaunchRef<'a> {
     verbose: bool,
     purge: bool,
     cli_users_explicit: bool,
+    holds_run_lock: bool,
     run_id: &'a str,
     executable: &'a str,
 }
