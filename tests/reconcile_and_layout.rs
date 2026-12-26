@@ -538,6 +538,7 @@ fn state_store_atomic_key_value_roundtrip_and_retry_context() {
             &[ModuleId::Apt, ModuleId::Dns],
             true,
             false,
+            false,
             true,
             false,
             false,
@@ -566,6 +567,7 @@ fn state_store_atomic_key_value_roundtrip_and_retry_context() {
     assert_eq!(failed.failed_modules, vec![ModuleId::Apt, ModuleId::Dns]);
     assert!(failed.force);
     assert!(!failed.restore_config);
+    assert!(!failed.accept_drift);
     assert!(failed.no_upgrade);
 
     // Missing saved config error
@@ -1207,18 +1209,21 @@ fn state_store_persists_purge_and_cli_users_explicit_and_defaults_legacy_false()
             false,
             false,
             false,
+            false,
             true,
             true,
         )
         .unwrap();
     assert_eq!(store.get("last.purge").as_deref(), Some("1"));
     assert_eq!(store.get("last.cli_users_explicit").as_deref(), Some("1"));
+    assert_eq!(store.get("last.accept_drift").as_deref(), Some("0"));
 
     let failed = store.load_failed_run().unwrap();
     assert!(failed.purge);
     assert!(failed.cli_users_explicit);
+    assert!(!failed.accept_drift);
 
-    // Legacy state file without last.purge or last.cli_users_explicit defaults both to false.
+    // Legacy state file without last.purge, last.cli_users_explicit, or last.accept_drift defaults to false.
     let legacy_path = tmp.path().join("legacy/state");
     let legacy_store = StateStore::open(legacy_path);
     legacy_store
@@ -1230,6 +1235,7 @@ fn state_store_persists_purge_and_cli_users_explicit_and_defaults_legacy_false()
     let legacy_failed = legacy_store.load_failed_run().unwrap();
     assert!(!legacy_failed.purge);
     assert!(!legacy_failed.cli_users_explicit);
+    assert!(!legacy_failed.accept_drift);
 }
 
 #[test]

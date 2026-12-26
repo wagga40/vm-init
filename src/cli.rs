@@ -111,6 +111,7 @@ pub struct CliArgs {
     pub fail_fast: bool,
     pub force: bool,
     pub restore_config: bool,
+    pub accept_drift: bool,
     pub purge: bool,
     pub no_upgrade: bool,
     pub progress: ProgressMode,
@@ -217,6 +218,8 @@ struct RawCli {
     force: bool,
     #[arg(long = "restore-config")]
     restore_config: bool,
+    #[arg(long = "accept-drift")]
+    accept_drift: bool,
     #[arg(long = "purge")]
     purge: bool,
     #[arg(long = "no-upgrade")]
@@ -519,6 +522,11 @@ where
             "--restore-config requires apply, setup, plan, or repair failed".to_string(),
         ));
     }
+    if raw.accept_drift && !supports_restore_config(&action) {
+        return Err(CliError::Conflict(
+            "--accept-drift requires apply, setup, plan, or repair failed".to_string(),
+        ));
+    }
     if raw.purge && !supports_restore_config(&action) {
         return Err(CliError::Conflict(
             "--purge requires apply, setup, plan, or repair failed".to_string(),
@@ -530,9 +538,22 @@ where
     let restore_config = raw.restore_config
         || (supports_restore_config(&action)
             && env_flag_enabled(&lookup, "VM_INIT_RESTORE_CONFIG"));
+    let accept_drift = raw.accept_drift
+        || (supports_restore_config(&action) && env_flag_enabled(&lookup, "VM_INIT_ACCEPT_DRIFT"));
     let purge = raw.purge
         || (supports_restore_config(&action) && env_flag_enabled(&lookup, "VM_INIT_PURGE"));
     let no_mouse = raw.no_mouse || env_flag_enabled(&lookup, "VM_INIT_NO_MOUSE");
+
+    if accept_drift && restore_config {
+        return Err(CliError::Conflict(
+            "--accept-drift and --restore-config are mutually exclusive".to_string(),
+        ));
+    }
+    if accept_drift && force {
+        return Err(CliError::Conflict(
+            "--accept-drift and --force are mutually exclusive".to_string(),
+        ));
+    }
 
     if raw.json && action != Action::Status {
         return Err(CliError::Conflict(
@@ -561,6 +582,7 @@ where
         fail_fast: raw.fail_fast,
         force,
         restore_config,
+        accept_drift,
         purge,
         no_upgrade,
         progress: raw.progress,
@@ -622,6 +644,7 @@ fn empty_args(action: Action, raw: &RawCli) -> CliArgs {
         fail_fast: raw.fail_fast,
         force: raw.force,
         restore_config: raw.restore_config,
+        accept_drift: raw.accept_drift,
         purge: raw.purge,
         no_upgrade: raw.no_upgrade,
         progress: raw.progress,
@@ -897,6 +920,12 @@ pub fn render_help(use_color: bool, use_unicode: bool) -> String {
     push_opt(
         &mut out,
         &p,
+        "--accept-drift",
+        "Accept and persist configuration drift for enabled modules",
+    );
+    push_opt(
+        &mut out,
+        &p,
         "--purge",
         "Purge packages and managed service data when removing disabled items",
     );
@@ -1032,7 +1061,7 @@ pub fn render_help(use_color: bool, use_unicode: bool) -> String {
 
     let _ = writeln!(
         out,
-        "\n{}Environment: NO_COLOR / VM_INIT_NO_COLOR disable color, VM_INIT_FORCE_COLOR=1 forces it, VM_INIT_PURGE=1 enables purge, VM_INIT_NO_MOUSE=1 disables TUI mouse capture, VM_INIT_THEME sets theme, VM_INIT_FORGE_URL overrides forge base URL.{}\n",
+        "\n{}Environment: NO_COLOR / VM_INIT_NO_COLOR disable color, VM_INIT_FORCE_COLOR=1 forces it, VM_INIT_ACCEPT_DRIFT=1 accepts drift, VM_INIT_PURGE=1 enables purge, VM_INIT_NO_MOUSE=1 disables TUI mouse capture, VM_INIT_THEME sets theme, VM_INIT_FORGE_URL overrides forge base URL.{}\n",
         p.dim, p.reset
     );
 

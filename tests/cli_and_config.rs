@@ -743,3 +743,172 @@ fn no_mouse_flag_and_env_accepted_globally_and_documented_in_help() {
         "help must document VM_INIT_NO_MOUSE"
     );
 }
+
+#[test]
+fn accept_drift_valid_on_apply_setup_plan_and_repair_failed() {
+    for cmd in [
+        &["apply", "--accept-drift"][..],
+        &["setup", "--accept-drift"][..],
+        &["plan", "--accept-drift"][..],
+        &["repair", "failed", "--accept-drift"][..],
+    ] {
+        let parsed = parse(cmd).unwrap_or_else(|e| panic!("expected ok for {cmd:?}: {e}"));
+        assert!(parsed.accept_drift, "{cmd:?} should set accept_drift=true");
+    }
+}
+
+#[test]
+fn accept_drift_rejected_on_unsupported_actions() {
+    for cmd in [
+        &["status", "--accept-drift"][..],
+        &["update", "--accept-drift"][..],
+        &["list-modules", "--accept-drift"][..],
+        &["write-default-config", "--accept-drift"][..],
+        &["prepare", "--accept-drift"][..],
+        &["confirm-firewall", "--accept-drift"][..],
+        &["repair", "dns", "--accept-drift"][..],
+    ] {
+        let err = parse(cmd).expect_err(&format!("expected Conflict for {cmd:?}"));
+        assert!(
+            matches!(err, vm_init::cli::CliError::Conflict(_)),
+            "expected CliError::Conflict for {cmd:?}, got {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("--accept-drift requires apply, setup, plan, or repair failed"),
+            "unexpected error message for {cmd:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn accept_drift_env_var_applies_only_to_supported_actions() {
+    let mut env = BTreeMap::new();
+    env.insert("VM_INIT_ACCEPT_DRIFT".to_string(), "1".to_string());
+    let lookup = |k: &str| env.get(k).cloned();
+
+    for cmd in [
+        &["vm-init", "apply"][..],
+        &["vm-init", "setup"][..],
+        &["vm-init", "plan"][..],
+        &["vm-init", "repair", "failed"][..],
+    ] {
+        let parsed = parse_args_with_env(cmd.iter().copied(), lookup)
+            .unwrap_or_else(|e| panic!("expected ok for {cmd:?}: {e}"));
+        assert!(
+            parsed.accept_drift,
+            "{cmd:?} should honor VM_INIT_ACCEPT_DRIFT=1"
+        );
+    }
+
+    for cmd in [&["vm-init", "status"][..], &["vm-init", "update"][..]] {
+        let parsed = parse_args_with_env(cmd.iter().copied(), lookup)
+            .unwrap_or_else(|e| panic!("{cmd:?} must not fail with VM_INIT_ACCEPT_DRIFT=1: {e}"));
+        assert!(
+            !parsed.accept_drift,
+            "{cmd:?} must not enable accept_drift from env"
+        );
+    }
+
+    let err = parse_args_with_env(["vm-init", "status", "--accept-drift"], lookup)
+        .expect_err("explicit status --accept-drift must still fail");
+    assert!(matches!(err, vm_init::cli::CliError::Conflict(_)));
+}
+
+#[test]
+fn accept_drift_conflicts_with_restore_config_and_force_cli_and_env() {
+    let empty = BTreeMap::<String, String>::new();
+    let mut env_restore = BTreeMap::new();
+    env_restore.insert("VM_INIT_RESTORE_CONFIG".to_string(), "1".to_string());
+    let mut env_force = BTreeMap::new();
+    env_force.insert("VM_INIT_FORCE".to_string(), "1".to_string());
+    let mut env_accept = BTreeMap::new();
+    env_accept.insert("VM_INIT_ACCEPT_DRIFT".to_string(), "1".to_string());
+    let mut env_both_restore = BTreeMap::new();
+    env_both_restore.insert("VM_INIT_ACCEPT_DRIFT".to_string(), "1".to_string());
+    env_both_restore.insert("VM_INIT_RESTORE_CONFIG".to_string(), "1".to_string());
+    let mut env_both_force = BTreeMap::new();
+    env_both_force.insert("VM_INIT_ACCEPT_DRIFT".to_string(), "1".to_string());
+    env_both_force.insert("VM_INIT_FORCE".to_string(), "1".to_string());
+
+    let cases: &[(&[&str], &BTreeMap<String, String>, &str)] = &[
+        (
+            &["vm-init", "apply", "--accept-drift", "--restore-config"],
+            &empty,
+            "--accept-drift and --restore-config are mutually exclusive",
+        ),
+        (
+            &["vm-init", "apply", "--accept-drift", "--force"],
+            &empty,
+            "--accept-drift and --force are mutually exclusive",
+        ),
+        (
+            &["vm-init", "apply", "--accept-drift"],
+            &env_restore,
+            "--accept-drift and --restore-config are mutually exclusive",
+        ),
+        (
+            &["vm-init", "apply", "--accept-drift"],
+            &env_force,
+            "--accept-drift and --force are mutually exclusive",
+        ),
+        (
+            &["vm-init", "apply", "--restore-config"],
+            &env_accept,
+            "--accept-drift and --restore-config are mutually exclusive",
+        ),
+        (
+            &["vm-init", "apply"],
+            &env_both_restore,
+            "--accept-drift and --restore-config are mutually exclusive",
+        ),
+        (
+            &["vm-init", "apply", "--force"],
+            &env_accept,
+            "--accept-drift and --force are mutually exclusive",
+        ),
+        (
+            &["vm-init", "apply"],
+            &env_both_force,
+            "--accept-drift and --force are mutually exclusive",
+        ),
+    ];
+
+    for (argv, env, expected_msg) in cases {
+        let err = parse_args_with_env(argv.iter().copied(), |k| env.get(k).cloned())
+            .expect_err(&format!("expected Conflict for {argv:?} with env {env:?}"));
+        assert!(
+            matches!(err, vm_init::cli::CliError::Conflict(_)),
+            "expected Conflict for {argv:?}, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains(expected_msg),
+            "expected message containing '{expected_msg}' for {argv:?}, got '{err}'"
+        );
+    }
+
+    // Unsupported actions ignore both env flags without spurious conflict.
+    let status = parse_args_with_env(["vm-init", "status"], |k| env_both_restore.get(k).cloned())
+        .expect("status ignores env accept/restore flags");
+    assert!(!status.accept_drift);
+    assert!(!status.restore_config);
+
+    let status_force =
+        parse_args_with_env(["vm-init", "status"], |k| env_both_force.get(k).cloned())
+            .expect("status ignores env accept_drift against force");
+    assert!(!status_force.accept_drift);
+    assert!(status_force.force);
+}
+
+#[test]
+fn help_output_documents_accept_drift() {
+    let help = render_help(false, false);
+    assert!(
+        help.contains("--accept-drift"),
+        "help must document --accept-drift"
+    );
+    assert!(
+        help.contains("VM_INIT_ACCEPT_DRIFT"),
+        "help must document VM_INIT_ACCEPT_DRIFT"
+    );
+}

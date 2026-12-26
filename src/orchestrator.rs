@@ -516,6 +516,7 @@ impl<'a> Orchestrator<'a> {
             &selected,
             self.flags.force,
             self.flags.restore_config,
+            self.flags.accept_drift,
             self.flags.no_upgrade,
             self.flags.purge,
             self.flags.cli_users_explicit,
@@ -1424,7 +1425,7 @@ impl<'a> Orchestrator<'a> {
                 verify,
                 force: self.flags.force,
                 restore_config: self.flags.restore_config,
-                accept_drift: false,
+                accept_drift: self.flags.accept_drift,
                 verbose: self.flags.verbose,
                 run_id: self.run_id.clone(),
                 config_path: self.config_path.clone(),
@@ -1848,10 +1849,26 @@ pub fn resolve_forge_override(
 pub fn load_failed_run(
     state: &StateStore,
     restore_config_override: bool,
+    accept_drift_override: bool,
 ) -> Result<FailedRun, StateError> {
     let mut failed = state.load_failed_run()?;
+    if restore_config_override && accept_drift_override {
+        return Err(StateError::InvalidEntry(
+            "--accept-drift and --restore-config are mutually exclusive".to_string(),
+        ));
+    }
     if restore_config_override {
         failed.restore_config = true;
+        failed.accept_drift = false;
+    }
+    if accept_drift_override {
+        if failed.force {
+            return Err(StateError::InvalidEntry(
+                "--accept-drift cannot override a saved --force run".to_string(),
+            ));
+        }
+        failed.accept_drift = true;
+        failed.restore_config = false;
     }
     Ok(failed)
 }

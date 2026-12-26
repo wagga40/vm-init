@@ -45,6 +45,7 @@ pub struct FailedRun {
     pub failed_modules: Vec<ModuleId>,
     pub force: bool,
     pub restore_config: bool,
+    pub accept_drift: bool,
     pub no_upgrade: bool,
     pub purge: bool,
     pub cli_users_explicit: bool,
@@ -204,6 +205,7 @@ impl StateStore {
         pending_modules: &[ModuleId],
         force: bool,
         restore_config: bool,
+        accept_drift: bool,
         no_upgrade: bool,
         purge: bool,
         cli_users_explicit: bool,
@@ -259,6 +261,7 @@ impl StateStore {
         let config_str = config_path.to_string_lossy().into_owned();
         let force_str = if force { "1" } else { "0" };
         let restore_str = if restore_config { "1" } else { "0" };
+        let accept_drift_str = if accept_drift { "1" } else { "0" };
         let no_upgrade_str = if no_upgrade { "1" } else { "0" };
         let purge_str = if purge { "1" } else { "0" };
         let cli_users_explicit_str = if cli_users_explicit { "1" } else { "0" };
@@ -269,6 +272,7 @@ impl StateStore {
             ("last.failed", &failed_csv),
             ("last.force", force_str),
             ("last.restore_config", restore_str),
+            ("last.accept_drift", accept_drift_str),
             ("last.no_upgrade", no_upgrade_str),
             ("last.purge", purge_str),
             ("last.cli_users_explicit", cli_users_explicit_str),
@@ -308,6 +312,7 @@ impl StateStore {
             failed_modules,
             force: self.get("last.force").as_deref() == Some("1"),
             restore_config: self.get("last.restore_config").as_deref() == Some("1"),
+            accept_drift: self.get("last.accept_drift").as_deref() == Some("1"),
             no_upgrade: self.get("last.no_upgrade").as_deref() == Some("1"),
             purge: self.get("last.purge").as_deref() == Some("1"),
             cli_users_explicit: self.get("last.cli_users_explicit").as_deref() == Some("1"),

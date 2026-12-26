@@ -546,10 +546,13 @@ fn run_readonly_command(args: &CliArgs, mode: RunMode) -> Result<i32> {
             fail_fast: args.fail_fast,
             force: args.force,
             restore_config: args.restore_config,
+            accept_drift: args.accept_drift,
             no_upgrade: args.no_upgrade,
             verbose: args.verbose,
             purge: args.purge,
             cli_users_explicit,
+            holds_run_lock: false,
+            is_root: is_root(),
             inventory_load_state: inv_state,
             run_id,
             executable: current_executable_name(),
@@ -606,6 +609,7 @@ fn run_readonly_command(args: &CliArgs, mode: RunMode) -> Result<i32> {
             force: args.force,
             no_upgrade: args.no_upgrade,
             restore_config: args.restore_config,
+            accept_drift: args.accept_drift,
             dry_run: mode == RunMode::Plan,
             verify: mode == RunMode::Status,
             verbose: args.verbose,
@@ -662,7 +666,7 @@ fn run_readonly_command(args: &CliArgs, mode: RunMode) -> Result<i32> {
                 },
                 force: args.force,
                 restore_config: args.restore_config,
-                accept_drift: false,
+                accept_drift: args.accept_drift,
                 no_upgrade: args.no_upgrade,
                 verbose: args.verbose,
             },
@@ -699,17 +703,19 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
     let mut effective_only = args.only.clone();
     let mut effective_force = args.force;
     let mut effective_restore = args.restore_config;
+    let mut effective_accept_drift = args.accept_drift;
     let mut effective_no_upgrade = args.no_upgrade;
     let mut effective_purge = args.purge;
     let mut effective_cli_users_explicit = !args.users.is_empty() || args.all_users;
     let mut explicit_cfg = args.config_path.clone();
     if args.action == Action::Repair(RepairTarget::Failed) {
         let state = StateStore::open(layout.state_file.clone());
-        let failed = load_failed_run(&state, args.restore_config)?;
+        let failed = load_failed_run(&state, args.restore_config, args.accept_drift)?;
         explicit_cfg = Some(failed.config_path);
         effective_only = failed.failed_modules;
         effective_force = failed.force;
         effective_restore = failed.restore_config;
+        effective_accept_drift = failed.accept_drift;
         effective_no_upgrade = failed.no_upgrade;
         effective_purge = failed.purge || args.purge;
         effective_cli_users_explicit =
@@ -860,10 +866,13 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
             fail_fast: args.fail_fast,
             force: effective_force,
             restore_config: effective_restore,
+            accept_drift: effective_accept_drift,
             no_upgrade: effective_no_upgrade,
             verbose: args.verbose,
             purge: effective_purge,
             cli_users_explicit: effective_cli_users_explicit,
+            holds_run_lock: true,
+            is_root: is_root(),
             inventory_load_state: inv_state,
             run_id,
             executable: current_executable_name(),
@@ -1013,6 +1022,7 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
             force: effective_force,
             no_upgrade: effective_no_upgrade,
             restore_config: effective_restore,
+            accept_drift: effective_accept_drift,
             dry_run: false,
             verify: false,
             verbose: args.verbose,
@@ -1062,7 +1072,7 @@ fn run_apply_command(args: &CliArgs) -> Result<i32> {
             },
             force: effective_force,
             restore_config: effective_restore,
-            accept_drift: false,
+            accept_drift: effective_accept_drift,
             no_upgrade: effective_no_upgrade,
             verbose: args.verbose,
         },

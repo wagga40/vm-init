@@ -88,6 +88,7 @@ pub struct ModuleFlags {
     pub force: bool,
     pub no_upgrade: bool,
     pub restore_config: bool,
+    pub accept_drift: bool,
     pub dry_run: bool,
     pub verify: bool,
     pub verbose: bool,

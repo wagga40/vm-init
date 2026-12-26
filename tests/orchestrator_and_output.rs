@@ -342,15 +342,134 @@ fn orchestrator_respects_only_skip_fail_fast_and_saves_pending_failed_modules() 
     );
     assert_eq!(state.get("last.failed").as_deref(), Some("ufw,shell"));
 
-    let retry = load_failed_run(&state, false).expect("load_failed_run");
+    let retry = load_failed_run(&state, false, false).expect("load_failed_run");
     assert_eq!(retry.failed_modules, vec![ModuleId::Ufw, ModuleId::Shell]);
     assert!(retry.force);
     assert!(retry.no_upgrade);
     assert!(!retry.restore_config);
+    assert!(!retry.accept_drift);
     assert!(retry.config_path.is_file());
 
-    let retry_override = load_failed_run(&state, true).expect("load_failed_run override");
+    let retry_override = load_failed_run(&state, true, false).expect("load_failed_run override");
     assert!(retry_override.restore_config);
+    assert!(!retry_override.accept_drift);
+}
+
+#[test]
+fn state_store_round_trips_accept_drift_and_repair_failed_overrides() {
+    let temp = TempDir::new().expect("tempdir");
+    let layout = make_layout(&temp);
+    let state = StateStore::open(layout.state_file.clone());
+    let cfg_json = serde_json::json!({"shell": {"enabled": true}});
+
+    state
+        .save_run_context(
+            "run-accept-1",
+            &cfg_json,
+            &["alice".to_string()],
+            &[ModuleId::Shell],
+            false,
+            false,
+            true,
+            true,
+            false,
+            false,
+        )
+        .expect("save_run_context with accept_drift=true");
+    assert_eq!(state.get("last.accept_drift").as_deref(), Some("1"));
+
+    let restored = load_failed_run(&state, false, false).expect("load saved run");
+    assert!(restored.accept_drift);
+    assert!(!restored.restore_config);
+    assert!(!restored.force);
+
+    let restore_override = load_failed_run(&state, true, false).expect("restore override");
+    assert!(restore_override.restore_config);
+    assert!(!restore_override.accept_drift);
+
+    let both_err = load_failed_run(&state, true, true)
+        .expect_err("both restore_config and accept_drift overrides must error");
+    assert!(matches!(
+        both_err,
+        vm_init::state::StateError::InvalidEntry(_)
+    ));
+
+    // Saved run without accept_drift or force can be overridden with accept_drift=true.
+    state
+        .save_run_context(
+            "run-accept-2",
+            &cfg_json,
+            &["alice".to_string()],
+            &[ModuleId::Shell],
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("save_run_context with restore_config=true");
+    assert_eq!(state.get("last.accept_drift").as_deref(), Some("0"));
+    let accept_override = load_failed_run(&state, false, true).expect("accept_drift override");
+    assert!(accept_override.accept_drift);
+    assert!(!accept_override.restore_config);
+
+    // Saved run with force=true rejects accept_drift override.
+    state
+        .save_run_context(
+            "run-accept-3",
+            &cfg_json,
+            &["alice".to_string()],
+            &[ModuleId::Shell],
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("save_run_context with force=true");
+    let force_err = load_failed_run(&state, false, true)
+        .expect_err("accept_drift override on force=true run must error");
+    assert!(matches!(
+        force_err,
+        vm_init::state::StateError::InvalidEntry(_)
+    ));
+
+    // Orchestrator forwards ModuleFlags.accept_drift to save_run_context and ReconcileOptions.
+    let runner = MockSystem::new(&[]);
+    let cfg = config_with_enabled(&[ModuleId::Shell]);
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let modules: Vec<Box<dyn Module>> = vec![Box::new(
+        StubModule::ok(ModuleId::Shell, Arc::clone(&ran)).with_on_apply(|ctx| {
+            assert!(ctx.flags.accept_drift, "module ctx sees accept_drift");
+            assert!(
+                ctx.reconciler.options().accept_drift,
+                "reconciler options sees accept_drift"
+            );
+        }),
+    )];
+    let mut orch = Orchestrator::new(
+        &runner,
+        None,
+        layout.clone(),
+        cfg,
+        sample_accounts(),
+        ModuleFlags {
+            accept_drift: true,
+            ..Default::default()
+        },
+        vec![ModuleId::Shell],
+        vec![],
+        false,
+        Cancellation::new(),
+    )
+    .with_run_id("run-accept-orch")
+    .with_skip_preflight(true)
+    .with_modules(modules);
+    let summary = orch.run_apply().expect("run_apply with accept_drift");
+    assert_eq!(summary.exit_code, 0);
+    assert_eq!(state.get("last.accept_drift").as_deref(), Some("1"));
 }
 
 #[test]
