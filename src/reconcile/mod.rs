@@ -18,8 +18,10 @@ use thiserror::Error;
 use crate::config::ModuleId;
 use crate::events::{AppEvent, LogLevel};
 use crate::layout::write_atomic_file;
+use crate::output::strip_ansi;
 use crate::reconcile::diff::format_drift_summary_lines;
 use crate::reconcile::report::{ModuleConfigSummary, ModuleReportInput, StatusMessage};
+use crate::runtime::Redactor;
 
 pub use diff::{DiffHunk, DiffLine, DriftDetails, DriftField, DriftFileDiff};
 pub use report::{build_status_json, has_failure, has_failure_for_mode, ReportRow, StatusJson};
@@ -408,6 +410,10 @@ impl Reconciler {
             }
         }
 
+        if action == ReconcileAction::Drift && !details.is_empty() {
+            sanitize_drift_details(&mut details);
+        }
+
         match action {
             ReconcileAction::Unchanged => {
                 self.accepted_drift_keys.remove(key);
@@ -705,8 +711,11 @@ impl Reconciler {
         observed: &str,
         reason: &str,
         changed: bool,
-        details: DriftDetails,
+        mut details: DriftDetails,
     ) {
+        if !details.is_empty() {
+            sanitize_drift_details(&mut details);
+        }
         self.rows.push(ReportRow {
             module,
             resource: resource.to_string(),
@@ -903,6 +912,40 @@ pub(crate) fn backup_entry(src: &Path, backup: &Path) -> Result<(), ReconcileErr
         })?;
     }
     Ok(())
+}
+
+fn sanitize_drift_details(details: &mut DriftDetails) {
+    let redactor = Redactor::from_env();
+    let clean = |s: &mut String| {
+        let stripped = strip_ansi(s);
+        let redacted = redactor.redact_line(&stripped);
+        if redacted != *s {
+            *s = redacted;
+        }
+    };
+    for field in &mut details.fields {
+        clean(&mut field.name);
+        clean(&mut field.expected);
+        clean(&mut field.observed);
+    }
+    for file in &mut details.files {
+        clean(&mut file.path);
+        clean(&mut file.expected_status);
+        clean(&mut file.observed_status);
+        for hunk in &mut file.hunks {
+            clean(&mut hunk.header);
+            for line in &mut hunk.lines {
+                match line {
+                    DiffLine::Context(s) | DiffLine::Removed(s) | DiffLine::Added(s) => {
+                        clean(s);
+                    }
+                }
+            }
+        }
+    }
+    for note in &mut details.notes {
+        clean(note);
+    }
 }
 
 fn validate_key(key: &str) -> Result<(), ReconcileError> {

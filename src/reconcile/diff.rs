@@ -434,6 +434,10 @@ pub fn format_drift_summary_lines(
         ));
     }
 
+    for note in &details.notes {
+        lines.push(note.clone());
+    }
+
     for file in &details.files {
         lines.push(format!("--- expected ({})", file.path));
         lines.push(format!("+++ observed ({})", file.path));
@@ -459,10 +463,6 @@ pub fn format_drift_summary_lines(
                 "... (hunk diff truncated at {MAX_DIFF_LINES} lines)"
             ));
         }
-    }
-
-    for note in &details.notes {
-        lines.push(note.clone());
     }
 
     if let Some(limit) = max_diff_lines {

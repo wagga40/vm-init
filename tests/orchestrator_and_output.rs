@@ -2665,3 +2665,106 @@ fn retry_context_and_reconcile_diff_sinks_reflect_accept_drift_and_concise_diff(
     assert_eq!(stderr.trim(), "[dns] [DIFF] DNS config: local change");
     assert!(!stderr.contains("{\"raw\""));
 }
+
+#[test]
+fn plain_sink_and_status_json_receive_sanitized_drift_details() {
+    use vm_init::reconcile::diff::{diff_file_content, DriftDetails, FileObservation};
+    use vm_init::reconcile::{ReconcileOptions, Reconciler};
+
+    struct EnvRestore {
+        prev_gh: Option<String>,
+        prev_github: Option<String>,
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match self.prev_gh.take() {
+                Some(v) => std::env::set_var("GH_TOKEN", v),
+                None => std::env::remove_var("GH_TOKEN"),
+            }
+            match self.prev_github.take() {
+                Some(v) => std::env::set_var("GITHUB_TOKEN", v),
+                None => std::env::remove_var("GITHUB_TOKEN"),
+            }
+        }
+    }
+
+    let gh_secret = "ghp_plain_sink_secret_789";
+    let github_secret = "github_pat_plain_sink_012";
+    let _guard = EnvRestore {
+        prev_gh: std::env::var("GH_TOKEN").ok(),
+        prev_github: std::env::var("GITHUB_TOKEN").ok(),
+    };
+    std::env::set_var("GH_TOKEN", gh_secret);
+    std::env::set_var("GITHUB_TOKEN", github_secret);
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (tx, rx) = unbounded();
+    let mut rec =
+        Reconciler::new(tmp.path().join("state"), ReconcileOptions::default()).with_events(tx);
+
+    let file_diff = diff_file_content(
+        "/etc/app.conf",
+        Some(b"key = safe\n"),
+        FileObservation::Regular(
+            format!("\x1b[33mGH_TOKEN={gh_secret}\x1b[0m\nGITHUB_TOKEN={github_secret}\n")
+                .into_bytes(),
+        ),
+    );
+    rec.decide_with_details(
+        ModuleId::Dns,
+        "dns.sanitized",
+        Some("DNS sanitized"),
+        "D1",
+        "O1",
+        true,
+        DriftDetails {
+            fields: Vec::new(),
+            files: vec![file_diff],
+            notes: Vec::new(),
+        },
+    )
+    .expect("decide_with_details");
+
+    let plain_buf = SharedBuf::default();
+    let mut plain = PlainSink::new(
+        Box::new(plain_buf.clone()),
+        PlainSinkOptions {
+            use_color: false,
+            use_unicode: false,
+            progress: ProgressMode::Plain,
+            verbose: false,
+            mode: RunMode::Apply,
+        },
+    );
+    for event in rx.try_iter() {
+        plain.handle(&event);
+    }
+    let rendered = plain_buf.as_string();
+    assert!(!rendered.contains('\x1b'));
+    assert!(!rendered.contains(gh_secret));
+    assert!(!rendered.contains(github_secret));
+    assert!(rendered.contains("[redacted]"));
+
+    let status = rec.build_status_json(
+        VERSION,
+        "run-redact",
+        "/opt/vm-init/config/vm-init.yml",
+        "sha",
+        &[vm_init::reconcile::report::ModuleReportInput {
+            module: ModuleId::Dns,
+            status: ModuleStatus::Failed,
+            detail: "drifted".to_string(),
+            elapsed_seconds: 0.1,
+            last_outcome: "failed".to_string(),
+            desired_state_override: None,
+        }],
+        &[],
+    );
+    let mut json_out = Vec::new();
+    JsonStatusSink::emit_status_json(&mut json_out, &status).expect("emit status json");
+    let json_text = String::from_utf8(json_out).expect("utf8");
+    assert!(!json_text.contains("\\u001b"));
+    assert!(!json_text.contains(gh_secret));
+    assert!(!json_text.contains(github_secret));
+    assert!(json_text.contains("[redacted]"));
+}

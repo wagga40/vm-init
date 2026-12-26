@@ -2672,3 +2672,187 @@ fn reconcile_helpers_emit_details_and_respect_accepted_drift() {
         .iter()
         .any(|c| c.starts_with("systemctl enable") || c.starts_with("systemctl start")));
 }
+
+#[test]
+fn format_drift_summary_lines_keeps_notes_before_truncation_on_long_file_diff() {
+    let expected: String = (1..=50).map(|i| format!("old_line_{i}\n")).collect();
+    let observed: String = (1..=50).map(|i| format!("new_line_{i}\n")).collect();
+    let file_diff = diff_file_content(
+        "/etc/long.conf",
+        Some(expected.as_bytes()),
+        FileObservation::Regular(observed.into_bytes()),
+    );
+    let note = "YAML configuration changed since drift was accepted".to_string();
+    let details = DriftDetails {
+        fields: vec![DriftField {
+            name: "setting".to_string(),
+            expected: "v2".to_string(),
+            observed: "v1".to_string(),
+        }],
+        files: vec![file_diff],
+        notes: vec![note.clone()],
+    };
+
+    let capped = format_drift_summary_lines(&details, Some(40));
+    assert_eq!(capped.len(), 40);
+    assert!(capped
+        .iter()
+        .any(|l| l == "setting: expected v2 | observed v1"));
+    assert!(
+        capped.iter().any(|l| l == &note),
+        "expected re-trigger note to survive Some(40) truncation: {capped:?}"
+    );
+    assert!(capped.last().is_some_and(|l| l.contains("truncated")));
+
+    // End-to-end through Reconciler::decide_with_details (non-verbose)
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    persist_accepted_drift_baseline(&state_dir, "r1", "dns.long", "D1", "O1").unwrap();
+
+    let (tx, rx) = unbounded();
+    let mut rec = Reconciler::new(state_dir, default_reconcile_opts("r2")).with_events(tx);
+    let action = rec
+        .decide_with_details(
+            ModuleId::Dns,
+            "dns.long",
+            Some("long DNS config"),
+            "D2",
+            "O1",
+            false,
+            DriftDetails {
+                fields: Vec::new(),
+                files: details.files,
+                notes: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert_eq!(action, ReconcileAction::Drift);
+    let logs: Vec<String> = rx
+        .try_iter()
+        .filter_map(|e| match e {
+            AppEvent::LogLine {
+                level: LogLevel::Info,
+                message,
+                ..
+            } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        logs.iter().any(|m| m == &note),
+        "re-trigger note must remain visible in non-verbose LogLines: {logs:?}"
+    );
+    assert!(logs.iter().any(|m| m.contains("truncated")));
+}
+
+#[test]
+fn reconciler_sanitizes_ansi_and_secrets_in_drift_details_and_logs() {
+    struct EnvRestore {
+        prev_gh: Option<String>,
+        prev_github: Option<String>,
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match self.prev_gh.take() {
+                Some(v) => std::env::set_var("GH_TOKEN", v),
+                None => std::env::remove_var("GH_TOKEN"),
+            }
+            match self.prev_github.take() {
+                Some(v) => std::env::set_var("GITHUB_TOKEN", v),
+                None => std::env::remove_var("GITHUB_TOKEN"),
+            }
+        }
+    }
+
+    let gh_secret = "ghp_drift_secret_token_alpha_123";
+    let github_secret = "github_pat_drift_secret_beta_456";
+    let _guard = EnvRestore {
+        prev_gh: std::env::var("GH_TOKEN").ok(),
+        prev_github: std::env::var("GITHUB_TOKEN").ok(),
+    };
+    std::env::set_var("GH_TOKEN", gh_secret);
+    std::env::set_var("GITHUB_TOKEN", github_secret);
+
+    let file_diff = diff_file_content(
+        "/etc/service.conf",
+        Some(b"token = expected\n"),
+        FileObservation::Regular(
+            format!("\x1b[31mGH_TOKEN={gh_secret}\x1b[0m\nGITHUB_TOKEN={github_secret}\n")
+                .into_bytes(),
+        ),
+    );
+    let details = DriftDetails {
+        fields: vec![DriftField {
+            name: "\x1b[1mauth\x1b[0m".to_string(),
+            expected: "clean".to_string(),
+            observed: format!("Bearer {gh_secret}"),
+        }],
+        files: vec![file_diff],
+        notes: vec![format!("\x1b]0;title\x07leak {github_secret}")],
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let (tx, rx) = unbounded();
+    let mut rec =
+        Reconciler::new(tmp.path().join("state"), default_reconcile_opts("r-sec")).with_events(tx);
+    let action = rec
+        .decide_with_details(
+            ModuleId::Dns,
+            "dns.secret",
+            Some("DNS secret"),
+            "D1",
+            "O1",
+            true,
+            details,
+        )
+        .unwrap();
+    assert_eq!(action, ReconcileAction::Drift);
+
+    let events: Vec<_> = rx.try_iter().collect();
+    let log_blob = events
+        .iter()
+        .filter_map(|e| match e {
+            AppEvent::LogLine { message, .. } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!log_blob.contains('\x1b'));
+    assert!(!log_blob.contains(gh_secret));
+    assert!(!log_blob.contains(github_secret));
+    assert!(log_blob.contains("[redacted]"));
+
+    let diff_details = events
+        .iter()
+        .find_map(|e| match e {
+            AppEvent::ReconcileDiff { details, .. } => Some(details),
+            _ => None,
+        })
+        .expect("ReconcileDiff emitted");
+    let diff_json = serde_json::to_string(diff_details).unwrap();
+    assert!(!diff_json.contains("\\u001b"));
+    assert!(!diff_json.contains(gh_secret));
+    assert!(!diff_json.contains(github_secret));
+    assert!(diff_json.contains("[redacted]"));
+
+    let status = rec.build_status_json(
+        "2.1.3",
+        "r-sec",
+        "/opt/vm-init/config/vm-init.yml",
+        "abc",
+        &[ModuleReportInput {
+            module: ModuleId::Dns,
+            status: ModuleStatus::Failed,
+            detail: "drifted".to_string(),
+            elapsed_seconds: 0.1,
+            last_outcome: "failed".to_string(),
+            desired_state_override: None,
+        }],
+        &[],
+    );
+    let status_json = serde_json::to_string(&status).unwrap();
+    assert!(!status_json.contains("\\u001b"));
+    assert!(!status_json.contains(gh_secret));
+    assert!(!status_json.contains(github_secret));
+    assert!(status_json.contains("[redacted]"));
+}
