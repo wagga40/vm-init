@@ -3949,3 +3949,760 @@ fn apt_remove_packages_short_circuits_when_apt_blocked() {
         sys.recorded()
     );
 }
+
+#[test]
+fn docker_drift_emits_repo_service_group_details_and_accept_drift_verifies() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let config = load_and_validate("docker:\n  enabled: true\n").expect("cfg");
+    let alice = TargetAccount {
+        name: "alice".to_string(),
+        uid: 1000,
+        gid: 1000,
+        home: PathBuf::from("/home/alice"),
+        shell: "/bin/bash".to_string(),
+    };
+    let users = vec![alice.clone()];
+    let alice_key = vm_init::modules::docker::docker_group_key(&alice);
+
+    let alice_in_docker = std::rc::Rc::new(RefCell::new(false));
+    let docker_active = std::rc::Rc::new(RefCell::new(false));
+    let docker_enabled_state = std::rc::Rc::new(RefCell::new("disabled".to_string()));
+    let docker_info_ok = std::rc::Rc::new(RefCell::new(true));
+    let docker_pkg_installed = std::rc::Rc::new(RefCell::new(true));
+
+    let make_sys = || {
+        let a_probe = alice_in_docker.clone();
+        let en_probe = docker_enabled_state.clone();
+        let info_probe = docker_info_ok.clone();
+        let pkg_probe = docker_pkg_installed.clone();
+        let pkg_apt = docker_pkg_installed.clone();
+        let a_run = alice_in_docker.clone();
+        let act_status = docker_active.clone();
+        let en_status = docker_enabled_state.clone();
+
+        FakeSystem::new(&[
+            "apt-get",
+            "dpkg",
+            "dpkg-query",
+            "systemctl",
+            "gpg",
+            "docker",
+            "getent",
+        ])
+        .with_probe(move |prog, args| match (prog, args.first().copied()) {
+            ("lsb_release", Some("-cs")) => ok_out("noble\n"),
+            ("dpkg-query", _) => {
+                if *pkg_probe.borrow() {
+                    if args.get(1).is_some_and(|f| f.contains("Version")) {
+                        ok_out("install ok installed\t27.0.0\n")
+                    } else {
+                        ok_out("install ok installed\n")
+                    }
+                } else {
+                    fail_out(1, "not installed")
+                }
+            }
+            ("getent", Some("passwd")) => ok_out("alice:x:1000:1000::/home/alice:/bin/bash\n"),
+            ("id", Some("-nG")) => {
+                if *a_probe.borrow() {
+                    ok_out("alice docker\n")
+                } else {
+                    ok_out("alice\n")
+                }
+            }
+            ("systemctl", Some("is-enabled")) => ok_out(&format!("{}\n", en_probe.borrow())),
+            _ => ok_out(""),
+        })
+        .with_run(move |prog, args| match (prog, args) {
+            ("usermod", ["-aG", "docker", "alice"]) => {
+                *a_run.borrow_mut() = true;
+                ok_out("")
+            }
+            ("docker", ["info"]) => {
+                if *info_probe.borrow() {
+                    ok_out("ok\n")
+                } else {
+                    fail_out(1, "daemon unreachable")
+                }
+            }
+            ("docker", ["compose", "version"]) => ok_out("Docker Compose version v2.29.0\n"),
+            _ => ok_out(""),
+        })
+        .with_apt(move |args| {
+            if args.first() == Some(&"install") && args.contains(&"docker-ce") {
+                *pkg_apt.borrow_mut() = true;
+            }
+            ok_out("")
+        })
+        .with_status(move |prog, args| match (prog, args) {
+            ("systemctl", ["enable", "docker"]) => {
+                *en_status.borrow_mut() = "enabled".to_string();
+                0
+            }
+            ("systemctl", ["start", "docker"]) => {
+                *act_status.borrow_mut() = true;
+                0
+            }
+            ("systemctl", ["is-active", "--quiet", "docker"]) => {
+                if *act_status.borrow() {
+                    0
+                } else {
+                    3
+                }
+            }
+            ("systemctl", ["is-enabled", "--quiet", "docker"]) => {
+                if *en_status.borrow() == "enabled" {
+                    0
+                } else {
+                    1
+                }
+            }
+            _ => 0,
+        })
+        .with_download(|_, dest| {
+            fs::write(dest, b"FAKE-DOCKER-BINARY-GPG-KEY").expect("write key");
+            Ok(())
+        })
+    };
+
+    let docker_mod = module_by_id(ModuleId::Docker);
+    let mut inv = Inventory::default();
+
+    // Seed clean baselines via normal apply.
+    {
+        let sys = make_sys();
+        let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &config,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &users,
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            docker_mod.apply(&mut ctx).expect("seed apply"),
+            ModuleOutcome::Ok
+        );
+    }
+
+    // Introduce drift in repo list, service, and group membership.
+    let list_path = tmp.path().join("etc/apt/sources.list.d/docker.list");
+    let custom_repo = "deb [arch=amd64] https://mirror.example.internal/docker noble stable\n";
+    fs::write(&list_path, custom_repo).expect("write custom docker.list");
+    *docker_enabled_state.borrow_mut() = "disabled".to_string();
+    *docker_active.borrow_mut() = false;
+    *docker_info_ok.borrow_mut() = false;
+    *alice_in_docker.borrow_mut() = false;
+
+    // Inspect emits structured DriftDetails for repo, service, and group.
+    let (tx, rx) = unbounded();
+    {
+        let sys = make_sys();
+        let mut rec = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                ..ReconcileOptions::default()
+            },
+        )
+        .with_events(tx.clone());
+        let mut ctx = make_ctx(
+            &config,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &users,
+            ModuleFlags::default(),
+            Some(&tx),
+            Some(tmp.path().to_path_buf()),
+        );
+        docker_mod.inspect(&mut ctx).expect("inspect drifted");
+    }
+    drop(tx);
+    let diffs: Vec<_> = rx
+        .iter()
+        .filter_map(|ev| match ev {
+            AppEvent::ReconcileDiff {
+                key,
+                acceptable,
+                details,
+                ..
+            } => Some((key, acceptable, details)),
+            _ => None,
+        })
+        .collect();
+
+    let repo_diff = diffs
+        .iter()
+        .find(|(k, _, _)| k == "docker.repository")
+        .expect("docker.repository diff");
+    assert!(repo_diff.1, "enabled repo drift must be acceptable");
+    assert!(
+        repo_diff.2.files.iter().any(|f| {
+            f.path.ends_with("docker.list")
+                && f.hunks.iter().any(|h| {
+                    h.lines.iter().any(|l| {
+                        matches!(l, vm_init::reconcile::DiffLine::Added(s) if s.contains("mirror.example.internal"))
+                    }) && h.lines.iter().any(|l| {
+                        matches!(l, vm_init::reconcile::DiffLine::Removed(s) if s.contains("download.docker.com"))
+                    })
+                })
+        }),
+        "expected docker.list unified diff, got: {:?}",
+        repo_diff.2
+    );
+
+    let svc_diff = diffs
+        .iter()
+        .find(|(k, _, _)| k == "docker.service.docker")
+        .expect("docker.service.docker diff");
+    assert!(svc_diff.1, "enabled service drift must be acceptable");
+    assert!(
+        svc_diff.2.fields.iter().any(|f| {
+            f.name == "systemd unit docker" && f.expected == "enabled" && f.observed == "disabled"
+        }),
+        "expected systemd unit docker field, got: {:?}",
+        svc_diff.2
+    );
+
+    let grp_diff = diffs
+        .iter()
+        .find(|(k, _, _)| k == &alice_key)
+        .expect("docker.group diff");
+    assert!(grp_diff.1, "enabled group drift must be acceptable");
+    assert!(
+        grp_diff.2.fields.iter().any(|f| {
+            f.name == "docker group (alice)" && f.expected == "present" && f.observed == "absent"
+        }),
+        "expected docker group (alice) field, got: {:?}",
+        grp_diff.2
+    );
+
+    // Apply with accept_drift=true preserves custom repo, skips usermod & systemctl mutations,
+    // and still installs missing docker packages while marking inventory.docker.managed = true.
+    *docker_pkg_installed.borrow_mut() = false;
+    inv.docker.managed = false;
+    let apply_sys = make_sys();
+    {
+        let mut rec = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                accept_drift: true,
+                ..ReconcileOptions::default()
+            },
+        );
+        let mut ctx = make_ctx(
+            &config,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &apply_sys,
+            &users,
+            ModuleFlags {
+                accept_drift: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            docker_mod.apply(&mut ctx).expect("apply accept_drift"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&list_path).expect("read list"),
+        custom_repo
+    );
+    let calls = apply_sys.recorded();
+    assert!(!calls.iter().any(|c| c.program == "usermod"));
+    assert!(!calls.iter().any(|c| {
+        c.program == "systemctl"
+            && matches!(
+                c.args.first().map(String::as_str),
+                Some("unmask" | "enable" | "start")
+            )
+    }));
+    assert!(calls
+        .iter()
+        .any(|c| { c.kind == "run_apt" && c.args.first().map(String::as_str) == Some("install") }));
+    assert!(inv.docker.managed);
+    assert!(inv.docker.installed_packages.contains("docker-ce"));
+
+    // Subsequent inspect + verify (without accept_drift) stay quiet and pass.
+    let (vtx, vrx) = unbounded();
+    {
+        let sys = make_sys();
+        let mut rec = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                verify: true,
+                ..ReconcileOptions::default()
+            },
+        )
+        .with_events(vtx.clone());
+        let mut ctx = make_ctx(
+            &config,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &users,
+            ModuleFlags {
+                verify: true,
+                ..ModuleFlags::default()
+            },
+            Some(&vtx),
+            Some(tmp.path().to_path_buf()),
+        );
+        docker_mod.inspect(&mut ctx).expect("re-inspect");
+        assert!(docker_mod.verify(&mut ctx).expect("verify accepted"));
+    }
+    drop(vtx);
+    assert!(
+        !vrx.iter()
+            .any(|ev| matches!(ev, AppEvent::ReconcileDiff { .. })),
+        "accepted drift must not re-emit ReconcileDiff"
+    );
+
+    // Removal drift (dropped user + service removal) uses acceptable=false.
+    let cfg_dropped = load_and_validate("users: [bob]\ndocker:\n  enabled: true\n").expect("cfg");
+    *alice_in_docker.borrow_mut() = true;
+    *docker_enabled_state.borrow_mut() = "masked".to_string();
+    let cfg_off = load_and_validate("docker:\n  enabled: false\n").expect("cfg off");
+    let (rtx, rrx) = unbounded();
+    {
+        let sys = make_sys();
+        let mut rec = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                accept_drift: true,
+                ..ReconcileOptions::default()
+            },
+        )
+        .with_events(rtx.clone());
+        let mut ctx = make_ctx(
+            &cfg_dropped,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                accept_drift: true,
+                ..ModuleFlags::default()
+            },
+            Some(&rtx),
+            Some(tmp.path().to_path_buf()),
+        );
+        docker_mod.inspect(&mut ctx).expect("inspect dropped user");
+
+        let mut ctx_off = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                accept_drift: true,
+                ..ModuleFlags::default()
+            },
+            Some(&rtx),
+            Some(tmp.path().to_path_buf()),
+        );
+        docker_mod
+            .inspect_remove(&mut ctx_off)
+            .expect("inspect_remove");
+    }
+    drop(rtx);
+    let remove_diffs: Vec<_> = rrx
+        .iter()
+        .filter_map(|ev| match ev {
+            AppEvent::ReconcileDiff {
+                key,
+                acceptable,
+                details,
+                ..
+            } => Some((key, acceptable, details)),
+            _ => None,
+        })
+        .collect();
+    let grp_rm = remove_diffs
+        .iter()
+        .find(|(k, _, _)| k == &alice_key)
+        .expect("dropped user removal diff");
+    assert!(
+        !grp_rm.1,
+        "dropped user removal drift must not be acceptable"
+    );
+    assert!(
+        grp_rm
+            .2
+            .fields
+            .iter()
+            .any(|f| f.name == "docker group (alice)"),
+        "expected docker group (alice) detail on removal, got: {:?}",
+        grp_rm.2
+    );
+    let svc_rm = remove_diffs
+        .iter()
+        .find(|(k, _, _)| k == "docker.service.docker")
+        .expect("service removal diff");
+    assert!(!svc_rm.1, "service removal drift must not be acceptable");
+    assert!(
+        svc_rm
+            .2
+            .fields
+            .iter()
+            .any(|f| f.name == "systemd unit docker"),
+        "expected systemd unit docker detail on removal, got: {:?}",
+        svc_rm.2
+    );
+}
+
+#[test]
+fn yazi_and_gh_accept_repo_drift_completes_package_install() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_file.clone());
+    let cfg = load_and_validate(
+        r#"
+yazi:
+  enabled: true
+github_tools:
+  enabled: true
+  gh: true
+  act: false
+"#,
+    )
+    .expect("cfg");
+    let cfg_off = load_and_validate(
+        r#"
+yazi:
+  enabled: false
+github_tools:
+  enabled: false
+"#,
+    )
+    .expect("cfg off");
+
+    let yazi_installed = std::rc::Rc::new(RefCell::new(true));
+    let gh_installed = std::rc::Rc::new(RefCell::new(true));
+    let make_sys = || {
+        let yp = yazi_installed.clone();
+        let gp = gh_installed.clone();
+        let ya = yazi_installed.clone();
+        let ga = gh_installed.clone();
+        FakeSystem::new(&["apt-get", "dpkg", "dpkg-query", "gpg", "gh"])
+            .with_probe(move |prog, args| match (prog, args.last().copied()) {
+                ("dpkg-query", Some("yazi")) => {
+                    if *yp.borrow() {
+                        ok_out("install ok installed\t0.4.0\n")
+                    } else {
+                        fail_out(1, "not installed")
+                    }
+                }
+                ("dpkg-query", Some("gh")) => {
+                    if *gp.borrow() {
+                        ok_out("install ok installed\t2.60.0\n")
+                    } else {
+                        fail_out(1, "not installed")
+                    }
+                }
+                ("dpkg-query", _) => ok_out("install ok installed\t1.0\n"),
+                ("gh", Some("--version")) => ok_out("gh version 2.60.0 (2024-11-01)\n"),
+                _ => ok_out(""),
+            })
+            .with_apt(move |args| {
+                if args.first() == Some(&"install") {
+                    if args.contains(&"yazi") {
+                        *ya.borrow_mut() = true;
+                    }
+                    if args.contains(&"gh") {
+                        *ga.borrow_mut() = true;
+                    }
+                }
+                ok_out("")
+            })
+            .with_download(|_, dest| {
+                fs::write(dest, b"FAKE-BINARY-GPG-KEY").expect("write key");
+                Ok(())
+            })
+    };
+
+    let yazi_mod = module_by_id(ModuleId::Yazi);
+    let gh_mod = module_by_id(ModuleId::GithubTools);
+    let mut inv = Inventory::default();
+
+    // Seed baselines via normal apply.
+    {
+        let sys = make_sys();
+        let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            yazi_mod.apply(&mut ctx).expect("yazi seed"),
+            ModuleOutcome::Ok
+        );
+        assert_eq!(gh_mod.apply(&mut ctx).expect("gh seed"), ModuleOutcome::Ok);
+    }
+
+    // Drift both repo .list files (and remove yazi keyring to verify yazi::verify suppresses the incomplete warning once accepted).
+    let yazi_list = tmp.path().join("etc/apt/sources.list.d/yazi.list");
+    let yazi_keyring = tmp.path().join("usr/share/keyrings/yazi-keyring.gpg");
+    let gh_list = tmp.path().join("etc/apt/sources.list.d/github-cli.list");
+    let custom_yazi = "deb [arch=amd64] https://mirror.example.internal/yazi stable main\n";
+    let custom_gh = "deb [arch=amd64] https://mirror.example.internal/gh stable main\n";
+    fs::write(&yazi_list, custom_yazi).expect("write yazi.list");
+    fs::remove_file(&yazi_keyring).expect("remove yazi keyring");
+    fs::write(&gh_list, custom_gh).expect("write github-cli.list");
+
+    // Inspect emits unified .list diffs with acceptable=true.
+    let (tx, rx) = unbounded();
+    {
+        let sys = make_sys();
+        let mut rec = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                ..ReconcileOptions::default()
+            },
+        )
+        .with_events(tx.clone());
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            Some(&tx),
+            Some(tmp.path().to_path_buf()),
+        );
+        yazi_mod.inspect(&mut ctx).expect("yazi inspect");
+        gh_mod.inspect(&mut ctx).expect("gh inspect");
+    }
+    drop(tx);
+    let diffs: Vec<_> = rx
+        .iter()
+        .filter_map(|ev| match ev {
+            AppEvent::ReconcileDiff {
+                key,
+                acceptable,
+                details,
+                ..
+            } => Some((key, acceptable, details)),
+            _ => None,
+        })
+        .collect();
+    for (key, list_suffix) in [
+        ("yazi.repository", "yazi.list"),
+        ("github_tools.repository", "github-cli.list"),
+    ] {
+        let d = diffs
+            .iter()
+            .find(|(k, _, _)| k == key)
+            .unwrap_or_else(|| panic!("missing diff for {key}"));
+        assert!(d.1, "{key} drift must be acceptable");
+        assert!(
+            d.2.files.iter().any(|f| {
+                f.path.ends_with(list_suffix)
+                    && f.hunks.iter().any(|h| {
+                        h.lines.iter().any(|l| {
+                            matches!(l, vm_init::reconcile::DiffLine::Added(s) if s.contains("mirror.example.internal"))
+                        })
+                    })
+            }),
+            "expected unified diff for {list_suffix}, got: {:?}",
+            d.2
+        );
+    }
+
+    // Apply with accept_drift=true accepts repo drift and proceeds to install yazi and gh.
+    *yazi_installed.borrow_mut() = false;
+    *gh_installed.borrow_mut() = false;
+    inv.yazi = Default::default();
+    inv.github_tools = Default::default();
+    {
+        let sys = make_sys();
+        let mut rec = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                accept_drift: true,
+                ..ReconcileOptions::default()
+            },
+        );
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                accept_drift: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            yazi_mod.apply(&mut ctx).expect("yazi apply"),
+            ModuleOutcome::Ok
+        );
+        assert_eq!(gh_mod.apply(&mut ctx).expect("gh apply"), ModuleOutcome::Ok);
+    }
+    assert_eq!(
+        fs::read_to_string(&yazi_list).expect("read yazi"),
+        custom_yazi
+    );
+    assert_eq!(fs::read_to_string(&gh_list).expect("read gh"), custom_gh);
+    assert!(inv.yazi.managed && inv.yazi.installed_package);
+    assert!(
+        inv.github_tools.managed
+            && inv.github_tools.gh_managed
+            && inv.github_tools.gh_installed_package
+    );
+
+    // Subsequent inspect + verify pass cleanly without ReconcileDiff or repo-incomplete warning.
+    let (vtx, vrx) = unbounded();
+    {
+        let sys = make_sys();
+        let mut rec = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                verify: true,
+                ..ReconcileOptions::default()
+            },
+        )
+        .with_events(vtx.clone());
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                verify: true,
+                ..ModuleFlags::default()
+            },
+            Some(&vtx),
+            Some(tmp.path().to_path_buf()),
+        );
+        yazi_mod.inspect(&mut ctx).expect("yazi re-inspect");
+        gh_mod.inspect(&mut ctx).expect("gh re-inspect");
+        assert!(yazi_mod.verify(&mut ctx).expect("yazi verify"));
+        assert!(gh_mod.verify(&mut ctx).expect("gh verify"));
+    }
+    drop(vtx);
+    let vevents: Vec<_> = vrx.iter().collect();
+    assert!(!vevents
+        .iter()
+        .any(|ev| matches!(ev, AppEvent::ReconcileDiff { .. })));
+    assert!(!vevents.iter().any(|ev| matches!(
+        ev,
+        AppEvent::LogLine {
+            level: LogLevel::Warn,
+            message,
+            ..
+        } if message.contains("yazi apt repository incomplete")
+    )));
+
+    // Removal drift is NOT accepted even with accept_drift=true.
+    let (rtx, rrx) = unbounded();
+    {
+        let sys = make_sys();
+        let mut rec = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                accept_drift: true,
+                ..ReconcileOptions::default()
+            },
+        )
+        .with_events(rtx.clone());
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags {
+                accept_drift: true,
+                ..ModuleFlags::default()
+            },
+            Some(&rtx),
+            Some(tmp.path().to_path_buf()),
+        );
+        yazi_mod
+            .inspect_remove(&mut ctx)
+            .expect("yazi inspect_remove");
+        gh_mod.inspect_remove(&mut ctx).expect("gh inspect_remove");
+        assert!(rec
+            .rows()
+            .iter()
+            .any(|r| r.resource == "yazi.repository" && r.state == ResourceState::Drifted));
+        assert!(rec
+            .rows()
+            .iter()
+            .any(|r| r.resource == "github_tools.repository" && r.state == ResourceState::Drifted));
+    }
+    drop(rtx);
+    let rdiffs: Vec<_> = rrx
+        .iter()
+        .filter_map(|ev| match ev {
+            AppEvent::ReconcileDiff {
+                key,
+                acceptable,
+                details,
+                ..
+            } => Some((key, acceptable, details)),
+            _ => None,
+        })
+        .collect();
+    for key in ["yazi.repository", "github_tools.repository"] {
+        let d = rdiffs
+            .iter()
+            .find(|(k, _, _)| k == key)
+            .unwrap_or_else(|| panic!("missing removal diff for {key}"));
+        assert!(!d.1, "{key} removal drift must not be acceptable");
+        assert!(
+            !d.2.files.is_empty(),
+            "{key} removal diff must include file diff"
+        );
+    }
+}

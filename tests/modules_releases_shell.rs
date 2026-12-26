@@ -3785,3 +3785,504 @@ shell:
         alias_entry.reason
     );
 }
+
+#[test]
+fn shell_drift_emits_safe_file_diff_and_accept_drift_verifies() {
+    let tmp = tempdir().expect("tempdir");
+    let sys_root = tmp.path().join("sys");
+    let alice_home = sys_root.join("home/alice");
+    let bob_home = sys_root.join("home/bob");
+    fs::create_dir_all(&alice_home).expect("mkdir alice");
+    fs::create_dir_all(&bob_home).expect("mkdir bob");
+    write_fake_shell(&sys_root, "fish");
+    write_fake_shell(&sys_root, "bash");
+
+    let alice_shell = Arc::new(Mutex::new("/usr/bin/fish".to_string()));
+    let bob_shell = Arc::new(Mutex::new("/usr/bin/fish".to_string()));
+    let fisher_updates = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let alice_home_s = alice_home.to_string_lossy().into_owned();
+    let bob_home_s = bob_home.to_string_lossy().into_owned();
+    let alice = TargetAccount {
+        name: "alice".to_string(),
+        uid: 1000,
+        gid: 1000,
+        home: alice_home.clone(),
+        shell: "/usr/bin/fish".to_string(),
+    };
+    let bob = TargetAccount {
+        name: "bob".to_string(),
+        uid: 1001,
+        gid: 1001,
+        home: bob_home.clone(),
+        shell: "/usr/bin/fish".to_string(),
+    };
+    let users = vec![alice.clone(), bob.clone()];
+
+    let make_runner = || {
+        let as_p = alice_shell.clone();
+        let bs_p = bob_shell.clone();
+        let ah = alice_home_s.clone();
+        let bh = bob_home_s.clone();
+        let fu = fisher_updates.clone();
+        FakeSystem::new(&["chsh", "getent", "fish", "bat"])
+            .with_disk_user_writes()
+            .with_probe(move |prog, args| {
+                if prog == "getent" && args == ["passwd", "alice"] {
+                    let sh = as_p.lock().expect("alice shell").clone();
+                    return ok_out(&format!("alice:x:1000:1000::{ah}:{sh}\n"));
+                }
+                if prog == "getent" && args == ["passwd", "bob"] {
+                    let sh = bs_p.lock().expect("bob shell").clone();
+                    return ok_out(&format!("bob:x:1001:1001::{bh}:{sh}\n"));
+                }
+                if prog == "dpkg-query" {
+                    return ok_out("install ok installed");
+                }
+                ok_out("")
+            })
+            .with_run_as_user(move |acct, prog, args| {
+                if prog == "fish" && args.first() == Some(&"-c") && args[1] == "fisher update" {
+                    fu.lock().expect("fisher updates").push(acct.name.clone());
+                }
+                ok_out("")
+            })
+    };
+
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_dir.join("state"));
+    let cfg = load_and_validate(
+        r#"
+shell:
+  enabled: true
+  default_shell: fish
+  fisher: true
+  tide: false
+  zoxide: false
+  direnv: false
+  aliases:
+    cat: bat
+"#,
+    )
+    .expect("cfg");
+    let cfg_off = load_and_validate("shell:\n  enabled: false\n").expect("cfg off");
+    let mut inv = Inventory::default();
+
+    // Seed clean baselines for both alice and bob.
+    {
+        let runner = make_runner();
+        let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &runner,
+            None,
+            &users,
+            ModuleFlags::default(),
+            None,
+            Some(sys_root.clone()),
+        );
+        assert_eq!(
+            ShellModule.apply(&mut ctx).expect("seed apply"),
+            ModuleOutcome::Ok
+        );
+    }
+
+    // Locally edit alice's 90-vm-init.fish and change alice's login shell.
+    let alice_file = alice_home.join(".config/fish/conf.d/90-vm-init.fish");
+    let original_alice_file = fs::read_to_string(&alice_file).expect("read alice fish");
+    let edited_alice_file = format!("{original_alice_file}# local tweak\n");
+    fs::write(&alice_file, &edited_alice_file).expect("write edited alice fish");
+    *alice_shell.lock().expect("alice shell") = "/bin/bash".to_string();
+
+    // Inspect emits login_shell DriftField and unified DriftFileDiff.
+    let (tx, rx) = unbounded();
+    {
+        let runner = make_runner();
+        let mut rec = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                ..ReconcileOptions::default()
+            },
+        )
+        .with_events(tx.clone());
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &runner,
+            None,
+            &users,
+            ModuleFlags::default(),
+            Some(&tx),
+            Some(sys_root.clone()),
+        );
+        ShellModule.inspect(&mut ctx).expect("inspect edited");
+    }
+    drop(tx);
+    let diff = rx
+        .iter()
+        .find_map(|ev| match ev {
+            AppEvent::ReconcileDiff {
+                key,
+                acceptable,
+                details,
+                ..
+            } if key.starts_with("shell.account.") => Some((key, acceptable, details)),
+            _ => None,
+        })
+        .expect("alice shell ReconcileDiff");
+    let alice_key = diff.0.clone();
+    assert!(diff.1, "enabled shell drift must be acceptable");
+    assert!(
+        diff.2.fields.iter().any(|f| {
+            f.name == "login_shell" && f.expected == "/usr/bin/fish" && f.observed == "/bin/bash"
+        }),
+        "expected login_shell field diff, got: {:?}",
+        diff.2
+    );
+    assert!(
+        diff.2.files.iter().any(|f| {
+            f.path.ends_with("90-vm-init.fish")
+                && f.hunks.iter().any(|h| {
+                    h.lines.iter().any(|l| {
+                        matches!(l, vm_init::reconcile::DiffLine::Added(s) if s == "# local tweak")
+                    })
+                })
+        }),
+        "expected unified diff with '# local tweak', got: {:?}",
+        diff.2
+    );
+
+    // Replace 90-vm-init.fish with symlink -> /etc/shadow; must report symlink without dereferencing.
+    fs::remove_file(&alice_file).expect("remove alice file");
+    std::os::unix::fs::symlink("/etc/shadow", &alice_file).expect("symlink /etc/shadow");
+    let (stx, srx) = unbounded();
+    {
+        let runner = make_runner();
+        let mut rec = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                ..ReconcileOptions::default()
+            },
+        )
+        .with_events(stx.clone());
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &runner,
+            None,
+            &users,
+            ModuleFlags::default(),
+            Some(&stx),
+            Some(sys_root.clone()),
+        );
+        ShellModule.inspect(&mut ctx).expect("inspect symlink");
+    }
+    drop(stx);
+    let sym_diff = srx
+        .iter()
+        .find_map(|ev| match ev {
+            AppEvent::ReconcileDiff { details, .. } => Some(details),
+            _ => None,
+        })
+        .expect("symlink ReconcileDiff");
+    assert!(
+        sym_diff
+            .files
+            .iter()
+            .any(|f| f.observed_status == "symlink -> /etc/shadow" && f.hunks.is_empty()),
+        "expected safe symlink observation without dereferencing, got: {:?}",
+        sym_diff
+    );
+
+    // Restore edited regular file and apply with accept_drift=true.
+    fs::remove_file(&alice_file).expect("remove symlink");
+    fs::write(&alice_file, &edited_alice_file).expect("restore edited file");
+    fisher_updates.lock().expect("fisher updates").clear();
+    inv.shell.accounts.remove("alice");
+    let accept_runner = make_runner();
+    {
+        let mut rec = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                accept_drift: true,
+                ..ReconcileOptions::default()
+            },
+        );
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &accept_runner,
+            None,
+            &users,
+            ModuleFlags {
+                accept_drift: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(sys_root.clone()),
+        );
+        assert_eq!(
+            ShellModule.apply(&mut ctx).expect("apply accept_drift"),
+            ModuleOutcome::Ok
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&alice_file).expect("read preserved"),
+        edited_alice_file
+    );
+    assert!(
+        !accept_runner
+            .written()
+            .iter()
+            .any(|(user, _, _)| user == "alice"),
+        "must not overwrite alice's managed file on accept_drift"
+    );
+    assert!(
+        !accept_runner
+            .recorded()
+            .iter()
+            .any(|c| c.program == "chsh" && c.args.iter().any(|a| a == "alice")),
+        "must not run chsh for alice on accept_drift"
+    );
+    assert!(inv.shell.accounts.contains_key("alice"));
+    assert!(inv.shell.managed);
+    {
+        let fu = fisher_updates.lock().expect("fisher updates");
+        assert!(
+            fu.contains(&"alice".to_string()),
+            "fisher must still run for accepted user alice: {fu:?}"
+        );
+        assert!(
+            fu.contains(&"bob".to_string()),
+            "fisher must still run for bob: {fu:?}"
+        );
+    }
+
+    // Subsequent apply, inspect, and verify pass cleanly for alice while bob is still verified.
+    {
+        let runner = make_runner();
+        let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &runner,
+            None,
+            &users,
+            ModuleFlags::default(),
+            None,
+            Some(sys_root.clone()),
+        );
+        assert_eq!(
+            ShellModule.apply(&mut ctx).expect("re-apply"),
+            ModuleOutcome::Ok
+        );
+        assert!(ShellModule.verify(&mut ctx).expect("verify accepted"));
+    }
+    let (vtx, vrx) = unbounded();
+    {
+        let runner = make_runner();
+        let mut rec = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                verify: true,
+                ..ReconcileOptions::default()
+            },
+        )
+        .with_events(vtx.clone());
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &runner,
+            None,
+            &users,
+            ModuleFlags {
+                verify: true,
+                ..ModuleFlags::default()
+            },
+            Some(&vtx),
+            Some(sys_root.clone()),
+        );
+        ShellModule.inspect(&mut ctx).expect("re-inspect");
+        assert!(ShellModule.verify(&mut ctx).expect("status verify"));
+    }
+    drop(vtx);
+    assert!(
+        !vrx.iter()
+            .any(|ev| matches!(ev, AppEvent::ReconcileDiff { .. })),
+        "accepted shell drift must stay quiet"
+    );
+
+    // Non-accepted user bob is still verified.
+    *bob_shell.lock().expect("bob shell") = "/bin/bash".to_string();
+    {
+        let runner = make_runner();
+        let mut rec = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                verify: true,
+                ..ReconcileOptions::default()
+            },
+        );
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &runner,
+            None,
+            &users,
+            ModuleFlags {
+                verify: true,
+                ..ModuleFlags::default()
+            },
+            None,
+            Some(sys_root.clone()),
+        );
+        ShellModule.inspect(&mut ctx).expect("inspect bob drift");
+        assert!(
+            !ShellModule
+                .verify(&mut ctx)
+                .expect("verify must fail for bob"),
+            "non-accepted user bob must still fail verify"
+        );
+    }
+    *bob_shell.lock().expect("bob shell") = "/usr/bin/fish".to_string();
+
+    // Further edit to alice's file re-triggers Drift.
+    let second_edit = format!("{edited_alice_file}# second edit\n");
+    fs::write(&alice_file, &second_edit).expect("write second edit");
+    let (dtx, drx) = unbounded();
+    {
+        let runner = make_runner();
+        let mut rec = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                ..ReconcileOptions::default()
+            },
+        )
+        .with_events(dtx.clone());
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &runner,
+            None,
+            &users,
+            ModuleFlags::default(),
+            Some(&dtx),
+            Some(sys_root.clone()),
+        );
+        ShellModule.inspect(&mut ctx).expect("inspect second edit");
+    }
+    drop(dtx);
+    let re_diff = drx
+        .iter()
+        .find_map(|ev| match ev {
+            AppEvent::ReconcileDiff { key, details, .. } if key == alice_key => Some(details),
+            _ => None,
+        })
+        .expect("further edit must re-trigger ReconcileDiff");
+    assert!(
+        re_diff.notes.iter().any(|n| n.contains("changed again")),
+        "expected note explaining re-drift, got: {:?}",
+        re_diff
+    );
+    assert!(
+        re_diff.files.iter().any(|f| {
+            f.hunks.iter().any(|h| {
+                h.lines.iter().any(
+                    |l| matches!(l, vm_init::reconcile::DiffLine::Added(s) if s == "# second edit"),
+                )
+            })
+        }),
+        "expected '# second edit' in diff, got: {:?}",
+        re_diff
+    );
+
+    // Removal drift emits readable details with acceptable=false even under accept_drift=true.
+    let (rtx, rrx) = unbounded();
+    {
+        let runner = make_runner();
+        let mut rec = Reconciler::new(
+            layout.state_dir.clone(),
+            ReconcileOptions {
+                readonly: true,
+                accept_drift: true,
+                ..ReconcileOptions::default()
+            },
+        )
+        .with_events(rtx.clone());
+        let mut ctx = make_ctx(
+            &cfg_off,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &runner,
+            None,
+            &[],
+            ModuleFlags {
+                accept_drift: true,
+                ..ModuleFlags::default()
+            },
+            Some(&rtx),
+            Some(sys_root),
+        );
+        ShellModule
+            .inspect_remove(&mut ctx)
+            .expect("inspect_remove");
+    }
+    drop(rtx);
+    let rm_diff = rrx
+        .iter()
+        .find_map(|ev| match ev {
+            AppEvent::ReconcileDiff {
+                key,
+                acceptable,
+                details,
+                ..
+            } if key == alice_key => Some((acceptable, details)),
+            _ => None,
+        })
+        .expect("alice removal ReconcileDiff");
+    assert!(!rm_diff.0, "shell removal drift must not be acceptable");
+    assert!(
+        rm_diff.1.files.iter().any(|f| {
+            f.expected_status == "absent"
+                && f.hunks.iter().any(|h| {
+                    h.lines.iter().any(|l| {
+                        matches!(l, vm_init::reconcile::DiffLine::Added(s) if s == "# second edit")
+                    })
+                })
+        }),
+        "expected removal file diff with '# second edit', got: {:?}",
+        rm_diff.1
+    );
+}

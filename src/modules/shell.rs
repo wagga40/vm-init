@@ -18,7 +18,8 @@ use crate::modules::{
     protected_apt_packages, require_commands, sha256_hex, Module, ModuleCtx, ModuleError,
     ModuleOutcome,
 };
-use crate::reconcile::{ReconcileAction, ReconcileError, ResourceState};
+use crate::reconcile::diff::{diff_file_content, FileObservation, MAX_DIFF_BYTES};
+use crate::reconcile::{DriftDetails, DriftField, ReconcileAction, ReconcileError, ResourceState};
 use crate::runtime::CommandRunner;
 
 pub const DEFAULT_FISHER_URL: &str =
@@ -261,77 +262,94 @@ impl Module for ShellModule {
         for account in &users {
             let passwd = lookup_passwd(ctx.runner, &account.name)?;
             let home_dir = PathBuf::from(&passwd.home);
-            if passwd.shell != shell_path {
-                ctx.emit_log(
-                    Some(ModuleId::Shell),
-                    LogLevel::Fail,
-                    format!(
-                        "{}: login shell is {}, expected {shell_path}",
-                        account.name, passwd.shell
-                    ),
-                );
-                ok = false;
-            }
-
+            let uid = passwd
+                .uid
+                .parse::<u32>()
+                .map_err(|_| ModuleError::CommandFailed {
+                    command: format!("getent passwd {}", account.name),
+                    message: format!("invalid uid in passwd entry: {}", passwd.uid),
+                })?;
+            let key = shell_account_key(&passwd.name, uid, &home_dir);
             let managed = shell_managed_path(default_shell, &home_dir);
-            let managed_matches = matches!(
-                read_user_file_safe(&home_dir, &managed, MAX_USER_READ_BYTES),
-                Ok(UserFileState::Regular(ref bytes)) if bytes.as_slice() == expected.as_bytes()
-            );
-            if !managed_matches {
-                ctx.emit_log(
-                    Some(ModuleId::Shell),
-                    LogLevel::Fail,
-                    format!(
-                        "{}: managed aliases or integrations differ from configuration",
-                        account.name
-                    ),
-                );
-                ok = false;
-            } else if default_shell == "bash" && !bashrc_has_hook(&home_dir, &managed) {
-                ctx.emit_log(
-                    Some(ModuleId::Shell),
-                    LogLevel::Fail,
-                    format!(
-                        "{}: Bash configuration does not load vm-init settings",
-                        account.name
-                    ),
-                );
-                ok = false;
-            } else {
+
+            if ctx.reconciler.is_accepted_drift(&key) {
                 ctx.emit_log(
                     Some(ModuleId::Shell),
                     LogLevel::Ok,
-                    format!("{}: managed shell settings match", account.name),
+                    format!("{}: accepted shell drift preserved", account.name),
                 );
-            }
-
-            if default_shell == "fish" {
-                if let Some(detail) = fish_aliases_mismatch_for(ctx, account)? {
-                    if !detail.is_empty() {
-                        ctx.emit_log(Some(ModuleId::Shell), LogLevel::Fail, detail);
-                    }
+            } else {
+                if passwd.shell != shell_path {
                     ctx.emit_log(
                         Some(ModuleId::Shell),
                         LogLevel::Fail,
                         format!(
-                            "{}: active aliases differ; review {}/.config/fish/config.fish",
-                            account.name, passwd.home
+                            "{}: login shell is {}, expected {shell_path}",
+                            account.name, passwd.shell
                         ),
                     );
                     ok = false;
                 }
-            }
-            if default_shell == "bash" && !bash_aliases_match_for(ctx, account, &home_dir)? {
-                ctx.emit_log(
-                    Some(ModuleId::Shell),
-                    LogLevel::Fail,
-                    format!(
-                        "{}: active Bash aliases differ from configuration",
-                        account.name
-                    ),
+
+                let managed_matches = matches!(
+                    read_user_file_safe(&home_dir, &managed, MAX_USER_READ_BYTES),
+                    Ok(UserFileState::Regular(ref bytes)) if bytes.as_slice() == expected.as_bytes()
                 );
-                ok = false;
+                if !managed_matches {
+                    ctx.emit_log(
+                        Some(ModuleId::Shell),
+                        LogLevel::Fail,
+                        format!(
+                            "{}: managed aliases or integrations differ from configuration",
+                            account.name
+                        ),
+                    );
+                    ok = false;
+                } else if default_shell == "bash" && !bashrc_has_hook(&home_dir, &managed) {
+                    ctx.emit_log(
+                        Some(ModuleId::Shell),
+                        LogLevel::Fail,
+                        format!(
+                            "{}: Bash configuration does not load vm-init settings",
+                            account.name
+                        ),
+                    );
+                    ok = false;
+                } else {
+                    ctx.emit_log(
+                        Some(ModuleId::Shell),
+                        LogLevel::Ok,
+                        format!("{}: managed shell settings match", account.name),
+                    );
+                }
+
+                if default_shell == "fish" {
+                    if let Some(detail) = fish_aliases_mismatch_for(ctx, account)? {
+                        if !detail.is_empty() {
+                            ctx.emit_log(Some(ModuleId::Shell), LogLevel::Fail, detail);
+                        }
+                        ctx.emit_log(
+                            Some(ModuleId::Shell),
+                            LogLevel::Fail,
+                            format!(
+                                "{}: active aliases differ; review {}/.config/fish/config.fish",
+                                account.name, passwd.home
+                            ),
+                        );
+                        ok = false;
+                    }
+                }
+                if default_shell == "bash" && !bash_aliases_match_for(ctx, account, &home_dir)? {
+                    ctx.emit_log(
+                        Some(ModuleId::Shell),
+                        LogLevel::Fail,
+                        format!(
+                            "{}: active Bash aliases differ from configuration",
+                            account.name
+                        ),
+                    );
+                    ok = false;
+                }
             }
             if default_shell == "fish"
                 && ctx.config.shell.fisher
@@ -543,8 +561,36 @@ pub fn apply_with_fisher_url(ctx: &mut ModuleCtx<'_>, fisher_url: &str) -> Resul
             continue;
         }
 
+        let is_accepted_drift = state.action == ReconcileAction::AcceptedDrift;
         let mut changed = false;
-        if state.action == ReconcileAction::Apply {
+        if is_accepted_drift {
+            ctx.emit_log(
+                Some(ModuleId::Shell),
+                LogLevel::Ok,
+                format!("{}: accepted shell drift preserved", account.name),
+            );
+            if !ctx.inventory.shell.accounts.contains_key(&account.name) {
+                let entry = ctx
+                    .inventory
+                    .shell
+                    .accounts
+                    .entry(account.name.clone())
+                    .or_default();
+                entry.uid = state.uid;
+                entry.home = state.home_dir.to_string_lossy().into_owned();
+                if state.actual_shell != shell_path {
+                    entry.original_shell = Some(state.actual_shell.clone());
+                }
+                entry.managed_shell = default_shell.to_string();
+                entry
+                    .managed_files
+                    .insert(state.managed.to_string_lossy().into_owned());
+                if default_shell == "bash" {
+                    entry.bashrc_hook = Some(bash_hook_line(&state.managed));
+                }
+            }
+            ctx.inventory.shell.managed = true;
+        } else if state.action == ReconcileAction::Apply {
             let current_observed = observe_spec(ctx.runner, account, &state.desired_spec)?;
             if current_observed != state.initial_observed {
                 ctx.emit_log(
@@ -738,6 +784,10 @@ pub fn apply_with_fisher_url(ctx: &mut ModuleCtx<'_>, fisher_url: &str) -> Resul
                 .is_some_and(|a| a.tide_installed)
         {
             remove_tide_for(ctx, account, &account.name)?;
+        }
+
+        if is_accepted_drift {
+            continue;
         }
 
         let alias_mismatch = if default_shell == "fish" {
@@ -1484,7 +1534,7 @@ fn inspect_shell_account(
     let mut effective_observed = initial_observed.clone();
 
     if let Some(saved) = ctx.reconciler.load_baseline(&key)? {
-        if initial_observed != desired_spec {
+        if !saved.accepted_drift && initial_observed != desired_spec {
             if let Ok(prev_desired) = serde_json::from_str::<ShellSpec>(&saved.desired) {
                 let prior_observed = observe_spec(ctx.runner, account, &prev_desired)?;
                 let prior_json = serde_json::to_string(&prior_observed)?;
@@ -1499,14 +1549,26 @@ fn inspect_shell_account(
     let observed_json = serde_json::to_string(&effective_observed)?;
     let legacy = initial_observed.content != "absent"
         || ctx.is_account_legacy(ModuleId::Shell, &account.name);
+    let details = if desired_spec != effective_observed {
+        build_shell_drift_details(
+            &home_dir,
+            &managed,
+            &desired_spec,
+            &effective_observed,
+            rendered,
+        )
+    } else {
+        DriftDetails::default()
+    };
 
-    let action = ctx.reconciler.decide(
+    let action = ctx.reconciler.decide_with_details(
         ModuleId::Shell,
         &key,
         Some(&label),
         &desired_json,
         &observed_json,
         legacy,
+        details,
     )?;
 
     Ok(AccountInspection {
@@ -2270,6 +2332,96 @@ fn account_remove_plan_line(
     ))
 }
 
+fn user_file_observation(home_dir: &Path, target: &Path) -> FileObservation {
+    match read_user_file_safe(home_dir, target, MAX_DIFF_BYTES as u64) {
+        Ok(UserFileState::Regular(bytes)) => FileObservation::Regular(bytes),
+        Ok(UserFileState::Absent) => FileObservation::Absent,
+        Ok(UserFileState::Symlink(link)) => FileObservation::Symlink(link),
+        Ok(UserFileState::NotAFile) => FileObservation::NotAFile,
+        Ok(UserFileState::TooLarge) => FileObservation::TooLarge {
+            sha256_prefix: "unavailable".to_string(),
+        },
+        Err(err) => FileObservation::Unreadable(err.to_string()),
+    }
+}
+
+fn build_shell_drift_details(
+    home_dir: &Path,
+    managed: &Path,
+    desired: &ShellSpec,
+    observed: &ShellSpec,
+    rendered: &str,
+) -> DriftDetails {
+    let mut details = DriftDetails::default();
+    if desired.shell != observed.shell {
+        details.fields.push(DriftField {
+            name: "login_shell".to_string(),
+            expected: desired.shell.clone(),
+            observed: observed.shell.clone(),
+        });
+    }
+    if desired.hook != observed.hook {
+        details.fields.push(DriftField {
+            name: "bashrc_hook".to_string(),
+            expected: if desired.hook.is_empty() {
+                "absent".to_string()
+            } else {
+                desired.hook.clone()
+            },
+            observed: if observed.hook.is_empty() {
+                "absent".to_string()
+            } else {
+                observed.hook.clone()
+            },
+        });
+    }
+    if desired.content != observed.content {
+        let obs = user_file_observation(home_dir, managed);
+        details.files.push(diff_file_content(
+            &managed.to_string_lossy(),
+            Some(rendered.as_bytes()),
+            obs,
+        ));
+    }
+    details
+}
+
+fn build_shell_removal_fallback_details(
+    ctx: &ModuleCtx<'_>,
+    home_dir: &Path,
+    passwd: &PasswdEntry,
+    acct: &ManagedShellAccount,
+    managed_shell_path: &str,
+    needs_shell_restore: bool,
+) -> DriftDetails {
+    let mut details = DriftDetails::default();
+    for file_str in &acct.managed_files {
+        let obs = user_file_observation(home_dir, Path::new(file_str));
+        if obs != FileObservation::Absent {
+            details.files.push(diff_file_content(file_str, None, obs));
+        }
+    }
+    if let Some(ref hook) = acct.bashrc_hook {
+        if bashrc_contains_line(home_dir, hook) {
+            details.fields.push(DriftField {
+                name: "bashrc_hook".to_string(),
+                expected: "absent".to_string(),
+                observed: hook.clone(),
+            });
+        }
+    }
+    if needs_shell_restore {
+        let expected = resolve_restore_shell(ctx, acct, managed_shell_path)
+            .unwrap_or_else(|| "restored shell".to_string());
+        details.fields.push(DriftField {
+            name: "login_shell".to_string(),
+            expected,
+            observed: passwd.shell.clone(),
+        });
+    }
+    details
+}
+
 fn inspect_shell_account_remove(
     ctx: &mut ModuleCtx<'_>,
     name: &str,
@@ -2302,10 +2454,10 @@ fn inspect_shell_account_remove(
                 && (prev_spec.hook.is_empty() || actual_spec.hook == "absent")
                 && !needs_shell_restore
                 && !extra_file_present;
-            let desired_json = if all_spec_absent {
-                actual_json.clone()
+            let desired_spec = if all_spec_absent {
+                actual_spec.clone()
             } else {
-                let desired_spec = ShellSpec {
+                ShellSpec {
                     content: "absent".to_string(),
                     file: prev_spec.file.clone(),
                     home: prev_spec.home.clone(),
@@ -2320,16 +2472,48 @@ fn inspect_shell_account_remove(
                     } else {
                         actual_spec.shell.clone()
                     },
-                };
-                serde_json::to_string(&desired_spec)?
+                }
             };
-            ctx.reconciler.decide(
+            let desired_json = serde_json::to_string(&desired_spec)?;
+            let mut details = DriftDetails::default();
+            if desired_json != actual_json {
+                if desired_spec.shell != actual_spec.shell {
+                    details.fields.push(DriftField {
+                        name: "login_shell".to_string(),
+                        expected: desired_spec.shell.clone(),
+                        observed: actual_spec.shell.clone(),
+                    });
+                }
+                if desired_spec.hook != actual_spec.hook {
+                    details.fields.push(DriftField {
+                        name: "bashrc_hook".to_string(),
+                        expected: "absent".to_string(),
+                        observed: actual_spec.hook.clone(),
+                    });
+                }
+                if desired_spec.content != actual_spec.content {
+                    let obs = user_file_observation(&home_dir, Path::new(&prev_spec.file));
+                    details
+                        .files
+                        .push(diff_file_content(&prev_spec.file, None, obs));
+                }
+                for file_str in &acct.managed_files {
+                    if file_str != &prev_spec.file {
+                        let obs = user_file_observation(&home_dir, Path::new(file_str));
+                        if obs != FileObservation::Absent {
+                            details.files.push(diff_file_content(file_str, None, obs));
+                        }
+                    }
+                }
+            }
+            ctx.reconciler.decide_removal_with_details(
                 ModuleId::Shell,
                 &key,
                 None,
                 &desired_json,
                 &actual_json,
                 false,
+                details,
             )?
         } else {
             let any_present = acct
@@ -2341,13 +2525,26 @@ fn inspect_shell_account_remove(
                     .as_deref()
                     .is_some_and(|h| bashrc_contains_line(&home_dir, h))
                 || needs_shell_restore;
-            ctx.reconciler.decide(
+            let details = if any_present {
+                build_shell_removal_fallback_details(
+                    ctx,
+                    &home_dir,
+                    &passwd,
+                    acct,
+                    &managed_shell_path,
+                    needs_shell_restore,
+                )
+            } else {
+                DriftDetails::default()
+            };
+            ctx.reconciler.decide_removal_with_details(
                 ModuleId::Shell,
                 &key,
                 None,
                 "absent",
                 if any_present { "present" } else { "absent" },
                 true,
+                details,
             )?
         }
     } else {
@@ -2360,13 +2557,26 @@ fn inspect_shell_account_remove(
                 .as_deref()
                 .is_some_and(|h| bashrc_contains_line(&home_dir, h))
             || needs_shell_restore;
-        ctx.reconciler.decide(
+        let details = if any_present {
+            build_shell_removal_fallback_details(
+                ctx,
+                &home_dir,
+                &passwd,
+                acct,
+                &managed_shell_path,
+                needs_shell_restore,
+            )
+        } else {
+            DriftDetails::default()
+        };
+        ctx.reconciler.decide_removal_with_details(
             ModuleId::Shell,
             &key,
             None,
             "absent",
             if any_present { "present" } else { "absent" },
             true,
+            details,
         )?
     };
 

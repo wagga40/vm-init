@@ -68,7 +68,13 @@ impl Module for YaziModule {
         let list_path = ctx.system_path(YAZI_LIST_PATH);
         let keyring_path = ctx.system_path(YAZI_KEYRING_PATH);
         let keyring_nonempty = fs::metadata(&keyring_path).is_ok_and(|m| m.len() > 0);
-        if list_path.is_file() && keyring_nonempty {
+        if ctx.reconciler.is_accepted_drift("yazi.repository") {
+            ctx.emit_log(
+                Some(ModuleId::Yazi),
+                LogLevel::Ok,
+                "yazi apt repository: accepted drift preserved",
+            );
+        } else if list_path.is_file() && keyring_nonempty {
             ctx.emit_log(
                 Some(ModuleId::Yazi),
                 LogLevel::Ok,

@@ -17,7 +17,7 @@ use crate::reconcile::repository::{
     remove_repository, RepositoryMode, RepositoryRemoveSpec, RepositorySpec,
 };
 use crate::reconcile::service::{inspect_service, reconcile_service};
-use crate::reconcile::{ReconcileAction, ReconcileError, ResourceState};
+use crate::reconcile::{DriftDetails, DriftField, ReconcileAction, ReconcileError, ResourceState};
 
 pub(crate) const DOCKER_PREREQS: [&str; 4] = ["ca-certificates", "curl", "gnupg", "lsb-release"];
 pub(crate) const DOCKER_PACKAGES: [&str; 5] = [
@@ -81,13 +81,15 @@ impl Module for DockerModule {
                 "absent"
             };
             let account_legacy = ctx.is_account_legacy(ModuleId::Docker, &account.name);
-            ctx.reconciler.decide(
+            let details = docker_group_drift_details(account, "present", actual);
+            ctx.reconciler.decide_with_details(
                 ModuleId::Docker,
                 &key,
                 None,
                 "present",
                 actual,
                 account_legacy,
+                details,
             )?;
         }
         for user in dropped_docker_users(ctx) {
@@ -170,13 +172,15 @@ impl Module for DockerModule {
                 "absent"
             };
             let account_legacy = ctx.is_account_legacy(ModuleId::Docker, &account.name);
-            let action = ctx.reconciler.decide(
+            let details = docker_group_drift_details(account, "present", actual);
+            let action = ctx.reconciler.decide_with_details(
                 ModuleId::Docker,
                 &key,
                 None,
                 "present",
                 actual,
                 account_legacy,
+                details,
             )?;
             match action {
                 ReconcileAction::Drift => {
@@ -239,7 +243,10 @@ impl Module for DockerModule {
                         .insert(account.name.clone());
                     ctx.inventory.docker.managed = true;
                 }
-                ReconcileAction::AcceptedDrift | ReconcileAction::Unknown => {}
+                ReconcileAction::AcceptedDrift => {
+                    ctx.inventory.docker.managed = true;
+                }
+                ReconcileAction::Unknown => {}
             }
         }
 
@@ -256,6 +263,9 @@ impl Module for DockerModule {
             "docker",
             legacy,
         ) {
+            Ok(ReconcileAction::AcceptedDrift) => {
+                ctx.inventory.docker.managed = true;
+            }
             Ok(_) => {
                 ctx.inventory.docker.service_managed = true;
                 ctx.inventory.docker.managed = true;
@@ -283,39 +293,47 @@ impl Module for DockerModule {
 
         let mut ok = true;
 
-        if ctx
-            .runner
-            .as_cmd_exec()
-            .run_status("systemctl", &["is-active", "--quiet", "docker"])?
-            == 0
-        {
+        if ctx.reconciler.is_accepted_drift(DOCKER_SERVICE_KEY) {
             ctx.emit_log(
                 Some(ModuleId::Docker),
                 LogLevel::Ok,
-                "docker service active",
+                "docker service: accepted drift preserved",
             );
         } else {
-            ctx.emit_log(
-                Some(ModuleId::Docker),
-                LogLevel::Fail,
-                "docker service is not active",
-            );
-            ok = false;
-        }
+            if ctx
+                .runner
+                .as_cmd_exec()
+                .run_status("systemctl", &["is-active", "--quiet", "docker"])?
+                == 0
+            {
+                ctx.emit_log(
+                    Some(ModuleId::Docker),
+                    LogLevel::Ok,
+                    "docker service active",
+                );
+            } else {
+                ctx.emit_log(
+                    Some(ModuleId::Docker),
+                    LogLevel::Fail,
+                    "docker service is not active",
+                );
+                ok = false;
+            }
 
-        if ctx.runner.run_quiet("docker", &["info"])?.success() {
-            ctx.emit_log(
-                Some(ModuleId::Docker),
-                LogLevel::Ok,
-                "docker daemon reachable",
-            );
-        } else {
-            ctx.emit_log(
-                Some(ModuleId::Docker),
-                LogLevel::Fail,
-                "docker info failed — daemon unreachable",
-            );
-            ok = false;
+            if ctx.runner.run_quiet("docker", &["info"])?.success() {
+                ctx.emit_log(
+                    Some(ModuleId::Docker),
+                    LogLevel::Ok,
+                    "docker daemon reachable",
+                );
+            } else {
+                ctx.emit_log(
+                    Some(ModuleId::Docker),
+                    LogLevel::Fail,
+                    "docker info failed — daemon unreachable",
+                );
+                ok = false;
+            }
         }
 
         if ctx
@@ -339,6 +357,14 @@ impl Module for DockerModule {
 
         for account in ctx.target_users {
             if account.name == "root" {
+                continue;
+            }
+            if ctx.reconciler.is_accepted_drift(&docker_group_key(account)) {
+                ctx.emit_log(
+                    Some(ModuleId::Docker),
+                    LogLevel::Ok,
+                    format!("{}: accepted docker group drift preserved", account.name),
+                );
                 continue;
             }
             if !user_in_group(ctx.runner, &account.name, "docker")? {
@@ -765,6 +791,22 @@ fn lookup_docker_account(ctx: &ModuleCtx<'_>, user: &str) -> Result<Option<Targe
     }))
 }
 
+fn docker_group_drift_details(
+    account: &TargetAccount,
+    expected: &str,
+    observed: &str,
+) -> DriftDetails {
+    let mut details = DriftDetails::default();
+    if expected != observed {
+        details.fields.push(DriftField {
+            name: format!("docker group ({})", account.name),
+            expected: expected.to_string(),
+            observed: observed.to_string(),
+        });
+    }
+    details
+}
+
 fn inspect_docker_group_remove(
     ctx: &mut ModuleCtx<'_>,
     account: &TargetAccount,
@@ -776,13 +818,15 @@ fn inspect_docker_group_remove(
     } else {
         "absent"
     };
-    Ok(ctx.reconciler.decide(
+    let details = docker_group_drift_details(account, "absent", actual);
+    Ok(ctx.reconciler.decide_removal_with_details(
         ModuleId::Docker,
         &key,
         None,
         "absent",
         actual,
         saved.is_none(),
+        details,
     )?)
 }
 
@@ -863,13 +907,22 @@ fn inspect_docker_service_remove(ctx: &mut ModuleCtx<'_>) -> Result<ReconcileAct
     } else {
         "disabled"
     };
-    let action = ctx.reconciler.decide(
+    let mut details = DriftDetails::default();
+    if desired != actual {
+        details.fields.push(DriftField {
+            name: "systemd unit docker".to_string(),
+            expected: desired.to_string(),
+            observed: actual.to_string(),
+        });
+    }
+    let action = ctx.reconciler.decide_removal_with_details(
         ModuleId::Docker,
         DOCKER_SERVICE_KEY,
         None,
         desired,
         actual,
         saved.is_none(),
+        details,
     )?;
     if action != ReconcileAction::Drift
         && ctx
