@@ -30,10 +30,10 @@ use vm_init::reconcile::repository::{
     reconcile_repository, remove_repository, remove_repository_with_hook, RepositoryMode,
     RepositoryRemoveSpec, RepositorySpec,
 };
-use vm_init::reconcile::service::reconcile_service;
+use vm_init::reconcile::service::{inspect_service, reconcile_service};
 use vm_init::reconcile::{
-    Baseline, CmdExec, CmdOutput, ReconcileAction, ReconcileError, ReconcileOptions, Reconciler,
-    ResourceState,
+    persist_accepted_drift_baseline, Baseline, CmdExec, CmdOutput, ReconcileAction, ReconcileError,
+    ReconcileOptions, Reconciler, ResourceState,
 };
 use vm_init::state::{StateError, StateStore};
 
@@ -134,6 +134,7 @@ fn default_reconcile_opts(run_id: &str) -> ReconcileOptions {
         verify: false,
         force: false,
         restore_config: false,
+        accept_drift: false,
         verbose: false,
         run_id: run_id.to_string(),
         config_path: Some(PathBuf::from("/opt/vm-init/config/vm-init.yml")),
@@ -608,6 +609,8 @@ fn reconcile_three_way_decisions() {
             desired: "v1".to_string(),
             observed: "v1".to_string(),
             run_id: "run-1".to_string(),
+            accepted_drift: false,
+            accepted_at: None,
         }
     );
 
@@ -2114,4 +2117,558 @@ fn diff_edge_cases_empty_and_nul_bytes() {
         format!("binary (sha256: {})", short_sha256(nul_bytes))
     );
     assert!(nul_diff.hunks.is_empty());
+}
+
+#[test]
+fn baseline_v21_without_accepted_drift_deserializes_and_normal_accept_omits_fields() {
+    let raw_v21 = r#"{"schema_version":1,"desired":"a","observed":"a","run_id":"r1"}"#;
+    let parsed: Baseline = serde_json::from_str(raw_v21).expect("deserialize v2.1 baseline");
+    assert!(!parsed.accepted_drift);
+    assert_eq!(parsed.accepted_at, None);
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let mut rec = Reconciler::new(state_dir.clone(), default_reconcile_opts("run-norm"));
+    rec.accept(ModuleId::Dns, "dns.norm", None, "a", "a", true)
+        .unwrap();
+
+    let encoded = fs::read_to_string(state_dir.join("baselines/dns.norm.json")).unwrap();
+    assert!(!encoded.contains("accepted_drift"));
+    assert!(!encoded.contains("accepted_at"));
+}
+
+#[test]
+fn reconciler_accepted_drift_stays_quiet_and_retriggers_on_local_or_yaml_change() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let baselines_dir = state_dir.join("baselines");
+    fs::create_dir_all(&baselines_dir).unwrap();
+    fs::write(
+        baselines_dir.join("k1.json.pending"),
+        r#"{"schema_version":1,"desired":"D1","before":"O0","after":"O1"}"#,
+    )
+    .unwrap();
+
+    persist_accepted_drift_baseline(&state_dir, "r1", "k1", "D1", "O1").unwrap();
+    let dir_mode = fs::metadata(&baselines_dir).unwrap().permissions().mode() & 0o777;
+    let baseline_path = baselines_dir.join("k1.json");
+    let file_mode = fs::metadata(&baseline_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700);
+    assert_eq!(file_mode, 0o600);
+    assert!(!baselines_dir.join("k1.json.pending").exists());
+
+    let saved: Baseline =
+        serde_json::from_str(&fs::read_to_string(&baseline_path).unwrap()).unwrap();
+    assert!(saved.accepted_drift);
+    assert!(saved.accepted_at.is_some());
+    assert_eq!(saved.desired, "D1");
+    assert_eq!(saved.observed, "O1");
+    assert_eq!(saved.run_id, "r1");
+
+    // Matching (D1, O1) stays quiet and reports in_sync
+    let (tx, rx) = unbounded();
+    let mut rec = Reconciler::new(state_dir.clone(), default_reconcile_opts("r2")).with_events(tx);
+    let action = rec
+        .decide_with_details(
+            ModuleId::Dns,
+            "k1",
+            Some("DNS cfg"),
+            "D1",
+            "O1",
+            false,
+            DriftDetails::default(),
+        )
+        .unwrap();
+    assert_eq!(action, ReconcileAction::AcceptedDrift);
+    assert!(rec.is_accepted_drift("k1"));
+    assert_eq!(
+        rec.module_summary(ModuleId::Dns).configuration_state,
+        "in_sync"
+    );
+    let events: Vec<_> = rx.try_iter().collect();
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, AppEvent::ReconcileDiff { .. })));
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        AppEvent::LogLine {
+            level: LogLevel::Warn,
+            ..
+        }
+    )));
+
+    // Further local change (D1, O2) re-triggers Drift with distinguishing note
+    let (tx, rx) = unbounded();
+    let mut rec_local =
+        Reconciler::new(state_dir.clone(), default_reconcile_opts("r3")).with_events(tx);
+    let action = rec_local
+        .decide_with_details(
+            ModuleId::Dns,
+            "k1",
+            Some("DNS cfg"),
+            "D1",
+            "O2",
+            false,
+            DriftDetails::default(),
+        )
+        .unwrap();
+    assert_eq!(action, ReconcileAction::Drift);
+    assert!(!rec_local.is_accepted_drift("k1"));
+    let local_diff = rx
+        .try_iter()
+        .find_map(|e| match e {
+            AppEvent::ReconcileDiff { details, .. } => Some(details),
+            _ => None,
+        })
+        .expect("ReconcileDiff emitted on local change");
+    assert!(local_diff
+        .notes
+        .iter()
+        .any(|n| n.contains("local state changed")));
+
+    // Subsequent YAML change (D2, O1) re-triggers Drift with distinguishing note
+    let (tx, rx) = unbounded();
+    let mut rec_yaml =
+        Reconciler::new(state_dir.clone(), default_reconcile_opts("r4")).with_events(tx);
+    let action = rec_yaml
+        .decide_with_details(
+            ModuleId::Dns,
+            "k1",
+            Some("DNS cfg"),
+            "D2",
+            "O1",
+            false,
+            DriftDetails::default(),
+        )
+        .unwrap();
+    assert_eq!(action, ReconcileAction::Drift);
+    let yaml_diff = rx
+        .try_iter()
+        .find_map(|e| match e {
+            AppEvent::ReconcileDiff { details, .. } => Some(details),
+            _ => None,
+        })
+        .expect("ReconcileDiff emitted on YAML change");
+    assert!(yaml_diff
+        .notes
+        .iter()
+        .any(|n| n.contains("YAML configuration changed")));
+
+    // restore_config = true overrides AcceptedDrift -> Apply and accept clears accepted_drift
+    let mut restore_opts = default_reconcile_opts("r5");
+    restore_opts.restore_config = true;
+    let mut rec_restore = Reconciler::new(state_dir.clone(), restore_opts);
+    assert_eq!(
+        rec_restore
+            .decide_with_details(
+                ModuleId::Dns,
+                "k1",
+                Some("DNS cfg"),
+                "D1",
+                "O1",
+                false,
+                DriftDetails::default(),
+            )
+            .unwrap(),
+        ReconcileAction::Apply
+    );
+    rec_restore
+        .accept(ModuleId::Dns, "k1", Some("DNS cfg"), "D1", "D1", true)
+        .unwrap();
+    let cleared_raw = fs::read_to_string(&baseline_path).unwrap();
+    assert!(!cleared_raw.contains("accepted_drift"));
+    assert!(!cleared_raw.contains("accepted_at"));
+    let cleared: Baseline = serde_json::from_str(&cleared_raw).unwrap();
+    assert!(!cleared.accepted_drift);
+    assert_eq!(cleared.accepted_at, None);
+
+    // force = true also overrides AcceptedDrift -> Apply
+    persist_accepted_drift_baseline(&state_dir, "r6", "k1", "D1", "O1").unwrap();
+    let mut force_opts = default_reconcile_opts("r7");
+    force_opts.force = true;
+    let mut rec_force = Reconciler::new(state_dir, force_opts);
+    assert_eq!(
+        rec_force
+            .decide_with_details(
+                ModuleId::Dns,
+                "k1",
+                Some("DNS cfg"),
+                "D1",
+                "O1",
+                false,
+                DriftDetails::default(),
+            )
+            .unwrap(),
+        ReconcileAction::Apply
+    );
+}
+
+#[test]
+fn reconciler_accept_drift_flag_persists_in_mutable_and_previews_in_readonly() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let baselines_dir = state_dir.join("baselines");
+    fs::create_dir_all(&baselines_dir).unwrap();
+    fs::write(
+        baselines_dir.join("k2.json.pending"),
+        r#"{"schema_version":1,"desired":"D0","before":"O0","after":"O0"}"#,
+    )
+    .unwrap();
+
+    let details = DriftDetails {
+        fields: vec![DriftField {
+            name: "setting".to_string(),
+            expected: "D1".to_string(),
+            observed: "O1".to_string(),
+        }],
+        files: Vec::new(),
+        notes: Vec::new(),
+    };
+
+    // Mutable mode: persists accepted_drift, clears .pending, emits Ok log, no ReconcileDiff
+    let (tx, rx) = unbounded();
+    let mut opts = default_reconcile_opts("r1");
+    opts.accept_drift = true;
+    let mut rec = Reconciler::new(state_dir.clone(), opts).with_events(tx);
+    let action = rec
+        .decide_with_details(
+            ModuleId::Fail2ban,
+            "k2",
+            Some("fail2ban"),
+            "D1",
+            "O1",
+            true,
+            details.clone(),
+        )
+        .unwrap();
+    assert_eq!(action, ReconcileAction::AcceptedDrift);
+    assert!(rec.is_accepted_drift("k2"));
+    assert!(!baselines_dir.join("k2.json.pending").exists());
+    let saved: Baseline =
+        serde_json::from_str(&fs::read_to_string(baselines_dir.join("k2.json")).unwrap()).unwrap();
+    assert!(saved.accepted_drift);
+    assert!(saved.accepted_at.is_some());
+    assert_eq!(
+        rec.module_summary(ModuleId::Fail2ban).configuration_state,
+        "in_sync"
+    );
+    let events: Vec<_> = rx.try_iter().collect();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AppEvent::LogLine {
+            level: LogLevel::Ok,
+            ..
+        }
+    )));
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, AppEvent::ReconcileDiff { .. })));
+
+    // Readonly mode (plan --accept-drift): returns AcceptedDrift, reports Pending, no disk write
+    let (tx, rx) = unbounded();
+    let mut ro_opts = default_reconcile_opts("r2");
+    ro_opts.accept_drift = true;
+    ro_opts.readonly = true;
+    let mut ro_rec = Reconciler::new(state_dir, ro_opts).with_events(tx);
+    let ro_action = ro_rec
+        .decide_with_details(
+            ModuleId::Fail2ban,
+            "k3",
+            Some("fail2ban"),
+            "D1",
+            "O1",
+            true,
+            details,
+        )
+        .unwrap();
+    assert_eq!(ro_action, ReconcileAction::AcceptedDrift);
+    assert!(ro_rec.is_accepted_drift("k3"));
+    assert!(!baselines_dir.join("k3.json").exists());
+    assert_eq!(
+        ro_rec
+            .module_summary(ModuleId::Fail2ban)
+            .configuration_state,
+        "pending"
+    );
+    assert_eq!(ro_rec.rows().last().unwrap().state, ResourceState::Pending);
+    let ro_events: Vec<_> = rx.try_iter().collect();
+    assert!(!ro_events
+        .iter()
+        .any(|e| matches!(e, AppEvent::ReconcileDiff { .. })));
+}
+
+#[test]
+fn reconciler_removal_drift_is_never_accepted_even_after_enabled_acceptance() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    persist_accepted_drift_baseline(&state_dir, "r1", "k4", "D1", "O1").unwrap();
+
+    let (tx, rx) = unbounded();
+    let mut opts = default_reconcile_opts("r2");
+    opts.accept_drift = true;
+    let mut rec = Reconciler::new(state_dir, opts).with_events(tx);
+
+    let action = rec
+        .decide_removal_with_details(
+            ModuleId::Fail2ban,
+            "k4",
+            Some("fail2ban"),
+            "absent",
+            "O1",
+            false,
+            DriftDetails {
+                fields: vec![DriftField {
+                    name: "state".to_string(),
+                    expected: "absent".to_string(),
+                    observed: "O1".to_string(),
+                }],
+                files: Vec::new(),
+                notes: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert_eq!(action, ReconcileAction::Drift);
+    assert!(!rec.is_accepted_drift("k4"));
+
+    let events: Vec<_> = rx.try_iter().collect();
+    let (key, acceptable, details) = events
+        .iter()
+        .find_map(|e| match e {
+            AppEvent::ReconcileDiff {
+                key,
+                acceptable,
+                details,
+                ..
+            } => Some((key.clone(), *acceptable, details.clone())),
+            _ => None,
+        })
+        .expect("ReconcileDiff must be emitted for removal drift");
+    assert_eq!(key, "k4");
+    assert!(!acceptable);
+    assert!(details
+        .notes
+        .iter()
+        .any(|n| n.contains("disabled") && n.contains("accepted")));
+
+    let logs: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            AppEvent::LogLine { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(logs.iter().any(|m| m.contains("Restore with:")));
+    assert!(!logs.iter().any(|m| m.contains("Accept with:")));
+    assert!(logs
+        .iter()
+        .any(|m| m.contains("Removal drift cannot be accepted")));
+}
+
+#[test]
+fn reconcile_helpers_emit_details_and_respect_accepted_drift() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+
+    // 1. reconcile_system_file
+    let src = tmp.path().join("src.conf");
+    let dest = tmp.path().join("dest.conf");
+    fs::write(&src, "line1\nexpected_line\nline3\n").unwrap();
+    fs::write(&dest, "line1\nobserved_line\nline3\n").unwrap();
+    let req = FileReconcileRequest {
+        module: ModuleId::Dns,
+        key: "dns.helper_file",
+        label: Some("helper file"),
+        source: &src,
+        destination: &dest,
+        mode: 0o644,
+        legacy: true,
+    };
+    let (tx, rx) = unbounded();
+    let mut rec = Reconciler::new(state_dir.clone(), default_reconcile_opts("f1")).with_events(tx);
+    let err = reconcile_system_file(&mut rec, &req).unwrap_err();
+    assert!(matches!(err, ReconcileError::Drift { .. }));
+    let (exp, obs, details) = rx
+        .try_iter()
+        .find_map(|e| match e {
+            AppEvent::ReconcileDiff {
+                expected,
+                observed,
+                details,
+                ..
+            } => Some((expected, observed, details)),
+            _ => None,
+        })
+        .expect("file drift diff");
+    assert_eq!(details.files.len(), 1);
+    assert!(!details.files[0].hunks.is_empty());
+
+    persist_accepted_drift_baseline(&state_dir, "f2", "dns.helper_file", &exp, &obs).unwrap();
+    let mut rec_acc = Reconciler::new(state_dir.clone(), default_reconcile_opts("f3"));
+    assert_eq!(
+        reconcile_system_file(&mut rec_acc, &req).unwrap(),
+        ReconcileAction::AcceptedDrift
+    );
+    assert_eq!(
+        fs::read_to_string(&dest).unwrap(),
+        "line1\nobserved_line\nline3\n"
+    );
+
+    // 2. reconcile_repository & remove_repository
+    let list_path = tmp.path().join("docker.list");
+    let keyring_path = tmp.path().join("docker.gpg");
+    let desired_source =
+        "deb [signed-by=/etc/apt/keyrings/docker.gpg] https://example.com stable main";
+    fs::write(&list_path, "deb https://local.example.com stable main\n").unwrap();
+    fs::write(&keyring_path, b"invalid-key-bytes").unwrap();
+    let cmd = FakeCmd::new(&["gpg"]);
+    cmd.push_status(2); // gpg --show-keys invalid
+
+    let (tx, rx) = unbounded();
+    let mut rec_repo =
+        Reconciler::new(state_dir.clone(), default_reconcile_opts("repo1")).with_events(tx);
+    let repo_spec = RepositorySpec {
+        module: ModuleId::Docker,
+        list_path: &list_path,
+        keyring_path: &keyring_path,
+        key_url: "https://example.com/gpg",
+        source_line: desired_source,
+        legacy: true,
+        mode: RepositoryMode::Apply,
+    };
+    let err = reconcile_repository(&mut rec_repo, &cmd, &repo_spec).unwrap_err();
+    assert!(matches!(err, ReconcileError::Drift { .. }));
+    let (repo_exp, repo_obs, repo_details) = rx
+        .try_iter()
+        .find_map(|e| match e {
+            AppEvent::ReconcileDiff {
+                expected,
+                observed,
+                details,
+                ..
+            } => Some((expected, observed, details)),
+            _ => None,
+        })
+        .expect("repo drift diff");
+    assert!(repo_details
+        .fields
+        .iter()
+        .any(|f| f.name == "signing_keyring"));
+    assert_eq!(repo_details.files.len(), 1);
+    assert!(repo_details.files[0].path.ends_with("docker.list"));
+
+    persist_accepted_drift_baseline(
+        &state_dir,
+        "repo2",
+        "docker.repository",
+        &repo_exp,
+        &repo_obs,
+    )
+    .unwrap();
+    cmd.push_status(2); // gpg --show-keys invalid
+    let mut rec_repo_acc = Reconciler::new(state_dir.clone(), default_reconcile_opts("repo3"));
+    assert_eq!(
+        reconcile_repository(&mut rec_repo_acc, &cmd, &repo_spec).unwrap(),
+        ReconcileAction::AcceptedDrift
+    );
+    assert_eq!(
+        fs::read_to_string(&list_path).unwrap(),
+        "deb https://local.example.com stable main\n"
+    );
+
+    // remove_repository rejects acceptance even when accept_drift = true
+    let (tx, rx) = unbounded();
+    let mut rm_opts = default_reconcile_opts("repo4");
+    rm_opts.accept_drift = true;
+    let mut rec_rm = Reconciler::new(state_dir.clone(), rm_opts).with_events(tx);
+    cmd.push_status(2); // gpg --show-keys invalid
+    let rm_err = remove_repository(
+        &mut rec_rm,
+        &cmd,
+        &RepositoryRemoveSpec {
+            module: ModuleId::Docker,
+            list_path: &list_path,
+            keyring_path: &keyring_path,
+            legacy: false,
+            mode: RepositoryMode::Apply,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(rm_err, ReconcileError::Drift { .. }));
+    let rm_acceptable = rx
+        .try_iter()
+        .find_map(|e| match e {
+            AppEvent::ReconcileDiff { acceptable, .. } => Some(acceptable),
+            _ => None,
+        })
+        .expect("repo remove drift diff");
+    assert!(!rm_acceptable);
+    assert!(list_path.exists());
+
+    // 3. inspect_service & reconcile_service
+    let (tx, rx) = unbounded();
+    let mut rec_svc =
+        Reconciler::new(state_dir.clone(), default_reconcile_opts("svc1")).with_events(tx);
+    let svc_cmd = FakeCmd::new(&["systemctl"]);
+    svc_cmd.push_capture(1, "disabled\n", "");
+    svc_cmd.push_status(3); // inactive
+    let svc_action =
+        inspect_service(&mut rec_svc, &svc_cmd, ModuleId::Fail2ban, "fail2ban", true).unwrap();
+    assert_eq!(svc_action, ReconcileAction::Drift);
+    let svc_details = rx
+        .try_iter()
+        .find_map(|e| match e {
+            AppEvent::ReconcileDiff { details, .. } => Some(details),
+            _ => None,
+        })
+        .expect("service drift diff");
+    assert!(svc_details
+        .fields
+        .iter()
+        .any(|f| f.name == "systemd unit fail2ban"));
+
+    persist_accepted_drift_baseline(
+        &state_dir,
+        "svc2",
+        "fail2ban.service.fail2ban",
+        "enabled",
+        "disabled",
+    )
+    .unwrap();
+    let mut rec_svc_acc = Reconciler::new(state_dir, default_reconcile_opts("svc3"));
+    let svc_cmd2 = FakeCmd::new(&["systemctl"]);
+    svc_cmd2.push_capture(1, "disabled\n", "");
+    svc_cmd2.push_status(3); // inactive
+    assert_eq!(
+        inspect_service(
+            &mut rec_svc_acc,
+            &svc_cmd2,
+            ModuleId::Fail2ban,
+            "fail2ban",
+            true
+        )
+        .unwrap(),
+        ReconcileAction::AcceptedDrift
+    );
+    assert!(!rec_svc_acc
+        .rows()
+        .iter()
+        .any(|r| r.resource == "fail2ban.service.fail2ban.runtime"));
+
+    svc_cmd2.calls.borrow_mut().clear();
+    svc_cmd2.push_capture(1, "disabled\n", "");
+    assert_eq!(
+        reconcile_service(
+            &mut rec_svc_acc,
+            &svc_cmd2,
+            ModuleId::Fail2ban,
+            "fail2ban",
+            true
+        )
+        .unwrap(),
+        ReconcileAction::AcceptedDrift
+    );
+    assert!(!svc_cmd2
+        .recorded_calls()
+        .iter()
+        .any(|c| c.starts_with("systemctl enable") || c.starts_with("systemctl start")));
 }

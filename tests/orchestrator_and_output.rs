@@ -868,6 +868,7 @@ fn status_json_writes_clean_schema_v1_on_stdout_and_exits_nonzero_on_drift_or_fa
             target_users: vec!["alice".to_string()],
             force: false,
             restore_config: false,
+            accept_drift: false,
             no_upgrade: false,
             verbose: false,
         },
@@ -2521,4 +2522,146 @@ fn orchestrator_reports_held_packages_count_for_disabled_protected_modules() {
             "{id:?} detail mismatch"
         );
     }
+}
+
+#[test]
+fn status_json_schema_v1_preserves_fields_and_adds_optional_details() {
+    use vm_init::reconcile::diff::{DriftDetails, DriftField};
+    use vm_init::reconcile::{ReconcileOptions, Reconciler};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut rec = Reconciler::new(tmp.path().join("state"), ReconcileOptions::default());
+
+    // Row without details -> details field omitted from JSON
+    rec.report(
+        ModuleId::Dns,
+        "dns.plain",
+        Some("DNS plain"),
+        ResourceState::Drifted,
+        "exp",
+        "obs",
+        "local change",
+        false,
+    );
+
+    // Row with details -> details and key serialized
+    let details = DriftDetails {
+        fields: vec![DriftField {
+            name: "upstream".to_string(),
+            expected: "1.1.1.1".to_string(),
+            observed: "8.8.8.8".to_string(),
+        }],
+        files: Vec::new(),
+        notes: vec!["YAML configuration changed since drift was accepted".to_string()],
+    };
+    rec.report_with_details(
+        ModuleId::Kernel,
+        "kernel.mitigations_off",
+        Some("Kernel mitigations"),
+        ResourceState::Drifted,
+        "enabled",
+        "disabled",
+        "local change",
+        false,
+        details.clone(),
+    );
+
+    let status = rec.build_status_json(
+        VERSION,
+        "run-schema",
+        "/opt/vm-init/config/vm-init.yml",
+        "abc123",
+        &[
+            vm_init::reconcile::report::ModuleReportInput {
+                module: ModuleId::Dns,
+                status: ModuleStatus::Failed,
+                detail: "drifted".to_string(),
+                elapsed_seconds: 0.1,
+                last_outcome: "failed".to_string(),
+                desired_state_override: None,
+            },
+            vm_init::reconcile::report::ModuleReportInput {
+                module: ModuleId::Kernel,
+                status: ModuleStatus::Failed,
+                detail: "drifted".to_string(),
+                elapsed_seconds: 0.2,
+                last_outcome: "failed".to_string(),
+                desired_state_override: None,
+            },
+        ],
+        &[],
+    );
+
+    let val = serde_json::to_value(&status).expect("serialize status");
+    assert_eq!(val["schema_version"], serde_json::json!(1));
+
+    let dns_diff = &val["modules"][0]["configuration_state"];
+    assert_eq!(dns_diff, &serde_json::json!("drifted"));
+    let dns_d = &val["modules"][0]["differences"][0];
+    assert_eq!(dns_d["resource"], serde_json::json!("DNS plain"));
+    assert_eq!(dns_d["expected"], serde_json::json!("exp"));
+    assert_eq!(dns_d["observed"], serde_json::json!("obs"));
+    assert_eq!(dns_d["reason"], serde_json::json!("local change"));
+    assert_eq!(dns_d["key"], serde_json::json!("dns.plain"));
+    assert!(dns_d.get("details").is_none());
+
+    let kernel_d = &val["modules"][1]["differences"][0];
+    assert_eq!(kernel_d["key"], serde_json::json!("kernel.mitigations_off"));
+    assert_eq!(
+        kernel_d["details"],
+        serde_json::to_value(&details).expect("serialize details")
+    );
+}
+
+#[test]
+fn retry_context_and_reconcile_diff_sinks_reflect_accept_drift_and_concise_diff() {
+    let retry = RetryContext {
+        executable: "vm-init".to_string(),
+        config_path: None,
+        target_users: Vec::new(),
+        force: false,
+        restore_config: false,
+        accept_drift: true,
+        no_upgrade: true,
+        verbose: false,
+    };
+    let apply_cmd = retry.format_command("apply", &["dns".to_string()]);
+    assert!(apply_cmd.contains("--accept-drift"));
+    let status_cmd = retry.format_command("status", &[]);
+    assert!(!status_cmd.contains("--accept-drift"));
+
+    let diff_event = AppEvent::ReconcileDiff {
+        module: ModuleId::Dns,
+        key: "dns.configuration".to_string(),
+        resource: "DNS config".to_string(),
+        expected: "{\"raw\":\"json\"}".to_string(),
+        observed: "{\"raw\":\"other\"}".to_string(),
+        reason: "local change".to_string(),
+        acceptable: true,
+        details: vm_init::reconcile::diff::DriftDetails::default(),
+    };
+
+    let plain_buf = SharedBuf::default();
+    let mut plain = PlainSink::new(
+        Box::new(plain_buf.clone()),
+        PlainSinkOptions {
+            use_color: false,
+            use_unicode: false,
+            progress: ProgressMode::Plain,
+            verbose: true,
+            mode: RunMode::Apply,
+        },
+    );
+    plain.handle(&diff_event);
+    assert!(
+        plain_buf.as_string().is_empty(),
+        "PlainSink should not dump raw JSON on ReconcileDiff"
+    );
+
+    let stderr_buf = SharedBuf::default();
+    let mut json_sink = JsonStatusSink::new(Box::new(Vec::new()), Box::new(stderr_buf.clone()));
+    json_sink.handle(&diff_event);
+    let stderr = stderr_buf.as_string();
+    assert_eq!(stderr.trim(), "[dns] [DIFF] DNS config: local change");
+    assert!(!stderr.contains("{\"raw\""));
 }

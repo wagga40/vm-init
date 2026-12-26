@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::config::ModuleId;
+use crate::reconcile::DriftDetails;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -72,10 +73,13 @@ pub enum AppEvent {
     },
     ReconcileDiff {
         module: ModuleId,
+        key: String,
         resource: String,
         expected: String,
         observed: String,
         reason: String,
+        acceptable: bool,
+        details: DriftDetails,
     },
     FirewallCountdown {
         seconds_remaining: u64,

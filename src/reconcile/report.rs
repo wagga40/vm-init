@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::config::ModuleId;
-use crate::reconcile::{Reconciler, ResourceState};
+use crate::reconcile::{DriftDetails, Reconciler, ResourceState};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportRow {
@@ -15,6 +15,8 @@ pub struct ReportRow {
     pub observed: String,
     pub reason: String,
     pub changed: bool,
+    #[serde(default)]
+    pub details: DriftDetails,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +25,10 @@ pub struct Difference {
     pub expected: String,
     pub observed: String,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<DriftDetails>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +155,12 @@ pub fn module_summary(rows: &[ReportRow], module: ModuleId) -> ModuleConfigSumma
                 expected: row.expected.clone(),
                 observed: row.observed.clone(),
                 reason: row.reason.clone(),
+                key: Some(row.resource.clone()),
+                details: if row.details.is_empty() {
+                    None
+                } else {
+                    Some(row.details.clone())
+                },
             });
         }
     }

@@ -239,7 +239,7 @@ impl Module for DockerModule {
                         .insert(account.name.clone());
                     ctx.inventory.docker.managed = true;
                 }
-                ReconcileAction::Unknown => {}
+                ReconcileAction::AcceptedDrift | ReconcileAction::Unknown => {}
             }
         }
 

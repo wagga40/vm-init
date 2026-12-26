@@ -1468,6 +1468,7 @@ impl AppState {
                 expected,
                 observed,
                 reason,
+                ..
             } => {
                 let clean_resource = self.clean_text(resource);
                 let clean_expected = self.clean_text(expected);

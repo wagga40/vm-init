@@ -6,6 +6,9 @@ use sha2::{Digest, Sha256};
 
 use crate::config::ModuleId;
 use crate::layout::write_atomic_file;
+use crate::reconcile::diff::{
+    diff_file_content, observe_path_for_diff, DriftDetails, DriftField, FileObservation,
+};
 use crate::reconcile::{backup_entry, backup_path, ReconcileAction, ReconcileError, Reconciler};
 
 #[derive(Debug, Clone, Copy)]
@@ -78,8 +81,13 @@ where
 {
     let desired = file_value(req.source)?;
     let observed = file_value(req.destination)?;
-    let action = reconciler.decide(
-        req.module, req.key, req.label, &desired, &observed, req.legacy,
+    let details = if desired != observed {
+        build_file_drift_details(req.source, req.destination)
+    } else {
+        DriftDetails::default()
+    };
+    let action = reconciler.decide_with_details(
+        req.module, req.key, req.label, &desired, &observed, req.legacy, details,
     )?;
 
     match action {
@@ -94,6 +102,7 @@ where
             reconciler.accept(req.module, req.key, req.label, &desired, &observed, false)?;
             return Ok(ReconcileAction::Unchanged);
         }
+        ReconcileAction::AcceptedDrift => return Ok(ReconcileAction::AcceptedDrift),
         ReconcileAction::Unknown => return Ok(ReconcileAction::Unknown),
         ReconcileAction::Apply => {}
     }
@@ -141,4 +150,44 @@ where
 
     reconciler.accept(req.module, req.key, req.label, &desired, &desired, true)?;
     Ok(ReconcileAction::Apply)
+}
+
+fn format_file_observation(obs: &FileObservation) -> String {
+    match obs {
+        FileObservation::Absent => "absent".to_string(),
+        FileObservation::Regular(bytes) => format!("binary/text ({} bytes)", bytes.len()),
+        FileObservation::Symlink(target) => format!("symlink -> {target}"),
+        FileObservation::NotAFile => "not a regular file".to_string(),
+        FileObservation::TooLarge { sha256_prefix } => {
+            format!("too large (>256 KiB, sha256: {sha256_prefix})")
+        }
+        FileObservation::Unreadable(err) => format!("unreadable ({err})"),
+    }
+}
+
+fn build_file_drift_details(source: &Path, destination: &Path) -> DriftDetails {
+    let mut details = DriftDetails::default();
+    let src_obs = observe_path_for_diff(source);
+    let dest_obs = observe_path_for_diff(destination);
+    let dest_label = destination.to_string_lossy();
+    match src_obs {
+        FileObservation::Regular(bytes) => {
+            details
+                .files
+                .push(diff_file_content(&dest_label, Some(&bytes), dest_obs));
+        }
+        FileObservation::Absent => {
+            details
+                .files
+                .push(diff_file_content(&dest_label, None, dest_obs));
+        }
+        other => {
+            details.fields.push(DriftField {
+                name: dest_label.into_owned(),
+                expected: format_file_observation(&other),
+                observed: format_file_observation(&dest_obs),
+            });
+        }
+    }
+    details
 }

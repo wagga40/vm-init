@@ -1,5 +1,18 @@
 use crate::config::ModuleId;
+use crate::reconcile::diff::{DriftDetails, DriftField};
 use crate::reconcile::{CmdExec, ReconcileAction, ReconcileError, Reconciler, ResourceState};
+
+fn service_drift_details(service: &str, actual: &str) -> DriftDetails {
+    let mut details = DriftDetails::default();
+    if actual != "enabled" {
+        details.fields.push(DriftField {
+            name: format!("systemd unit {service}"),
+            expected: "enabled".to_string(),
+            observed: actual.to_string(),
+        });
+    }
+    details
+}
 
 pub fn inspect_service(
     reconciler: &mut Reconciler,
@@ -18,7 +31,12 @@ pub fn inspect_service(
         }
     };
     let key = format!("{}.service.{service}", module.as_str());
-    let action = reconciler.decide(module, &key, None, "enabled", &actual, legacy)?;
+    let details = service_drift_details(service, &actual);
+    let action =
+        reconciler.decide_with_details(module, &key, None, "enabled", &actual, legacy, details)?;
+    if action == ReconcileAction::AcceptedDrift {
+        return Ok(action);
+    }
     let active = cmd.run_status("systemctl", &["is-active", "--quiet", service])? == 0;
     if !active {
         reconciler.report(
@@ -44,7 +62,9 @@ pub fn reconcile_service(
 ) -> Result<ReconcileAction, ReconcileError> {
     let actual = query_is_enabled_strict(cmd, service)?;
     let key = format!("{}.service.{service}", module.as_str());
-    let action = reconciler.decide(module, &key, None, "enabled", &actual, legacy)?;
+    let details = service_drift_details(service, &actual);
+    let action =
+        reconciler.decide_with_details(module, &key, None, "enabled", &actual, legacy, details)?;
 
     if action == ReconcileAction::Drift {
         return Err(ReconcileError::Drift {
@@ -52,6 +72,9 @@ pub fn reconcile_service(
             expected: "enabled".to_string(),
             observed: actual,
         });
+    }
+    if action == ReconcileAction::AcceptedDrift {
+        return Ok(action);
     }
 
     if action == ReconcileAction::Apply {

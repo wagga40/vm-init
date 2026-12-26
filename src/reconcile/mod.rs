@@ -4,11 +4,13 @@ pub mod report;
 pub mod repository;
 pub mod service;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use chrono::Utc;
 use crossbeam_channel::Sender;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -16,6 +18,7 @@ use thiserror::Error;
 use crate::config::ModuleId;
 use crate::events::{AppEvent, LogLevel};
 use crate::layout::write_atomic_file;
+use crate::reconcile::diff::format_drift_summary_lines;
 use crate::reconcile::report::{ModuleConfigSummary, ModuleReportInput, StatusMessage};
 
 pub use diff::{DiffHunk, DiffLine, DriftDetails, DriftField, DriftFileDiff};
@@ -80,6 +83,10 @@ pub trait CmdExec {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Baseline {
     pub schema_version: u32,
@@ -87,6 +94,10 @@ pub struct Baseline {
     pub observed: String,
     #[serde(default)]
     pub run_id: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub accepted_drift: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +113,7 @@ pub enum ReconcileAction {
     Unchanged,
     Apply,
     Drift,
+    AcceptedDrift,
     Unknown,
 }
 
@@ -121,6 +133,7 @@ pub struct ReconcileOptions {
     pub verify: bool,
     pub force: bool,
     pub restore_config: bool,
+    pub accept_drift: bool,
     pub verbose: bool,
     pub run_id: String,
     pub config_path: Option<PathBuf>,
@@ -136,6 +149,7 @@ impl Default for ReconcileOptions {
             verify: false,
             force: false,
             restore_config: false,
+            accept_drift: false,
             verbose: false,
             run_id: "unknown".to_string(),
             config_path: None,
@@ -157,6 +171,7 @@ pub struct Reconciler {
     state_dir: PathBuf,
     options: ReconcileOptions,
     rows: Vec<ReportRow>,
+    accepted_drift_keys: BTreeSet<String>,
     events: Option<Sender<AppEvent>>,
 }
 
@@ -166,8 +181,13 @@ impl Reconciler {
             state_dir,
             options,
             rows: Vec::new(),
+            accepted_drift_keys: BTreeSet::new(),
             events: None,
         }
+    }
+
+    pub fn is_accepted_drift(&self, key: &str) -> bool {
+        self.accepted_drift_keys.contains(key)
     }
 
     pub fn with_events(mut self, events: Sender<AppEvent>) -> Self {
@@ -270,9 +290,63 @@ impl Reconciler {
         observed: &str,
         legacy: bool,
     ) -> Result<ReconcileAction, ReconcileError> {
+        self.decide_with_details(
+            module,
+            key,
+            label,
+            desired,
+            observed,
+            legacy,
+            DriftDetails::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_with_details(
+        &mut self,
+        module: ModuleId,
+        key: &str,
+        label: Option<&str>,
+        desired: &str,
+        observed: &str,
+        legacy: bool,
+        details: DriftDetails,
+    ) -> Result<ReconcileAction, ReconcileError> {
+        self.decide_inner(module, key, label, desired, observed, legacy, true, details)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_removal_with_details(
+        &mut self,
+        module: ModuleId,
+        key: &str,
+        label: Option<&str>,
+        desired: &str,
+        observed: &str,
+        legacy: bool,
+        details: DriftDetails,
+    ) -> Result<ReconcileAction, ReconcileError> {
+        self.decide_inner(
+            module, key, label, desired, observed, legacy, false, details,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decide_inner(
+        &mut self,
+        module: ModuleId,
+        key: &str,
+        label: Option<&str>,
+        desired: &str,
+        observed: &str,
+        legacy: bool,
+        acceptable: bool,
+        mut details: DriftDetails,
+    ) -> Result<ReconcileAction, ReconcileError> {
         let saved = match self.load_baseline(key) {
             Ok(baseline) => baseline,
             Err(err) => {
+                self.accepted_drift_keys.remove(key);
                 self.report(
                     module,
                     key,
@@ -296,6 +370,22 @@ impl Reconciler {
             ReconcileAction::Unchanged
         } else if self.options.restore_config || self.options.force {
             ReconcileAction::Apply
+        } else if let Some(b) = saved.as_ref().filter(|b| b.accepted_drift) {
+            if acceptable && b.desired == desired && b.observed == observed {
+                ReconcileAction::AcceptedDrift
+            } else {
+                let note = if !acceptable {
+                    "module disabled while accepted local drift exists"
+                } else if b.desired != desired && b.observed != observed {
+                    "YAML configuration and local state both changed since drift was accepted"
+                } else if b.desired != desired {
+                    "YAML configuration changed since drift was accepted"
+                } else {
+                    "local state changed again since drift was accepted"
+                };
+                details.notes.push(note.to_string());
+                ReconcileAction::Drift
+            }
         } else if let Some(saved) = saved {
             if observed == saved.observed {
                 ReconcileAction::Apply
@@ -320,6 +410,7 @@ impl Reconciler {
 
         match action {
             ReconcileAction::Unchanged => {
+                self.accepted_drift_keys.remove(key);
                 self.report(
                     module,
                     key,
@@ -332,6 +423,7 @@ impl Reconciler {
                 );
             }
             ReconcileAction::Apply => {
+                self.accepted_drift_keys.remove(key);
                 self.report(
                     module,
                     key,
@@ -343,9 +435,67 @@ impl Reconciler {
                     false,
                 );
             }
-            ReconcileAction::Drift => {
-                let reason = "local change or unverified previous configuration";
+            ReconcileAction::AcceptedDrift => {
+                self.accepted_drift_keys.insert(key.to_string());
                 self.report(
+                    module,
+                    key,
+                    label,
+                    ResourceState::InSync,
+                    desired,
+                    observed,
+                    "accepted local drift",
+                    false,
+                );
+                let display = label.unwrap_or(key);
+                self.emit_log(
+                    Some(module),
+                    LogLevel::Debug,
+                    format!("{display}: accepted local drift preserved"),
+                );
+            }
+            ReconcileAction::Drift if self.options.accept_drift && acceptable => {
+                let display = label.unwrap_or(key);
+                if self.options.is_readonly() {
+                    self.accepted_drift_keys.insert(key.to_string());
+                    self.report_with_details(
+                        module,
+                        key,
+                        label,
+                        ResourceState::Pending,
+                        desired,
+                        observed,
+                        "configuration drift would be accepted",
+                        false,
+                        details,
+                    );
+                    self.emit_log(
+                        Some(module),
+                        LogLevel::Info,
+                        format!(
+                            "{display}: configuration drift would be accepted (--accept-drift)"
+                        ),
+                    );
+                } else {
+                    self.accept_drift(module, key, label, desired, observed)?;
+                    self.emit_log(
+                        Some(module),
+                        LogLevel::Ok,
+                        format!(
+                            "{display}: configuration drift accepted; local settings preserved"
+                        ),
+                    );
+                }
+                action = ReconcileAction::AcceptedDrift;
+            }
+            ReconcileAction::Drift => {
+                self.accepted_drift_keys.remove(key);
+                let reason = if acceptable {
+                    "local change or unverified previous configuration"
+                } else {
+                    "local change present during removal"
+                };
+                self.report_with_details(
                     module,
                     key,
                     label,
@@ -354,6 +504,7 @@ impl Reconciler {
                     observed,
                     reason,
                     false,
+                    details.clone(),
                 );
                 let display = label.unwrap_or(key);
                 self.emit_log(
@@ -361,7 +512,12 @@ impl Reconciler {
                     LogLevel::Warn,
                     format!("{display}: configuration drift; current settings preserved"),
                 );
-                if label.is_none() || self.options.verbose {
+                if !details.is_empty() {
+                    let max_lines = if self.options.verbose { None } else { Some(40) };
+                    for line in format_drift_summary_lines(&details, max_lines) {
+                        self.emit_log(Some(module), LogLevel::Info, line);
+                    }
+                } else if label.is_none() || self.options.verbose {
                     self.emit_log(Some(module), LogLevel::Info, format!("Expected: {desired}"));
                     self.emit_log(
                         Some(module),
@@ -375,12 +531,29 @@ impl Reconciler {
                     LogLevel::Info,
                     format!("Restore with: {restore_cmd}"),
                 );
+                if acceptable {
+                    let accept_cmd = self.format_accept_command(module);
+                    self.emit_log(
+                        Some(module),
+                        LogLevel::Info,
+                        format!("Accept with:  {accept_cmd}"),
+                    );
+                } else {
+                    self.emit_log(
+                        Some(module),
+                        LogLevel::Info,
+                        "Removal drift cannot be accepted — re-enable the module to keep it or pass --restore-config to remove it".to_string(),
+                    );
+                }
                 self.emit_event(AppEvent::ReconcileDiff {
                     module,
+                    key: key.to_string(),
                     resource: display.to_string(),
                     expected: desired.to_string(),
                     observed: observed.to_string(),
                     reason: reason.to_string(),
+                    acceptable,
+                    details,
                 });
             }
             ReconcileAction::Unknown => {}
@@ -442,17 +615,42 @@ impl Reconciler {
             desired: desired.to_string(),
             observed: observed.to_string(),
             run_id: self.options.run_id.clone(),
+            accepted_drift: false,
+            accepted_at: None,
         };
         self.save_json_atomic(&path, &baseline)?;
-        let pending = self.pending_path(key)?;
-        match fs::remove_file(&pending) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(ReconcileError::Io {
-                path: pending,
-                source,
-            }),
+        remove_pending_file(&self.state_dir, key)
+    }
+
+    pub fn accept_drift(
+        &mut self,
+        module: ModuleId,
+        key: &str,
+        label: Option<&str>,
+        desired: &str,
+        observed: &str,
+    ) -> Result<(), ReconcileError> {
+        self.accepted_drift_keys.insert(key.to_string());
+        self.report(
+            module,
+            key,
+            label,
+            ResourceState::InSync,
+            desired,
+            observed,
+            "accepted local drift",
+            false,
+        );
+        if self.options.is_readonly() {
+            return Ok(());
         }
+        persist_accepted_drift_baseline(
+            &self.state_dir,
+            &self.options.run_id,
+            key,
+            desired,
+            observed,
+        )
     }
 
     pub fn remove_baseline(&self, key: &str) -> Result<(), ReconcileError> {
@@ -483,6 +681,32 @@ impl Reconciler {
         reason: &str,
         changed: bool,
     ) {
+        self.report_with_details(
+            module,
+            resource,
+            label,
+            state,
+            expected,
+            observed,
+            reason,
+            changed,
+            DriftDetails::default(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn report_with_details(
+        &mut self,
+        module: ModuleId,
+        resource: &str,
+        label: Option<&str>,
+        state: ResourceState,
+        expected: &str,
+        observed: &str,
+        reason: &str,
+        changed: bool,
+        details: DriftDetails,
+    ) {
         self.rows.push(ReportRow {
             module,
             resource: resource.to_string(),
@@ -492,6 +716,7 @@ impl Reconciler {
             observed: observed.to_string(),
             reason: reason.to_string(),
             changed,
+            details,
         });
     }
 
@@ -534,26 +759,18 @@ impl Reconciler {
     }
 
     fn save_json_atomic<T: Serialize>(&self, path: &Path, value: &T) -> Result<(), ReconcileError> {
-        let dir = self.baselines_dir();
-        fs::create_dir_all(&dir).map_err(|source| ReconcileError::Io {
-            path: dir.clone(),
-            source,
-        })?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|source| {
-            ReconcileError::Io {
-                path: dir.clone(),
-                source,
-            }
-        })?;
-        let mut encoded = serde_json::to_vec(value)?;
-        encoded.push(b'\n');
-        write_atomic_file(path, &encoded, 0o600).map_err(|source| ReconcileError::Io {
-            path: path.to_path_buf(),
-            source,
-        })
+        save_json_atomic_in_dir(&self.baselines_dir(), path, value)
     }
 
     fn format_restore_command(&self, module: ModuleId) -> String {
+        self.format_module_command(module, "--restore-config")
+    }
+
+    pub fn format_accept_command(&self, module: ModuleId) -> String {
+        self.format_module_command(module, "--accept-drift")
+    }
+
+    fn format_module_command(&self, module: ModuleId, flag: &str) -> String {
         let mut parts = vec![
             "sudo".to_string(),
             self.options.executable.clone(),
@@ -565,13 +782,75 @@ impl Reconciler {
         }
         parts.push("--only".to_string());
         parts.push(module.as_str().to_string());
-        parts.push("--restore-config".to_string());
+        parts.push(flag.to_string());
         parts.push("--no-upgrade".to_string());
         if self.options.cli_users_explicit && !self.options.target_users.is_empty() {
             parts.push("--user".to_string());
             parts.push(self.options.target_users.join(","));
         }
         parts.join(" ")
+    }
+}
+
+/// Persists an `accepted_drift: true` baseline atomically (`0600` inside `0700` `baselines/`)
+/// and removes any stale pending journal for `key`.
+pub fn persist_accepted_drift_baseline(
+    state_dir: &Path,
+    run_id: &str,
+    key: &str,
+    desired: &str,
+    observed: &str,
+) -> Result<(), ReconcileError> {
+    validate_key(key)?;
+    let baselines_dir = state_dir.join("baselines");
+    let path = baselines_dir.join(format!("{key}.json"));
+    let baseline = Baseline {
+        schema_version: 1,
+        desired: desired.to_string(),
+        observed: observed.to_string(),
+        run_id: run_id.to_string(),
+        accepted_drift: true,
+        accepted_at: Some(Utc::now().to_rfc3339()),
+    };
+    save_json_atomic_in_dir(&baselines_dir, &path, &baseline)?;
+    remove_pending_file(state_dir, key)
+}
+
+fn save_json_atomic_in_dir<T: Serialize>(
+    dir: &Path,
+    path: &Path,
+    value: &T,
+) -> Result<(), ReconcileError> {
+    fs::create_dir_all(dir).map_err(|source| ReconcileError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|source| {
+        ReconcileError::Io {
+            path: dir.to_path_buf(),
+            source,
+        }
+    })?;
+    let mut encoded = serde_json::to_vec(value)?;
+    encoded.push(b'\n');
+    write_atomic_file(path, &encoded, 0o600).map_err(|source| ReconcileError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn remove_pending_file(state_dir: &Path, key: &str) -> Result<(), ReconcileError> {
+    validate_key(key)?;
+    let pending = state_dir
+        .join("baselines")
+        .join(format!("{key}.json.pending"));
+    match fs::remove_file(&pending) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(ReconcileError::Io {
+            path: pending,
+            source,
+        }),
     }
 }
 

@@ -1424,6 +1424,7 @@ impl<'a> Orchestrator<'a> {
                 verify,
                 force: self.flags.force,
                 restore_config: self.flags.restore_config,
+                accept_drift: false,
                 verbose: self.flags.verbose,
                 run_id: self.run_id.clone(),
                 config_path: self.config_path.clone(),

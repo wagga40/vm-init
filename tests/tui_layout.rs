@@ -396,7 +396,10 @@ fn tui_read_only_plan_and_status_disable_mutating_actions_and_keep_k_session_onl
         let mut state = make_state(mode);
         state.apply_event(&AppEvent::ReconcileDiff {
             module: ModuleId::Ufw,
+            key: "/etc/ufw/ufw.conf".to_string(),
             resource: "/etc/ufw/ufw.conf".to_string(),
+            acceptable: true,
+            details: vm_init::reconcile::DriftDetails::default(),
             expected: "IPV6=yes\nENABLED=yes".to_string(),
             observed: "IPV6=no\nENABLED=yes".to_string(),
             reason: "local change or unverified previous configuration".to_string(),
@@ -518,7 +521,10 @@ fn tui_renders_running_progress_ssh_countdown_and_drift_diff_cleanly() {
     let mut drift_state = make_state(TuiMode::Apply);
     drift_state.apply_event(&AppEvent::ReconcileDiff {
         module: ModuleId::Fail2ban,
+        key: "/etc/fail2ban/jail.local".to_string(),
         resource: "/etc/fail2ban/jail.local".to_string(),
+        acceptable: true,
+        details: vm_init::reconcile::DriftDetails::default(),
         expected: "maxretry = 5\nbantime = 1h".to_string(),
         observed: "maxretry = 3\nbantime = 1h".to_string(),
         reason: "local change or unverified previous configuration".to_string(),
@@ -1186,7 +1192,10 @@ fn setup_plan_returns_to_setup_keeping_controls_and_plan_preview_active() {
     });
     state.apply_event(&AppEvent::ReconcileDiff {
         module: ModuleId::Ufw,
+        key: "/etc/ufw/ufw.conf".to_string(),
         resource: "/etc/ufw/ufw.conf".to_string(),
+        acceptable: true,
+        details: vm_init::reconcile::DriftDetails::default(),
         expected: "IPV6=yes".to_string(),
         observed: "IPV6=no".to_string(),
         reason: "local change".to_string(),
@@ -1291,14 +1300,20 @@ fn prepare_for_run_clears_all_or_targeted_drifts_only() {
     let mut state = make_state(TuiMode::Apply);
     state.apply_event(&AppEvent::ReconcileDiff {
         module: ModuleId::Dns,
+        key: "/etc/resolv.conf".to_string(),
         resource: "/etc/resolv.conf".to_string(),
+        acceptable: true,
+        details: vm_init::reconcile::DriftDetails::default(),
         expected: "nameserver 127.0.0.1".to_string(),
         observed: "nameserver 8.8.8.8".to_string(),
         reason: "local change".to_string(),
     });
     state.apply_event(&AppEvent::ReconcileDiff {
         module: ModuleId::Ufw,
+        key: "/etc/ufw/ufw.conf".to_string(),
         resource: "/etc/ufw/ufw.conf".to_string(),
+        acceptable: true,
+        details: vm_init::reconcile::DriftDetails::default(),
         expected: "IPV6=yes".to_string(),
         observed: "IPV6=no".to_string(),
         reason: "local change".to_string(),
@@ -1395,7 +1410,10 @@ fn plan_mode_preserves_drift_status_on_modules_rail_when_plan_finishes_ok() {
     });
     state.apply_event(&AppEvent::ReconcileDiff {
         module: ModuleId::Ufw,
+        key: "/etc/ufw/ufw.conf".to_string(),
         resource: "/etc/ufw/ufw.conf".to_string(),
+        acceptable: true,
+        details: vm_init::reconcile::DriftDetails::default(),
         expected: "IPV6=yes".to_string(),
         observed: "IPV6=no".to_string(),
         reason: "local change or unverified previous configuration".to_string(),
@@ -1601,14 +1619,20 @@ fn partial_rerun_apply_summary_preserves_untouched_modules_notes_drifts_and_fail
 
     state.apply_event(&AppEvent::ReconcileDiff {
         module: ModuleId::Ufw,
+        key: "/etc/ufw/ufw.conf".to_string(),
         resource: "/etc/ufw/ufw.conf".to_string(),
+        acceptable: true,
+        details: vm_init::reconcile::DriftDetails::default(),
         expected: "IPV6=yes".to_string(),
         observed: "IPV6=no".to_string(),
         reason: "local change".to_string(),
     });
     state.apply_event(&AppEvent::ReconcileDiff {
         module: ModuleId::Fail2ban,
+        key: "/etc/fail2ban/jail.d/vm-init.local".to_string(),
         resource: "/etc/fail2ban/jail.d/vm-init.local".to_string(),
+        acceptable: true,
+        details: vm_init::reconcile::DriftDetails::default(),
         expected: "maxretry = 5".to_string(),
         observed: "maxretry = 3".to_string(),
         reason: "local change".to_string(),
@@ -1887,7 +1911,10 @@ fn keep_key_acknowledges_visible_drift_even_when_modules_pane_focused() {
     let mut state = make_state(TuiMode::Apply);
     state.apply_event(&AppEvent::ReconcileDiff {
         module: ModuleId::Ufw,
+        key: "/etc/ufw/ufw.conf".to_string(),
         resource: "/etc/ufw/ufw.conf".to_string(),
+        acceptable: true,
+        details: vm_init::reconcile::DriftDetails::default(),
         expected: "IPV6=yes".to_string(),
         observed: "IPV6=no".to_string(),
         reason: "local change".to_string(),
@@ -2411,7 +2438,10 @@ fn finish_outcome_drift_ack_and_esc_dismiss_behavior() {
     state.prepare_for_run(RunPhase::Applying, None);
     state.apply_event(&AppEvent::ReconcileDiff {
         module: ModuleId::Ufw,
+        key: "/etc/ufw/ufw.conf".to_string(),
         resource: "/etc/ufw/ufw.conf".to_string(),
+        acceptable: true,
+        details: vm_init::reconcile::DriftDetails::default(),
         expected: "IPV6=yes".to_string(),
         observed: "IPV6=no".to_string(),
         reason: "local change".to_string(),
@@ -2655,7 +2685,10 @@ fn finished_state_renders_banner_header_pill_run_log_and_pinned_quit_across_outc
         .expect("ufw index");
     drift.apply_event(&AppEvent::ReconcileDiff {
         module: ModuleId::Ufw,
+        key: "/etc/ufw/ufw.conf".to_string(),
         resource: "/etc/ufw/ufw.conf".to_string(),
+        acceptable: true,
+        details: vm_init::reconcile::DriftDetails::default(),
         expected: "IPV6=yes".to_string(),
         observed: "IPV6=no".to_string(),
         reason: "local change".to_string(),
@@ -2891,7 +2924,10 @@ fn inspector_scroll_clamps_to_exact_rendered_height() {
         .collect();
     state.apply_event(&AppEvent::ReconcileDiff {
         module: ModuleId::Ufw,
+        key: "/etc/ufw/long.conf".to_string(),
         resource: "/etc/ufw/long.conf".to_string(),
+        acceptable: true,
+        details: vm_init::reconcile::DriftDetails::default(),
         expected: expected_lines.join("\n"),
         observed: observed_lines.join("\n"),
         reason: "local change".to_string(),
@@ -3435,7 +3471,10 @@ fn hit_map_handles_wrapped_and_scrolled_inspector_body_and_pinned_banner() {
     state.tick(Duration::from_millis(1600));
     state.apply_event(&AppEvent::ReconcileDiff {
         module: ModuleId::Ufw,
+        key: "/etc/ufw/ufw.conf".to_string(),
         resource: "/etc/ufw/ufw.conf".to_string(),
+        acceptable: true,
+        details: vm_init::reconcile::DriftDetails::default(),
         expected: "IPV6=yes\nENABLED=yes".to_string(),
         observed: "IPV6=no\nENABLED=yes".to_string(),
         reason: "local change".to_string(),
@@ -3552,7 +3591,10 @@ fn hit_map_handles_wrapped_and_scrolled_inspector_body_and_pinned_banner() {
     let obs: Vec<String> = (1..=20).map(|i| format!("key_{i}=observed")).collect();
     long_drift.apply_event(&AppEvent::ReconcileDiff {
         module: ModuleId::Ufw,
+        key: "/etc/ufw/long.conf".to_string(),
         resource: "/etc/ufw/long.conf".to_string(),
+        acceptable: true,
+        details: vm_init::reconcile::DriftDetails::default(),
         expected: exp.join("\n"),
         observed: obs.join("\n"),
         reason: "local change".to_string(),
@@ -3969,7 +4011,10 @@ fn mouse_hover_scroll_folding_follow_filter_and_compact_overlay() {
     let obs: Vec<String> = (1..=30).map(|i| format!("key_{i}=observed")).collect();
     state.apply_event(&AppEvent::ReconcileDiff {
         module: ModuleId::Ufw,
+        key: "/etc/ufw/long.conf".to_string(),
         resource: "/etc/ufw/long.conf".to_string(),
+        acceptable: true,
+        details: vm_init::reconcile::DriftDetails::default(),
         expected: exp.join("\n"),
         observed: obs.join("\n"),
         reason: "local change".to_string(),
@@ -4183,7 +4228,10 @@ fn mouse_readonly_finished_and_motion_safety() {
         state.selected_module_idx = ufw_idx;
         state.apply_event(&AppEvent::ReconcileDiff {
             module: ModuleId::Ufw,
+            key: "/etc/ufw/ufw.conf".to_string(),
             resource: "/etc/ufw/ufw.conf".to_string(),
+            acceptable: true,
+            details: vm_init::reconcile::DriftDetails::default(),
             expected: "IPV6=yes".to_string(),
             observed: "IPV6=no".to_string(),
             reason: "local change".to_string(),

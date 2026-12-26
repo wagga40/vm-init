@@ -266,6 +266,7 @@ pub struct RetryContext {
     pub target_users: Vec<String>,
     pub force: bool,
     pub restore_config: bool,
+    pub accept_drift: bool,
     pub no_upgrade: bool,
     pub verbose: bool,
 }
@@ -296,6 +297,9 @@ impl RetryContext {
             }
             if self.restore_config {
                 args.push("--restore-config".to_string());
+            }
+            if self.accept_drift {
+                args.push("--accept-drift".to_string());
             }
             if self.no_upgrade {
                 args.push("--no-upgrade".to_string());
@@ -889,22 +893,8 @@ impl EventSink for PlainSink {
                     p.yellow, sym.info, p.reset
                 );
             }
-            AppEvent::ReconcileDiff {
-                resource,
-                expected,
-                observed,
-                reason,
-                ..
-            } => {
-                if self.opts.verbose {
-                    let _ = writeln!(
-                        self.writer,
-                        "  {}diff {resource}: {reason} (expected={expected}, observed={observed}){}",
-                        p.dim, p.reset
-                    );
-                }
-            }
-            AppEvent::ModuleFinished { .. }
+            AppEvent::ReconcileDiff { .. }
+            | AppEvent::ModuleFinished { .. }
             | AppEvent::Note { .. }
             | AppEvent::PhaseChanged { .. }
             | AppEvent::Finished { .. } => {}
@@ -1046,12 +1036,9 @@ fn format_plain_event_line(event: &AppEvent, include_progress: bool) -> Option<S
         AppEvent::ReconcileDiff {
             module,
             resource,
-            expected,
-            observed,
             reason,
-        } => Some(format!(
-            "[{module}] [DIFF] {resource}: {reason} (expected={expected}, observed={observed})"
-        )),
+            ..
+        } => Some(format!("[{module}] [DIFF] {resource}: {reason}")),
         AppEvent::FirewallCountdown {
             seconds_remaining,
             total_seconds,

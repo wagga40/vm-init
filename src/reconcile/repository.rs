@@ -9,6 +9,7 @@ use tempfile::tempdir;
 use crate::config::ModuleId;
 use crate::events::LogLevel;
 use crate::layout::write_atomic_file;
+use crate::reconcile::diff::{diff_file_content, observe_path_for_diff, DriftDetails, DriftField};
 use crate::reconcile::file::file_value;
 use crate::reconcile::{
     backup_entry, backup_path, CmdExec, ReconcileAction, ReconcileError, Reconciler, ResourceState,
@@ -137,13 +138,32 @@ pub fn reconcile_repository(
     };
 
     let mut desired = canonical_repo_json(spec.source_line, &wanted_key)?;
-    let action = reconciler.decide(
+    let mut details = DriftDetails::default();
+    if desired != observed {
+        if actual_key != wanted_key {
+            details.fields.push(DriftField {
+                name: "signing_keyring".to_string(),
+                expected: format_keyring_status(spec.keyring_path, &wanted_key),
+                observed: format_keyring_status(spec.keyring_path, &actual_key),
+            });
+        }
+        if source_actual != spec.source_line {
+            let expected_list = format!("{}\n", spec.source_line);
+            details.files.push(diff_file_content(
+                &spec.list_path.to_string_lossy(),
+                Some(expected_list.as_bytes()),
+                observe_path_for_diff(spec.list_path),
+            ));
+        }
+    }
+    let action = reconciler.decide_with_details(
         spec.module,
         &identity,
         None,
         &desired,
         &observed,
         spec.legacy,
+        details,
     )?;
 
     if action == ReconcileAction::Drift {
@@ -153,7 +173,10 @@ pub fn reconcile_repository(
             observed,
         });
     }
-    if spec.mode == RepositoryMode::Inspect || reconciler.options().is_readonly() {
+    if action == ReconcileAction::AcceptedDrift
+        || spec.mode == RepositoryMode::Inspect
+        || reconciler.options().is_readonly()
+    {
         return Ok(action);
     }
 
@@ -321,13 +344,31 @@ where
 
     let observed = canonical_repo_json(&source_actual, &actual_key)?;
     let desired = canonical_repo_json("", "absent")?;
-    let action = reconciler.decide(
+    let mut details = DriftDetails::default();
+    if desired != observed {
+        if actual_key != "absent" {
+            details.fields.push(DriftField {
+                name: "signing_keyring".to_string(),
+                expected: format_keyring_status(spec.keyring_path, "absent"),
+                observed: format_keyring_status(spec.keyring_path, &actual_key),
+            });
+        }
+        if raw_source_actual != "absent" {
+            details.files.push(diff_file_content(
+                &spec.list_path.to_string_lossy(),
+                None,
+                observe_path_for_diff(spec.list_path),
+            ));
+        }
+    }
+    let action = reconciler.decide_removal_with_details(
         spec.module,
         &identity,
         None,
         &desired,
         &observed,
         spec.legacy,
+        details,
     )?;
 
     if action == ReconcileAction::Drift {
@@ -461,6 +502,22 @@ fn report_unknown_baseline(
 
 fn canonical_repo_json(source: &str, key: &str) -> Result<String, ReconcileError> {
     serde_json::to_string(&CanonicalRepository { key, source }).map_err(ReconcileError::Json)
+}
+
+fn format_keyring_status(path: &Path, value: &str) -> String {
+    let status = if value == "absent"
+        || value == "invalid"
+        || value == "valid upstream key"
+        || value.starts_with("symlink:")
+        || value == "not-a-file"
+    {
+        value.to_string()
+    } else if value.len() >= 12 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!("sha256:{}", &value[..12])
+    } else {
+        value.to_string()
+    };
+    format!("{status} ({})", path.display())
 }
 
 fn normalize_source_file(path: &Path) -> Result<String, ReconcileError> {
