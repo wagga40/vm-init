@@ -3599,3 +3599,189 @@ shell:
         "new account bob whose original shell was fish must not be chsh'd: {chsh_calls:?}"
     );
 }
+
+#[test]
+fn shell_fish_alias_check_accepts_both_space_and_equals_forms_and_surfaces_mismatch() {
+    let tmp = tempdir().expect("tempdir");
+    let sys_root = tmp.path().join("sys");
+    let alice_home = sys_root.join("home/alice");
+    fs::create_dir_all(&alice_home).expect("mkdir alice");
+    fs::create_dir_all(sys_root.join("usr/bin")).expect("mkdir usr/bin");
+    let fake_fish = sys_root.join("usr/bin/fish");
+    fs::write(&fake_fish, "#!/bin/sh\nexit 0\n").expect("write fish stub");
+    fs::set_permissions(&fake_fish, fs::Permissions::from_mode(0o755)).expect("chmod fish");
+
+    let alice_home_s = alice_home.to_string_lossy().into_owned();
+    let alice_home_p = alice_home_s.clone();
+    let alice = TargetAccount {
+        name: "alice".to_string(),
+        uid: 1000,
+        gid: 1000,
+        home: alice_home.clone(),
+        shell: "/usr/bin/fish".to_string(),
+    };
+    let captured_scripts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_scripts_u = captured_scripts.clone();
+    let fail_alias = Arc::new(AtomicBool::new(false));
+    let fail_alias_u = fail_alias.clone();
+
+    let runner = FakeSystem::new(&["chsh", "getent", "fish", "lsd", "bat"])
+        .with_disk_user_writes()
+        .with_probe(move |prog, args| {
+            if prog == "getent" && args == ["passwd", "alice"] {
+                return ok_out(&format!(
+                    "alice:x:1000:1000::{alice_home_p}:/usr/bin/fish\n"
+                ));
+            }
+            if prog == "dpkg-query" {
+                return ok_out("install ok installed");
+            }
+            ok_out("")
+        })
+        .with_run_as_user(move |_, prog, args| {
+            if prog == "fish" && args.first() == Some(&"-c") {
+                let script = args[1];
+                if script.contains("does not match the configured command") {
+                    captured_scripts_u
+                        .lock()
+                        .expect("scripts")
+                        .push(script.to_string());
+                    if fail_alias_u.load(Ordering::Acquire) {
+                        return fail_out(
+                            1,
+                            "alice: alias ll does not match the configured command",
+                        );
+                    }
+                }
+            }
+            ok_out("")
+        });
+
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_dir.join("state"));
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
+    let cfg = load_and_validate(
+        r#"
+shell:
+  enabled: true
+  default_shell: fish
+  fisher: false
+  tide: false
+  zoxide: false
+  direnv: false
+  aliases:
+    ll: lsd -ahlF --header --group-dirs first
+    cat: bat
+"#,
+    )
+    .expect("valid cfg");
+    let users = [alice.clone()];
+
+    // Apply seeds the managed file cleanly and runs the Fish alias check script.
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &runner,
+            None,
+            &users,
+            ModuleFlags::default(),
+            None,
+            Some(sys_root.clone()),
+        );
+        assert_eq!(
+            ShellModule.apply(&mut ctx).expect("apply"),
+            ModuleOutcome::Ok
+        );
+    }
+
+    let scripts = captured_scripts.lock().expect("scripts");
+    let last_script = scripts
+        .last()
+        .expect("fish alias check script must have run");
+    // Must check BOTH `alias -- 'll' 'cmd'` and `alias -- 'll=cmd'` so user config.fish
+    // using `alias ll="cmd"` does not false-positive on `--description 'alias ll=...'`.
+    assert!(
+        last_script.contains("alias -- 'll' 'lsd -ahlF --header --group-dirs first'")
+            && last_script.contains("alias -- 'll=lsd -ahlF --header --group-dirs first'"),
+        "expected fish alias check to accept both space and equals forms, got:\n{last_script}"
+    );
+    drop(scripts);
+
+    // When a real alias mismatch happens, verify() must surface the specific alias detail
+    // from stderr (not discard it) and inspect() must include it in the drift reason.
+    fail_alias.store(true, Ordering::Release);
+    let (tx, rx) = unbounded();
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &runner,
+            None,
+            &users,
+            ModuleFlags::default(),
+            Some(&tx),
+            Some(sys_root.clone()),
+        );
+        assert!(
+            !ShellModule.verify(&mut ctx).expect("verify"),
+            "verify must fail when alias mismatches"
+        );
+    }
+    drop(tx);
+    let logs: Vec<String> = rx
+        .iter()
+        .filter_map(|ev| match ev {
+            AppEvent::LogLine { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        logs.iter()
+            .any(|m| m.contains("alice: alias ll does not match the configured command")),
+        "verify must surface specific mismatched alias detail, got: {logs:#?}"
+    );
+
+    let mut rec_inspect = Reconciler::new(
+        layout.state_dir.clone(),
+        ReconcileOptions {
+            readonly: true,
+            ..ReconcileOptions::default()
+        },
+    );
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec_inspect,
+            &mut inv,
+            &runner,
+            None,
+            &users,
+            ModuleFlags::default(),
+            None,
+            Some(sys_root),
+        );
+        ShellModule.inspect(&mut ctx).expect("inspect");
+    }
+    let alias_entry = rec_inspect
+        .rows()
+        .iter()
+        .find(|e| e.resource.ends_with(".aliases"))
+        .expect("expected drifted alias entry");
+    assert!(
+        alias_entry
+            .reason
+            .contains("alice: alias ll does not match the configured command"),
+        "inspect reason must include specific mismatched alias, got: {:?}",
+        alias_entry.reason
+    );
+}

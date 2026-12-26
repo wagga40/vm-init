@@ -3397,3 +3397,183 @@ fn dns_remove_and_recover_reset_failed_before_restarting_systemd_resolved() {
     )
     .expect("recover_dns must reset-failed before restart");
 }
+
+#[test]
+fn dns_verify_and_drift_detect_bootstrap_override_dropin_and_surface_reason() {
+    let tmp = tempdir().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let state = StateStore::open(layout.state_dir.join("state"));
+    let cfg = load_and_validate(
+        r#"
+dns:
+  enabled: true
+  server: https://dns.nextdns.io/486be1
+  listen_address: 127.0.0.1
+  listen_port: 5353
+  bootstrap:
+    - 1.1.1.1
+    - 149.112.112.112
+"#,
+    )
+    .expect("valid dns cfg");
+
+    fs::create_dir_all(tmp.path().join("etc")).expect("mkdir etc");
+    fs::write(tmp.path().join("etc/resolv.conf"), "nameserver 1.1.1.1\n").expect("seed resolv");
+
+    let dropin_active = Rc::new(RefCell::new(true));
+    let dropin_exec = dropin_active.clone();
+    let dropin_paths = dropin_active.clone();
+    let proxy_active = Rc::new(RefCell::new(false));
+    let proxy_probe = proxy_active.clone();
+    let proxy_restart = proxy_active.clone();
+
+    let sys = FakeSystem::new(&[
+        "dpkg",
+        "systemctl",
+        "getent",
+        "ss",
+        "dig",
+        "resolvectl",
+        "ip",
+        "dnsproxy",
+    ])
+    .with_probe(move |prog, args| match (prog, args) {
+        ("systemctl", ["is-enabled", "dnsproxy"])
+        | ("systemctl", ["is-enabled", "systemd-resolved"])
+        | ("systemctl", ["is-enabled", "vm-init-dns-pin"]) => ok_out("enabled\n"),
+        ("systemctl", ["is-active", "--quiet", "dnsproxy"]) => {
+            if *proxy_probe.borrow() {
+                ok_out("")
+            } else {
+                fail_out(3, "inactive")
+            }
+        }
+        ("systemctl", ["is-active", "--quiet", "systemd-resolved"])
+        | ("systemctl", ["is-active", "--quiet", "vm-init-dns-pin"]) => ok_out(""),
+        ("systemctl", ["restart", "dnsproxy"]) => {
+            *proxy_restart.borrow_mut() = true;
+            ok_out("")
+        }
+        ("systemctl", ["show", "dnsproxy", "--property=ExecStart", "--value"]) => {
+            if *dropin_exec.borrow() {
+                ok_out("{ path=/usr/local/bin/dnsproxy ; argv[]=/usr/local/bin/dnsproxy --upstream=https://dns.nextdns.io/486be1 --listen=127.0.0.1 --port=5353 --bootstrap 1.1.1.1 --bootstrap 213.186.33.99 --cache --upstream-mode=parallel ; }\n")
+            } else {
+                ok_out("{ path=/usr/local/bin/dnsproxy ; argv[]=/usr/local/bin/dnsproxy --upstream=https://dns.nextdns.io/486be1 --listen=127.0.0.1 --port=5353 --bootstrap 1.1.1.1 --bootstrap 149.112.112.112 --cache --upstream-mode=parallel ; }\n")
+            }
+        }
+        ("systemctl", ["show", "dnsproxy", "--property=DropInPaths", "--value"]) => {
+            if *dropin_paths.borrow() {
+                ok_out("/etc/systemd/system/dnsproxy.service.d/bootstrap.conf\n")
+            } else {
+                ok_out("\n")
+            }
+        }
+        ("systemctl", ["list-unit-files", "systemd-resolved.service"]) => {
+            ok_out("systemd-resolved.service enabled\n")
+        }
+        ("systemctl", ["cat", "systemd-resolved.service"]) => ok_out("[Unit]\n"),
+        ("ss", ["-lunH", "sport = :5353"]) => ok_out("UNCONN 0 0 127.0.0.1:5353 0.0.0.0:*\n"),
+        ("resolvectl", ["dns"]) => ok_out("Global: 127.0.0.1:5353\nLink 2 (ens3): 127.0.0.1:5353\n"),
+        ("resolvectl", ["domain"]) => ok_out("Global: ~.\nLink 2 (ens3): ~.\n"),
+        ("resolvectl", ["default-route"]) => ok_out("Link 2 (ens3): yes\n"),
+        ("ip", ["-4", "route", "show", "default"]) => ok_out("default via 51.91.52.1 dev ens3\n"),
+        ("ip", ["-6", "route", "show", "default"]) => ok_out(""),
+        ("getent", ["hosts", "example.com"]) => ok_out("93.184.216.34 example.com\n"),
+        ("dig", _) => ok_out("93.184.216.34\n"),
+        _ => ok_out(""),
+    });
+
+    // 1. Applying while a foreign systemd drop-in overrides --bootstrap must fail
+    //    verification (not falsely accept effective=true) and name the drop-in.
+    let mut rec = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let mut inv = Inventory::default();
+    let err = {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        DnsModule
+            .apply(&mut ctx)
+            .expect_err("apply must reject bootstrap override drop-in")
+    };
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("bootstrap")
+            && err_msg.contains("149.112.112.112")
+            && err_msg.contains("213.186.33.99")
+            && err_msg.contains("/etc/systemd/system/dnsproxy.service.d/bootstrap.conf"),
+        "expected detailed bootstrap & drop-in diagnostic, got: {err_msg}"
+    );
+
+    // 2. Clean apply without the drop-in succeeds and saves baseline.
+    *dropin_active.borrow_mut() = false;
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            None,
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            DnsModule.apply(&mut ctx).expect("clean apply"),
+            ModuleOutcome::Ok
+        );
+    }
+
+    // 3. When a foreign drop-in later overrides --bootstrap, drift detection surfaces
+    //    the exact runtime check reason (including the drop-in path) in events.
+    *dropin_active.borrow_mut() = true;
+    let (tx, rx) = unbounded();
+    let mut rec_drift = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default())
+        .with_events(tx.clone());
+    {
+        let mut ctx = make_ctx(
+            &cfg,
+            &layout,
+            &state,
+            &mut rec_drift,
+            &mut inv,
+            &sys,
+            &[],
+            ModuleFlags::default(),
+            Some(&tx),
+            Some(tmp.path().to_path_buf()),
+        );
+        assert_eq!(
+            DnsModule.apply(&mut ctx).expect("drift apply"),
+            ModuleOutcome::Drift
+        );
+    }
+    drop(rec_drift);
+    drop(tx);
+    let log_lines: Vec<String> = rx
+        .try_iter()
+        .filter_map(|ev| match ev {
+            AppEvent::LogLine { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        log_lines.iter().any(|m| {
+            m.contains("DNS runtime check:")
+                && m.contains("149.112.112.112")
+                && m.contains("213.186.33.99")
+                && m.contains("/etc/systemd/system/dnsproxy.service.d/bootstrap.conf")
+        }),
+        "expected DNS runtime check log with bootstrap mismatch and drop-in path, got: {log_lines:#?}"
+    );
+}

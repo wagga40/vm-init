@@ -215,6 +215,7 @@ impl Module for DnsModule {
                 &ctx.config.dns.listen_address,
                 ctx.config.dns.listen_port,
                 &ctx.config.dns.server,
+                &ctx.config.dns.bootstrap,
             )?;
 
             if !verify_dns(ctx)? {
@@ -812,7 +813,7 @@ fn dns_file_manifest(root: Option<&Path>) -> Result<Value> {
     Ok(Value::Object(map))
 }
 
-fn dns_observe_spec(ctx: &ModuleCtx<'_>, spec_json: &str) -> Result<String> {
+fn dns_observe_spec(ctx: &ModuleCtx<'_>, spec_json: &str) -> Result<(String, Option<String>)> {
     let mut spec: Value = serde_json::from_str(spec_json)?;
     let files = dns_file_manifest(ctx.system_root.as_deref())?;
     let mut services = Map::new();
@@ -832,6 +833,7 @@ fn dns_observe_spec(ctx: &ModuleCtx<'_>, spec_json: &str) -> Result<String> {
     }
 
     let mut effective = true;
+    let mut routing_issue = None;
     if is_service_active(ctx.runner, "dnsproxy")
         && is_service_active(ctx.runner, "systemd-resolved")
     {
@@ -845,19 +847,19 @@ fn dns_observe_spec(ctx: &ModuleCtx<'_>, spec_json: &str) -> Result<String> {
             .and_then(|s| s.parse().ok())
             .unwrap_or(5353);
         let upstream = spec.get("upstream").and_then(Value::as_str).unwrap_or("");
-        if dns_verify_routing(ctx, listen, port, upstream).is_err() {
+        let bootstrap: Vec<String> = spec
+            .get("bootstrap")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Err(err) = dns_verify_routing(ctx, listen, port, upstream, &bootstrap) {
             effective = false;
-        }
-        let unit = ctx.runner.probe(
-            "systemctl",
-            &["show", "dnsproxy", "--property=ExecStart", "--value"],
-        )?;
-        if let Some(arr) = spec.get("bootstrap").and_then(Value::as_array) {
-            for bs in arr.iter().filter_map(Value::as_str) {
-                if !unit.stdout.contains(&format!("--bootstrap {bs} ")) {
-                    effective = false;
-                }
-            }
+            routing_issue = Some(err.to_string());
         }
     }
 
@@ -866,7 +868,7 @@ fn dns_observe_spec(ctx: &ModuleCtx<'_>, spec_json: &str) -> Result<String> {
         obj.insert("services".to_string(), Value::Object(services));
         obj.insert("effective".to_string(), Value::Bool(effective));
     }
-    Ok(spec.to_string())
+    Ok((spec.to_string(), routing_issue))
 }
 
 fn dns_prepare(
@@ -911,12 +913,13 @@ fn dns_prepare(
     );
     let desired = Value::Object(desired_map).to_string();
 
-    let mut observed = dns_observe_spec(ctx, &desired)?;
+    let (mut observed, mut routing_issue) = dns_observe_spec(ctx, &desired)?;
     if let Some(saved) = ctx.reconciler.load_baseline(DNS_KEY)? {
         if observed != desired {
-            if let Ok(old_observed) = dns_observe_spec(ctx, &saved.desired) {
+            if let Ok((old_observed, _)) = dns_observe_spec(ctx, &saved.desired) {
                 if old_observed == saved.observed {
                     observed = old_observed;
+                    routing_issue = None;
                 }
             }
         }
@@ -929,6 +932,15 @@ fn dns_prepare(
     let action =
         ctx.reconciler
             .decide(ModuleId::Dns, DNS_KEY, None, &desired, &observed, legacy)?;
+    if action == ReconcileAction::Drift {
+        if let Some(issue) = routing_issue {
+            ctx.emit_log(
+                Some(ModuleId::Dns),
+                LogLevel::Info,
+                format!("DNS runtime check: {issue}"),
+            );
+        }
+    }
     Ok((action, desired, observed))
 }
 
@@ -1002,7 +1014,7 @@ fn has_recovery_cleanup_artifacts(ctx: &ModuleCtx<'_>) -> Result<bool> {
 fn inspect_dns_remove(ctx: &mut ModuleCtx<'_>) -> Result<ReconcileAction> {
     let saved = ctx.reconciler.load_baseline(DNS_KEY)?;
     let observed = match saved {
-        Some(ref baseline) => dns_observe_spec(ctx, &baseline.desired)?,
+        Some(ref baseline) => dns_observe_spec(ctx, &baseline.desired)?.0,
         None => "present".to_string(),
     };
     let broken_without_dnsproxy = dns_service_absent_and_inactive(ctx) && has_routing_dropins(ctx);
@@ -1526,7 +1538,57 @@ fn verify_doh_resolves(runner: &dyn CommandRunner, addr: &str, port: u16) -> boo
     false
 }
 
-fn dns_verify_routing(ctx: &ModuleCtx<'_>, addr: &str, port: u16, upstream: &str) -> Result<()> {
+fn extract_execstart_bootstraps(exec_start: &str) -> Vec<String> {
+    let tokens: Vec<&str> = exec_start.split_whitespace().collect();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "--bootstrap" {
+            if let Some(val) = tokens.get(i + 1) {
+                let cleaned = val.trim_end_matches(';');
+                if !cleaned.is_empty() {
+                    found.push(cleaned.to_string());
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = tokens[i].strip_prefix("--bootstrap=") {
+            let cleaned = val.trim_end_matches(';');
+            if !cleaned.is_empty() {
+                found.push(cleaned.to_string());
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+fn dnsproxy_dropin_suffix(runner: &dyn CommandRunner) -> String {
+    let Ok(out) = runner.probe(
+        "systemctl",
+        &["show", "dnsproxy", "--property=DropInPaths", "--value"],
+    ) else {
+        return String::new();
+    };
+    if !out.success() {
+        return String::new();
+    }
+    let paths: Vec<&str> = out.stdout.split_whitespace().collect();
+    if paths.is_empty() {
+        String::new()
+    } else {
+        format!("; active drop-in(s): {}", paths.join(", "))
+    }
+}
+
+fn dns_verify_routing(
+    ctx: &ModuleCtx<'_>,
+    addr: &str,
+    port: u16,
+    upstream: &str,
+    bootstrap: &[String],
+) -> Result<()> {
     let target = dns_target(addr, port);
     let unit = ctx.runner.probe(
         "systemctl",
@@ -1543,10 +1605,34 @@ fn dns_verify_routing(ctx: &ModuleCtx<'_>, addr: &str, port: u16, upstream: &str
         || !unit.stdout.contains(&format!("--listen={addr} "))
         || !unit.stdout.contains(&format!("--port={port} "))
     {
-        return Err(ModuleError::VerificationFailed(
-            "Running dnsproxy service configuration differs from the requested upstream or listener"
-                .to_string(),
-        )
+        let dropins = dnsproxy_dropin_suffix(ctx.runner);
+        return Err(ModuleError::VerificationFailed(format!(
+            "Running dnsproxy service configuration differs from the requested upstream or listener{dropins}"
+        ))
+        .into());
+    }
+    let expected_bs: BTreeSet<&str> = bootstrap
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let observed_bs_vec = extract_execstart_bootstraps(&unit.stdout);
+    let observed_bs: BTreeSet<&str> = observed_bs_vec.iter().map(String::as_str).collect();
+    if expected_bs != observed_bs {
+        let dropins = dnsproxy_dropin_suffix(ctx.runner);
+        let expected_list = if expected_bs.is_empty() {
+            "none".to_string()
+        } else {
+            expected_bs.into_iter().collect::<Vec<_>>().join(", ")
+        };
+        let observed_list = if observed_bs.is_empty() {
+            "none".to_string()
+        } else {
+            observed_bs.into_iter().collect::<Vec<_>>().join(", ")
+        };
+        return Err(ModuleError::VerificationFailed(format!(
+            "Running dnsproxy service configuration differs from the requested bootstrap (expected {expected_list}; observed {observed_list}{dropins})"
+        ))
         .into());
     }
     if !is_service_active(ctx.runner, "systemd-resolved") {
@@ -1706,7 +1792,13 @@ fn verify_dns(ctx: &mut ModuleCtx<'_>) -> Result<bool> {
         ok = false;
     }
 
-    if let Err(err) = dns_verify_routing(ctx, &listen_address, listen_port, &upstream) {
+    if let Err(err) = dns_verify_routing(
+        ctx,
+        &listen_address,
+        listen_port,
+        &upstream,
+        &ctx.config.dns.bootstrap,
+    ) {
         ctx.emit_log(Some(ModuleId::Dns), LogLevel::Fail, err.to_string());
         ok = false;
     }

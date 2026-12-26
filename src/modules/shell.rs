@@ -87,19 +87,24 @@ impl Module for ShellModule {
         for account in &users {
             let state = inspect_shell_account(ctx, account, &rendered, default_shell, &shell_path)?;
             if default_shell == "fish" && is_executable(&shell_check_path) {
-                if state.action == ReconcileAction::Unchanged
-                    && !fish_aliases_match_for(ctx, account)?
-                {
-                    ctx.reconciler.report(
-                        ModuleId::Shell,
-                        &format!("{}.aliases", state.key),
-                        None,
-                        ResourceState::Drifted,
-                        "configured aliases",
-                        "different effective aliases",
-                        &format!("review startup files for {}", account.name),
-                        false,
-                    );
+                if state.action == ReconcileAction::Unchanged {
+                    if let Some(detail) = fish_aliases_mismatch_for(ctx, account)? {
+                        let reason = if detail.is_empty() {
+                            format!("review startup files for {}", account.name)
+                        } else {
+                            format!("{detail}; review startup files for {}", account.name)
+                        };
+                        ctx.reconciler.report(
+                            ModuleId::Shell,
+                            &format!("{}.aliases", state.key),
+                            None,
+                            ResourceState::Drifted,
+                            "configured aliases",
+                            "different effective aliases",
+                            &reason,
+                            false,
+                        );
+                    }
                 }
                 if ctx.config.shell.fisher && !fisher_present_for(ctx, account)? {
                     ctx.reconciler.report(
@@ -301,16 +306,21 @@ impl Module for ShellModule {
                 );
             }
 
-            if default_shell == "fish" && !fish_aliases_match_for(ctx, account)? {
-                ctx.emit_log(
-                    Some(ModuleId::Shell),
-                    LogLevel::Fail,
-                    format!(
-                        "{}: active aliases differ; review {}/.config/fish/config.fish",
-                        account.name, passwd.home
-                    ),
-                );
-                ok = false;
+            if default_shell == "fish" {
+                if let Some(detail) = fish_aliases_mismatch_for(ctx, account)? {
+                    if !detail.is_empty() {
+                        ctx.emit_log(Some(ModuleId::Shell), LogLevel::Fail, detail);
+                    }
+                    ctx.emit_log(
+                        Some(ModuleId::Shell),
+                        LogLevel::Fail,
+                        format!(
+                            "{}: active aliases differ; review {}/.config/fish/config.fish",
+                            account.name, passwd.home
+                        ),
+                    );
+                    ok = false;
+                }
             }
             if default_shell == "bash" && !bash_aliases_match_for(ctx, account, &home_dir)? {
                 ctx.emit_log(
@@ -730,17 +740,22 @@ pub fn apply_with_fisher_url(ctx: &mut ModuleCtx<'_>, fisher_url: &str) -> Resul
             remove_tide_for(ctx, account, &account.name)?;
         }
 
-        let aliases_match = if default_shell == "fish" {
-            fish_aliases_match_for(ctx, account)?
+        let alias_mismatch = if default_shell == "fish" {
+            fish_aliases_mismatch_for(ctx, account)?
+        } else if bash_aliases_match_for(ctx, account, &state.home_dir)? {
+            None
         } else {
-            bash_aliases_match_for(ctx, account, &state.home_dir)?
+            Some(String::new())
         };
-        if !aliases_match {
+        if let Some(detail) = alias_mismatch {
             let shell_label = if default_shell == "fish" {
                 "Fish"
             } else {
                 "Bash"
             };
+            if !detail.is_empty() {
+                ctx.emit_log(Some(ModuleId::Shell), LogLevel::Info, detail.clone());
+            }
             ctx.emit_log(
                 Some(ModuleId::Shell),
                 LogLevel::Info,
@@ -758,6 +773,11 @@ pub fn apply_with_fisher_url(ctx: &mut ModuleCtx<'_>, fisher_url: &str) -> Resul
                     account.name
                 ),
             );
+            let reason = if detail.is_empty() {
+                "external shell settings override managed aliases".to_string()
+            } else {
+                detail
+            };
             ctx.reconciler.report(
                 ModuleId::Shell,
                 &format!("{}.aliases", state.key),
@@ -765,7 +785,7 @@ pub fn apply_with_fisher_url(ctx: &mut ModuleCtx<'_>, fisher_url: &str) -> Resul
                 ResourceState::Drifted,
                 "configured aliases",
                 "startup override",
-                "external shell settings override managed aliases",
+                &reason,
                 false,
             );
         }
@@ -2559,24 +2579,35 @@ fn verify_shell_account_absent(
     Ok(ok)
 }
 
-fn fish_aliases_match_for(ctx: &ModuleCtx<'_>, account: &TargetAccount) -> Result<bool> {
+fn fish_aliases_mismatch_for(
+    ctx: &ModuleCtx<'_>,
+    account: &TargetAccount,
+) -> Result<Option<String>> {
     let mut check = String::new();
     for (key, raw_value) in &ctx.config.shell.aliases {
         let value = resolve_alias_value(raw_value, ctx.runner);
         let qk = fish_quote(key);
         let qv = fish_quote(&value);
+        let qkv = fish_quote(&format!("{key}={value}"));
         let msg = fish_quote(&format!(
             "{}: alias {key} does not match the configured command",
             account.name
         ));
+        // Fish stores the raw invocation (`alias name cmd` vs `alias name=cmd`) inside
+        // `--description`, so compare against both equivalent forms.
         check.push_str(&format!(
-            "set -l actual (functions {qk} | string match -rv \"^#\"); alias -- {qk} {qv}; set -l expected (functions {qk} | string match -rv \"^#\"); test \"$actual\" = \"$expected\"; or begin; printf '%s\\n' {msg} >&2; exit 1; end; "
+            "set -l actual (functions {qk} | string match -rv \"^#\"); alias -- {qk} {qv}; set -l expected_space (functions {qk} | string match -rv \"^#\"); alias -- {qkv}; set -l expected_eq (functions {qk} | string match -rv \"^#\"); test \"$actual\" = \"$expected_space\" -o \"$actual\" = \"$expected_eq\"; or begin; printf '%s\\n' {msg} >&2; exit 1; end; "
         ));
     }
     if check.is_empty() {
-        return Ok(true);
+        return Ok(None);
     }
-    Ok(run_fish_as(ctx, account, &check)?.success())
+    let out = run_fish_as(ctx, account, &check)?;
+    if out.success() {
+        Ok(None)
+    } else {
+        Ok(Some(out.stderr.trim().to_string()))
+    }
 }
 
 fn bash_aliases_match_for(
