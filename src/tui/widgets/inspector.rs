@@ -12,8 +12,8 @@ use crate::modules::shell::shell_required_packages;
 use crate::modules::{is_pkg_protected, protected_apt_packages};
 use crate::tui::hit_map::{HitTarget, KeyAction};
 use crate::tui::state::{
-    AppState, BannerTone, DriftEntry, FinishOutcome, FocusPane, ModuleVisualStatus, RunPhase,
-    TuiMode,
+    AppState, BannerTone, DriftEntry, DriftResolution, FinishOutcome, FocusPane,
+    ModuleVisualStatus, RunPhase, TuiMode,
 };
 use crate::tui::theme::Theme;
 use crate::tui::widgets::{
@@ -975,10 +975,14 @@ fn build_drift_lines(
         if idx > 0 {
             body_lines.push(Line::default());
         }
-        let ack_badge = if drift.acknowledged_session {
-            Span::styled(" ✔ KEPT (SESSION) ", theme.pill_style(theme.accent2))
-        } else {
-            Span::styled(" ▲ DRIFT ", theme.pill_style(theme.warn))
+        let ack_badge = match drift.resolution {
+            DriftResolution::AcceptedPersisted => {
+                Span::styled(" ✔ ACCEPTED (SAVED) ", theme.pill_style(theme.ok))
+            }
+            DriftResolution::KeptSession => {
+                Span::styled(" ✔ KEPT (SESSION) ", theme.pill_style(theme.accent2))
+            }
+            DriftResolution::Unresolved => Span::styled(" ▲ DRIFT ", theme.pill_style(theme.warn)),
         };
         push_wrapped(
             body_lines,
@@ -999,12 +1003,21 @@ fn build_drift_lines(
             ]),
             width,
         );
-        if drift.acknowledged_session {
+        if drift.resolution == DriftResolution::KeptSession {
             push_wrapped(
                 body_lines,
                 Line::from(Span::styled(
                     "  Acknowledged for this session only — baseline hashes on disk unchanged.",
                     theme.accent2_style(),
+                )),
+                width,
+            );
+        } else if drift.resolution == DriftResolution::AcceptedPersisted {
+            push_wrapped(
+                body_lines,
+                Line::from(Span::styled(
+                    "  Accepted and saved to baseline — future runs will keep this local state.",
+                    theme.ok_style(),
                 )),
                 width,
             );

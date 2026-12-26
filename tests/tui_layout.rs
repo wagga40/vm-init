@@ -24,12 +24,14 @@ use vm_init::modules::{NoteRecord, ToolTally};
 use vm_init::orchestrator::{ModuleRunRecord, RunMode, RunSummary};
 use vm_init::output::LogFileSink;
 use vm_init::reconcile::report::{ModuleStatus, StatusJson};
+use vm_init::reconcile::{DiffHunk, DiffLine, DriftDetails, DriftField, DriftFileDiff};
 use vm_init::runtime::{Cancellation, Redactor};
 use vm_init::tui::hit_map::{HitMap, HitTarget, KeyAction};
 use vm_init::tui::layout::{compute_layout, LayoutTier, UiAreas};
 use vm_init::tui::state::{
-    AppState, BannerTone, CollapseState, FinishOutcome, FocusPane, ModuleVisualStatus, RunPhase,
-    TuiMode, UserAction, DOUBLE_CLICK_WINDOW, FINISH_ANIM_DURATION, SETUP_PLAN_ANIM_DURATION,
+    AppState, BannerTone, CollapseState, DriftResolution, FinishOutcome, FocusPane,
+    ModuleVisualStatus, RunPhase, TuiMode, UserAction, DOUBLE_CLICK_WINDOW, FINISH_ANIM_DURATION,
+    SETUP_PLAN_ANIM_DURATION,
 };
 use vm_init::tui::theme::{Theme, ThemeId};
 use vm_init::tui::{
@@ -4539,4 +4541,429 @@ fn activity_log_narrow_title_does_not_register_occluded_follow_hit_box() {
         hm_wide.hit_test(fx, fy),
         Some(&HitTarget::ToggleActivityFollow)
     );
+}
+
+#[test]
+fn tui_drift_multi_resource_navigation_and_per_resource_keep_and_accept() {
+    let mut state = make_state(TuiMode::Apply);
+    state.prepare_for_run(RunPhase::Applying, None);
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Shell,
+        key: "key_a".to_string(),
+        resource: "alice shell".to_string(),
+        expected: "fish".to_string(),
+        observed: "bash".to_string(),
+        reason: "local change".to_string(),
+        acceptable: true,
+        details: DriftDetails::default(),
+    });
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Shell,
+        key: "key_b".to_string(),
+        resource: "bob shell".to_string(),
+        expected: "fish".to_string(),
+        observed: "zsh".to_string(),
+        reason: "local change".to_string(),
+        acceptable: true,
+        details: DriftDetails::default(),
+    });
+    state.apply_event(&AppEvent::Finished {
+        exit_code: 0,
+        summary: "Done".to_string(),
+    });
+
+    let shell_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::Shell)
+        .expect("shell");
+    state.selected_module_idx = shell_idx;
+    state.focus = FocusPane::Inspector;
+    assert!(state.is_showing_selected_drift());
+    assert_eq!(state.selected_drift_idx, 0);
+    assert_eq!(state.unacknowledged_drift_count(), 2);
+
+    // `]` advances selected_drift_idx from 0 to 1 and resets inspector_scroll.
+    state.inspector_scroll = 7;
+    assert_eq!(state.handle_key(key(KeyCode::Char(']'))), UserAction::None);
+    assert_eq!(state.selected_drift_idx, 1);
+    assert_eq!(state.inspector_scroll, 0);
+    assert_eq!(
+        state
+            .selected_drift_for_current_module()
+            .expect("selected drift")
+            .key,
+        "key_b"
+    );
+
+    // `[` wraps back to 0 (and pressing `[` again wraps to 1).
+    state.inspector_scroll = 5;
+    assert_eq!(state.handle_key(key(KeyCode::Char('['))), UserAction::None);
+    assert_eq!(state.selected_drift_idx, 0);
+    assert_eq!(state.inspector_scroll, 0);
+    assert_eq!(state.handle_key(key(KeyCode::Char('['))), UserAction::None);
+    assert_eq!(state.selected_drift_idx, 1);
+
+    // Clicking HitTarget::SelectDriftResource(1) selects index 1 and resets scroll.
+    state.selected_drift_idx = 0;
+    state.inspector_scroll = 4;
+    state
+        .hit_map
+        .borrow_mut()
+        .push(Rect::new(2, 2, 10, 1), HitTarget::SelectDriftResource(1));
+    assert_eq!(
+        state.handle_mouse_at(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            Instant::now(),
+        ),
+        UserAction::None
+    );
+    assert_eq!(state.selected_drift_idx, 1);
+    assert_eq!(state.inspector_scroll, 0);
+
+    // Pressing `a` returns AcceptDrift for key_b; `A` returns AcceptModuleDrifts(Shell).
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('a'))),
+        UserAction::AcceptDrift {
+            module: ModuleId::Shell,
+            key: "key_b".to_string(),
+        }
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('A'))),
+        UserAction::AcceptModuleDrifts(ModuleId::Shell)
+    );
+
+    // Pressing `k` marks ONLY the selected drift KeptSession and decrements count by 1.
+    assert_eq!(state.handle_key(key(KeyCode::Char('k'))), UserAction::None);
+    assert_eq!(state.unacknowledged_drift_count(), 1);
+    let shell_drifts = state.drifts_for_module(ModuleId::Shell);
+    assert_eq!(shell_drifts[0].key, "key_a");
+    assert_eq!(shell_drifts[0].resolution, DriftResolution::Unresolved);
+    assert_eq!(shell_drifts[1].key, "key_b");
+    assert_eq!(shell_drifts[1].resolution, DriftResolution::KeptSession);
+}
+
+#[test]
+fn tui_accept_drift_blocked_in_plan_and_setup_plan_preview_with_dirty_config() {
+    let emit_shell_drift = |state: &mut AppState| {
+        state.apply_event(&AppEvent::ReconcileDiff {
+            module: ModuleId::Shell,
+            key: "shell.account.a".to_string(),
+            resource: "alice shell".to_string(),
+            expected: "fish".to_string(),
+            observed: "bash".to_string(),
+            reason: "local change".to_string(),
+            acceptable: true,
+            details: DriftDetails::default(),
+        });
+    };
+    let shell_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::Shell)
+        .expect("shell");
+
+    // 1. TuiMode::Plan -> can_accept_drift() == false; `a` returns None with read-only + --accept-drift banner.
+    let mut plan = make_state(TuiMode::Plan);
+    plan.prepare_for_run(RunPhase::Planning, None);
+    emit_shell_drift(&mut plan);
+    plan.apply_event(&AppEvent::Finished {
+        exit_code: 0,
+        summary: "Plan done".to_string(),
+    });
+    plan.selected_module_idx = shell_idx;
+    assert!(plan.is_showing_selected_drift());
+    assert!(!plan.can_accept_drift());
+    assert_eq!(plan.handle_key(key(KeyCode::Char('a'))), UserAction::None);
+    let plan_banner = plan.banner.as_ref().expect("plan banner");
+    assert_eq!(plan_banner.tone, BannerTone::Warn);
+    assert!(
+        plan_banner.message.contains("read-only"),
+        "expected read-only in banner: {}",
+        plan_banner.message
+    );
+    assert!(
+        plan_banner.message.contains("--accept-drift"),
+        "expected --accept-drift in banner: {}",
+        plan_banner.message
+    );
+
+    // 2. TuiMode::Setup after `p` plan preview with dirty config -> can_accept_drift() == false; `a` and `A` blocked.
+    let mut setup = make_state(TuiMode::Setup);
+    setup.config_dirty = true;
+    setup.prepare_for_run(RunPhase::Planning, None);
+    emit_shell_drift(&mut setup);
+    setup.apply_event(&AppEvent::Finished {
+        exit_code: 0,
+        summary: "Plan preview done".to_string(),
+    });
+    assert_eq!(setup.phase, RunPhase::Setup);
+    assert!(setup.config_dirty);
+    setup.selected_module_idx = shell_idx;
+    setup.drift_view_active = true;
+    assert!(setup.is_showing_selected_drift());
+    assert!(!setup.can_accept_drift());
+    assert_eq!(setup.handle_key(key(KeyCode::Char('a'))), UserAction::None);
+    let setup_a_banner = setup.banner.as_ref().expect("setup banner after a");
+    assert_eq!(setup_a_banner.tone, BannerTone::Warn);
+    assert!(
+        setup_a_banner.message.contains("Plan preview is read-only"),
+        "unexpected banner: {}",
+        setup_a_banner.message
+    );
+    assert!(setup_a_banner.message.contains("--accept-drift"));
+
+    setup.banner = None;
+    assert_eq!(setup.handle_key(key(KeyCode::Char('A'))), UserAction::None);
+    let setup_big_a_banner = setup.banner.as_ref().expect("setup banner after A");
+    assert_eq!(setup_big_a_banner.tone, BannerTone::Warn);
+    assert!(
+        setup_big_a_banner
+            .message
+            .contains("Plan preview is read-only"),
+        "unexpected banner: {}",
+        setup_big_a_banner.message
+    );
+
+    // 3. TuiMode::Apply after pressing `p` (last_run_mode == Some(RunMode::Plan)) -> can_accept_drift() == false.
+    let mut apply_after_plan = make_state(TuiMode::Apply);
+    apply_after_plan.prepare_for_run(RunPhase::Applying, None);
+    apply_after_plan.apply_summary(&dummy_summary(RunMode::Apply, Vec::new(), 0));
+    assert!(apply_after_plan.can_accept_drift());
+
+    apply_after_plan.prepare_for_run(RunPhase::Planning, None);
+    emit_shell_drift(&mut apply_after_plan);
+    apply_after_plan.apply_event(&AppEvent::Finished {
+        exit_code: 0,
+        summary: "Plan preview done".to_string(),
+    });
+    apply_after_plan.apply_summary(&dummy_summary(RunMode::Plan, Vec::new(), 0));
+    assert_eq!(apply_after_plan.last_run_mode, Some(RunMode::Plan));
+    assert!(!apply_after_plan.can_accept_drift());
+    apply_after_plan.selected_module_idx = shell_idx;
+    assert_eq!(
+        apply_after_plan.handle_key(key(KeyCode::Char('a'))),
+        UserAction::None
+    );
+    assert!(apply_after_plan
+        .banner
+        .as_ref()
+        .is_some_and(|b| b.message.contains("read-only")));
+}
+
+#[test]
+fn tui_accept_drift_gated_by_root_in_status_and_blocked_for_removal_drift() {
+    let ufw_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::Ufw)
+        .expect("ufw");
+
+    // 1. TuiMode::Status with is_root == false -> cannot accept; `a` shows sudo banner.
+    let mut status_user = make_state(TuiMode::Status).with_is_root(false);
+    status_user.prepare_for_run(RunPhase::Verifying, None);
+    status_user.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Ufw,
+        key: "ufw".to_string(),
+        resource: "ufw".to_string(),
+        expected: "active".to_string(),
+        observed: "inactive".to_string(),
+        reason: "local change".to_string(),
+        acceptable: true,
+        details: DriftDetails::default(),
+    });
+    status_user.apply_event(&AppEvent::Finished {
+        exit_code: 1,
+        summary: "Drift".to_string(),
+    });
+    status_user.selected_module_idx = ufw_idx;
+    assert!(!status_user.can_accept_drift());
+    assert_eq!(
+        status_user.handle_key(key(KeyCode::Char('a'))),
+        UserAction::None
+    );
+    let sudo_banner = status_user.banner.as_ref().expect("sudo banner");
+    assert_eq!(sudo_banner.tone, BannerTone::Warn);
+    assert!(
+        sudo_banner.message.contains("sudo"),
+        "expected sudo guidance: {}",
+        sudo_banner.message
+    );
+    assert!(sudo_banner.message.contains("--accept-drift"));
+
+    // 2. TuiMode::Status with is_root == true -> can accept via `a`, but `r` stays disabled!
+    let mut status_root = make_state(TuiMode::Status).with_is_root(true);
+    status_root.prepare_for_run(RunPhase::Verifying, None);
+    status_root.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Ufw,
+        key: "ufw".to_string(),
+        resource: "ufw".to_string(),
+        expected: "active".to_string(),
+        observed: "inactive".to_string(),
+        reason: "local change".to_string(),
+        acceptable: true,
+        details: DriftDetails::default(),
+    });
+    status_root.apply_event(&AppEvent::Finished {
+        exit_code: 1,
+        summary: "Drift".to_string(),
+    });
+    status_root.selected_module_idx = ufw_idx;
+    assert!(status_root.can_accept_drift());
+    assert_eq!(
+        status_root.handle_key(key(KeyCode::Char('a'))),
+        UserAction::AcceptDrift {
+            module: ModuleId::Ufw,
+            key: "ufw".to_string(),
+        }
+    );
+    assert_eq!(
+        status_root.handle_key(key(KeyCode::Char('r'))),
+        UserAction::None
+    );
+    let restore_banner = status_root.banner.as_ref().expect("restore banner");
+    assert_eq!(restore_banner.tone, BannerTone::Warn);
+    assert!(restore_banner.message.contains("Read-only mode"));
+    assert!(restore_banner.message.contains("--restore-config"));
+
+    // 3. Removal drift (acceptable == false) in TuiMode::Apply -> cannot accept; `a` and `A` blocked.
+    let mut removal = make_state(TuiMode::Apply);
+    removal.prepare_for_run(RunPhase::Applying, None);
+    removal.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Ufw,
+        key: "ufw".to_string(),
+        resource: "ufw removal".to_string(),
+        expected: "absent".to_string(),
+        observed: "active".to_string(),
+        reason: "local change".to_string(),
+        acceptable: false,
+        details: DriftDetails::default(),
+    });
+    removal.apply_event(&AppEvent::Finished {
+        exit_code: 0,
+        summary: "Done".to_string(),
+    });
+    removal.selected_module_idx = ufw_idx;
+    assert!(removal.can_accept_drift());
+    let entry = removal
+        .selected_drift_for_current_module()
+        .expect("removal drift");
+    assert!(!removal.can_accept_entry(entry));
+    assert_eq!(
+        removal.handle_key(key(KeyCode::Char('a'))),
+        UserAction::None
+    );
+    let rm_banner = removal.banner.as_ref().expect("removal banner");
+    assert_eq!(rm_banner.tone, BannerTone::Info);
+    assert!(
+        rm_banner
+            .message
+            .contains("Removal drift cannot be accepted"),
+        "unexpected removal banner: {}",
+        rm_banner.message
+    );
+    removal.banner = None;
+    assert_eq!(
+        removal.handle_key(key(KeyCode::Char('A'))),
+        UserAction::None
+    );
+    assert!(removal
+        .banner
+        .as_ref()
+        .is_some_and(|b| b.message.contains("Removal drift cannot be accepted")));
+    assert!(!removal.has_unresolved_acceptable_drifts(ModuleId::Ufw));
+    assert!(!removal.mark_drift_accepted(ModuleId::Ufw, "ufw"));
+}
+
+#[test]
+fn tui_drift_deduplicates_by_module_and_key_and_sanitizes_details() {
+    let mut state = make_state(TuiMode::Apply);
+    state.prepare_for_run(RunPhase::Applying, None);
+
+    // Same module and same resource label, but distinct keys -> both entries kept.
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Shell,
+        key: "shell.account.1".to_string(),
+        resource: "90-vm-init.fish".to_string(),
+        expected: "a".to_string(),
+        observed: "b".to_string(),
+        reason: "local change".to_string(),
+        acceptable: true,
+        details: DriftDetails {
+            fields: vec![DriftField {
+                name: "\x1b[31mtoken\x1b[0m".to_string(),
+                expected: "Bearer super_secret_token_12345".to_string(),
+                observed: "\x1b[32msuper_secret_token_12345\x1b[0m".to_string(),
+            }],
+            files: vec![DriftFileDiff {
+                path: "/tmp/\x1b[33mfile\x1b[0m".to_string(),
+                expected_status: "text super_secret_token_12345".to_string(),
+                observed_status: "\x1b[31mmodified\x1b[0m".to_string(),
+                hunks: vec![DiffHunk {
+                    header: "@@ -1,1 +1,1 @@ \x1b[36mctx\x1b[0m".to_string(),
+                    lines: vec![
+                        DiffLine::Context("ok super_secret_token_12345".to_string()),
+                        DiffLine::Removed(
+                            "\x1b[31mold super_secret_token_12345\x1b[0m".to_string(),
+                        ),
+                        DiffLine::Added("\x1b[32mnew super_secret_token_12345\x1b[0m".to_string()),
+                    ],
+                }],
+                truncated: false,
+            }],
+            notes: vec!["note \x1b[1msecret=super_secret_token_12345\x1b[0m".to_string()],
+        },
+    });
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Shell,
+        key: "shell.account.2".to_string(),
+        resource: "90-vm-init.fish".to_string(),
+        expected: "c".to_string(),
+        observed: "d".to_string(),
+        reason: "local change".to_string(),
+        acceptable: true,
+        details: DriftDetails::default(),
+    });
+    assert_eq!(state.drifts.len(), 2);
+
+    // Re-emitting same (module, key) updates in place without duplicating.
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Shell,
+        key: "shell.account.2".to_string(),
+        resource: "90-vm-init.fish (updated)".to_string(),
+        expected: "c2".to_string(),
+        observed: "d2".to_string(),
+        reason: "local change".to_string(),
+        acceptable: true,
+        details: DriftDetails::default(),
+    });
+    assert_eq!(state.drifts.len(), 2);
+    assert_eq!(state.drifts[1].observed, "d2");
+    assert_eq!(state.drifts[1].resource, "90-vm-init.fish (updated)");
+
+    let d = &state.drifts[0].details;
+    let rendered = format!("{d:?}");
+    assert!(
+        !rendered.contains("\x1b["),
+        "ANSI escapes leaked into DriftDetails: {rendered}"
+    );
+    assert!(
+        !rendered.contains("super_secret_token_12345"),
+        "secret token leaked into DriftDetails: {rendered}"
+    );
+    assert!(rendered.contains("[redacted]"));
+
+    assert!(state.has_unresolved_acceptable_drifts(ModuleId::Shell));
+    assert!(state.mark_drift_accepted(ModuleId::Shell, "shell.account.1"));
+    assert_eq!(
+        state.drifts[0].resolution,
+        DriftResolution::AcceptedPersisted
+    );
+    assert!(state.has_unresolved_acceptable_drifts(ModuleId::Shell));
+    assert!(state.mark_drift_accepted(ModuleId::Shell, "shell.account.2"));
+    assert!(!state.has_unresolved_acceptable_drifts(ModuleId::Shell));
+    assert_eq!(state.unacknowledged_drift_count(), 0);
 }

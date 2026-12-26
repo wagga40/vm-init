@@ -16,6 +16,7 @@ use crate::modules::{protected_apt_packages, registry, NoteRecord, ToolTally};
 use crate::orchestrator::{RunMode, RunSummary};
 use crate::output::strip_ansi;
 use crate::reconcile::report::ModuleStatus;
+use crate::reconcile::{DiffHunk, DiffLine, DriftDetails, DriftField, DriftFileDiff};
 use crate::runtime::Redactor;
 use crate::tui::hit_map::{HitMap, HitTarget, KeyAction};
 
@@ -153,15 +154,25 @@ impl FinishAnimation {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriftResolution {
+    Unresolved,
+    KeptSession,
+    AcceptedPersisted,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriftEntry {
     pub module: ModuleId,
+    pub key: String,
     pub resource: String,
     pub expected: String,
     pub observed: String,
     pub reason: String,
     pub baseline_status: String,
-    pub acknowledged_session: bool,
+    pub acceptable: bool,
+    pub details: DriftDetails,
+    pub resolution: DriftResolution,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +242,8 @@ pub enum UserAction {
     None,
     RunPlan,
     SaveAndApply,
+    AcceptDrift { module: ModuleId, key: String },
+    AcceptModuleDrifts(ModuleId),
     RestoreModule(ModuleId),
     RepairFailed,
     OpenEditor,
@@ -255,7 +268,10 @@ pub struct AppState {
     pub skip: Vec<ModuleId>,
     pub modules: Vec<ModuleEntry>,
     pub selected_module_idx: usize,
+    pub selected_drift_idx: usize,
     pub selected_option_idx: usize,
+    pub is_root: bool,
+    pub last_run_mode: Option<RunMode>,
     pub follow_active_module: bool,
     pub focus: FocusPane,
     pub inspector_collapse: CollapseState,
@@ -394,7 +410,10 @@ impl AppState {
             skip,
             modules,
             selected_module_idx: 0,
+            selected_drift_idx: 0,
             selected_option_idx: 0,
+            is_root: false,
+            last_run_mode: None,
             follow_active_module: true,
             focus: FocusPane::Modules,
             inspector_collapse: CollapseState::AutoExpanded,
@@ -460,6 +479,12 @@ impl AppState {
     /// Configure whether terminal mouse capture starts enabled.
     pub fn with_mouse_enabled(mut self, enabled: bool) -> Self {
         self.mouse_enabled = enabled;
+        self
+    }
+
+    /// Record whether the current process has root privileges for status-mode acceptance.
+    pub fn with_is_root(mut self, is_root: bool) -> Self {
+        self.is_root = is_root;
         self
     }
 
@@ -736,12 +761,57 @@ impl AppState {
     pub fn unacknowledged_drift_count(&self) -> usize {
         self.drifts
             .iter()
-            .filter(|d| !d.acknowledged_session)
+            .filter(|d| d.resolution == DriftResolution::Unresolved)
             .count()
     }
 
     pub fn drifts_for_module(&self, module: ModuleId) -> Vec<&DriftEntry> {
         self.drifts.iter().filter(|d| d.module == module).collect()
+    }
+
+    pub fn can_accept_drift(&self) -> bool {
+        !self.is_running()
+            && self.phase != RunPhase::Setup
+            && self.mode != TuiMode::Plan
+            && self.last_run_mode != Some(RunMode::Plan)
+            && (matches!(self.mode, TuiMode::Apply | TuiMode::RepairFailed)
+                || (self.mode == TuiMode::Status && self.is_root))
+    }
+
+    pub fn can_accept_entry(&self, entry: &DriftEntry) -> bool {
+        self.can_accept_drift()
+            && entry.acceptable
+            && entry.resolution != DriftResolution::AcceptedPersisted
+    }
+
+    pub fn selected_drift_for_current_module(&self) -> Option<&DriftEntry> {
+        let drifts = self.drifts_for_module(self.selected_module_id());
+        if drifts.is_empty() {
+            return None;
+        }
+        let idx = self.selected_drift_idx.min(drifts.len() - 1);
+        Some(drifts[idx])
+    }
+
+    pub fn mark_drift_accepted(&mut self, module: ModuleId, key: &str) -> bool {
+        let mut updated = false;
+        for drift in &mut self.drifts {
+            if drift.module == module
+                && drift.key == key
+                && drift.acceptable
+                && drift.resolution != DriftResolution::AcceptedPersisted
+            {
+                drift.resolution = DriftResolution::AcceptedPersisted;
+                updated = true;
+            }
+        }
+        updated
+    }
+
+    pub fn has_unresolved_acceptable_drifts(&self, module: ModuleId) -> bool {
+        self.drifts.iter().any(|d| {
+            d.module == module && d.acceptable && d.resolution != DriftResolution::AcceptedPersisted
+        })
     }
 
     pub fn is_showing_selected_drift(&self) -> bool {
@@ -1066,6 +1136,14 @@ impl AppState {
     }
 
     pub fn format_restore_hint(&self, module: ModuleId) -> String {
+        self.format_module_action_hint(module, "--restore-config")
+    }
+
+    pub fn format_accept_hint(&self, module: ModuleId) -> String {
+        self.format_module_action_hint(module, "--accept-drift")
+    }
+
+    fn format_module_action_hint(&self, module: ModuleId, flag: &str) -> String {
         let mut parts = vec![
             "sudo".to_string(),
             self.executable.clone(),
@@ -1077,7 +1155,7 @@ impl AppState {
         }
         parts.push("--only".to_string());
         parts.push(module.as_str().to_string());
-        parts.push("--restore-config".to_string());
+        parts.push(flag.to_string());
         parts.push("--no-upgrade".to_string());
         if !self.selected_users.is_empty() {
             parts.push("--user".to_string());
@@ -1109,6 +1187,13 @@ impl AppState {
 
     pub fn prepare_for_run(&mut self, phase: RunPhase, only_override: Option<&[ModuleId]>) {
         self.phase = phase;
+        match phase {
+            RunPhase::Planning => self.last_run_mode = Some(RunMode::Plan),
+            RunPhase::Verifying => self.last_run_mode = Some(RunMode::Status),
+            RunPhase::Applying => self.last_run_mode = Some(RunMode::Apply),
+            _ => {}
+        }
+        self.selected_drift_idx = 0;
         self.run_elapsed = Duration::ZERO;
         self.active_module = None;
         self.active_only_override = only_override.map(|targets| targets.to_vec());
@@ -1233,6 +1318,47 @@ impl AppState {
     fn clean_text(&self, raw: &str) -> String {
         let stripped = strip_ansi(raw);
         self.redactor.redact_line(&stripped)
+    }
+
+    fn clean_drift_details(&self, details: &DriftDetails) -> DriftDetails {
+        DriftDetails {
+            fields: details
+                .fields
+                .iter()
+                .map(|field| DriftField {
+                    name: self.clean_text(&field.name),
+                    expected: self.clean_text(&field.expected),
+                    observed: self.clean_text(&field.observed),
+                })
+                .collect(),
+            files: details
+                .files
+                .iter()
+                .map(|file| DriftFileDiff {
+                    path: self.clean_text(&file.path),
+                    expected_status: self.clean_text(&file.expected_status),
+                    observed_status: self.clean_text(&file.observed_status),
+                    hunks: file
+                        .hunks
+                        .iter()
+                        .map(|hunk| DiffHunk {
+                            header: self.clean_text(&hunk.header),
+                            lines: hunk
+                                .lines
+                                .iter()
+                                .map(|line| match line {
+                                    DiffLine::Context(s) => DiffLine::Context(self.clean_text(s)),
+                                    DiffLine::Removed(s) => DiffLine::Removed(self.clean_text(s)),
+                                    DiffLine::Added(s) => DiffLine::Added(self.clean_text(s)),
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                    truncated: file.truncated,
+                })
+                .collect(),
+            notes: details.notes.iter().map(|n| self.clean_text(n)).collect(),
+        }
     }
 
     pub fn filtered_activity_indices(&self) -> Vec<usize> {
@@ -1464,36 +1590,45 @@ impl AppState {
             }
             AppEvent::ReconcileDiff {
                 module,
+                key,
                 resource,
                 expected,
                 observed,
                 reason,
-                ..
+                acceptable,
+                details,
             } => {
                 let clean_resource = self.clean_text(resource);
                 let clean_expected = self.clean_text(expected);
                 let clean_observed = self.clean_text(observed);
                 let clean_reason = self.clean_text(reason);
+                let clean_details = self.clean_drift_details(details);
                 let baseline_status = classify_baseline_status(&clean_reason);
                 if let Some(existing) = self
                     .drifts
                     .iter_mut()
-                    .find(|d| d.module == *module && d.resource == clean_resource)
+                    .find(|d| d.module == *module && d.key == *key)
                 {
+                    existing.resource = clean_resource.clone();
                     existing.expected = clean_expected;
                     existing.observed = clean_observed;
                     existing.reason = clean_reason.clone();
                     existing.baseline_status = baseline_status;
-                    existing.acknowledged_session = false;
+                    existing.acceptable = *acceptable;
+                    existing.details = clean_details;
+                    existing.resolution = DriftResolution::Unresolved;
                 } else {
                     self.drifts.push(DriftEntry {
                         module: *module,
+                        key: key.clone(),
                         resource: clean_resource.clone(),
                         expected: clean_expected,
                         observed: clean_observed,
                         reason: clean_reason.clone(),
                         baseline_status,
-                        acknowledged_session: false,
+                        acceptable: *acceptable,
+                        details: clean_details,
+                        resolution: DriftResolution::Unresolved,
                     });
                 }
                 if let Some(entry) = self.modules.iter_mut().find(|m| m.id == *module) {
@@ -1558,6 +1693,7 @@ impl AppState {
 
     pub fn apply_summary(&mut self, summary: &RunSummary) {
         let was_stopping = self.phase == RunPhase::Stopping;
+        self.last_run_mode = Some(summary.mode);
         let targets = self.active_only_override.take();
         let base_tally = self.partial_run_base_tally.take();
         self.run_elapsed = Duration::from_millis(summary.elapsed_ms);
@@ -1872,6 +2008,22 @@ impl AppState {
             KeyCode::Char('d') => {
                 self.focus_drift_diff();
             }
+            KeyCode::Char('[') => {
+                self.step_drift_selection(false);
+            }
+            KeyCode::Char(']') => {
+                self.step_drift_selection(true);
+            }
+            KeyCode::Char('a') => {
+                if self.is_showing_selected_drift() {
+                    return self.action_accept_drift();
+                }
+            }
+            KeyCode::Char('A') => {
+                if self.is_showing_selected_drift() {
+                    return self.action_accept_module_drifts();
+                }
+            }
             KeyCode::Char('p') => return self.action_run_plan(),
             KeyCode::Enter => return self.action_save_and_apply(),
             KeyCode::Char('r') => return self.action_restore_module(),
@@ -2031,6 +2183,10 @@ impl AppState {
                         self.toggle_quick_option_setup_only(opt_idx);
                         UserAction::None
                     }
+                    HitTarget::SelectDriftResource(index) => {
+                        self.select_drift_resource(index);
+                        UserAction::None
+                    }
                     HitTarget::ShowSummary => {
                         self.drift_view_active = false;
                         self.drift_view_dismissed = true;
@@ -2116,6 +2272,7 @@ impl AppState {
         }
         if self.selected_module_idx != index {
             self.selected_module_idx = index;
+            self.selected_drift_idx = 0;
             self.selected_option_idx = 0;
             self.inspector_scroll = 0;
             self.drift_view_dismissed = false;
@@ -2217,6 +2374,105 @@ impl AppState {
         UserAction::None
     }
 
+    fn step_drift_selection(&mut self, forward: bool) {
+        if !self.is_showing_selected_drift() {
+            return;
+        }
+        let count = self.drifts_for_module(self.selected_module_id()).len();
+        if count == 0 {
+            return;
+        }
+        let current = self.selected_drift_idx.min(count - 1);
+        self.selected_drift_idx = if forward {
+            (current + 1) % count
+        } else {
+            (current + count - 1) % count
+        };
+        self.inspector_scroll = 0;
+    }
+
+    fn select_drift_resource(&mut self, index: usize) {
+        let count = self.drifts_for_module(self.selected_module_id()).len();
+        if index < count {
+            self.selected_drift_idx = index;
+            self.inspector_scroll = 0;
+        }
+    }
+
+    fn action_accept_drift(&mut self) -> UserAction {
+        if self.is_running() {
+            return UserAction::None;
+        }
+        let Some(entry) = self
+            .selected_drift_for_current_module()
+            .map(|e| (e.module, e.key.clone(), e.acceptable, e.resolution))
+        else {
+            return UserAction::None;
+        };
+        let (module, key, acceptable, resolution) = entry;
+        if !acceptable {
+            self.set_banner(
+                BannerTone::Info,
+                "Removal drift cannot be accepted — re-enable the module to keep it, or press r / pass --restore-config to remove it",
+            );
+            return UserAction::None;
+        }
+        if resolution == DriftResolution::AcceptedPersisted {
+            return UserAction::None;
+        }
+        if self.can_accept_drift() {
+            return UserAction::AcceptDrift { module, key };
+        }
+        self.set_accept_blocked_banner(module);
+        UserAction::None
+    }
+
+    fn action_accept_module_drifts(&mut self) -> UserAction {
+        if self.is_running() {
+            return UserAction::None;
+        }
+        let module = self.selected_module_id();
+        let drifts = self.drifts_for_module(module);
+        if drifts.is_empty() {
+            return UserAction::None;
+        }
+        let has_acceptable_pending = drifts
+            .iter()
+            .any(|d| d.acceptable && d.resolution != DriftResolution::AcceptedPersisted);
+        let has_unacceptable = drifts.iter().any(|d| !d.acceptable);
+        if !has_acceptable_pending {
+            if has_unacceptable {
+                self.set_banner(
+                    BannerTone::Info,
+                    "Removal drift cannot be accepted — re-enable the module to keep it, or press r / pass --restore-config to remove it",
+                );
+            }
+            return UserAction::None;
+        }
+        if self.can_accept_drift() {
+            return UserAction::AcceptModuleDrifts(module);
+        }
+        self.set_accept_blocked_banner(module);
+        UserAction::None
+    }
+
+    fn set_accept_blocked_banner(&mut self, module: ModuleId) {
+        let hint = self.format_accept_hint(module);
+        if self.mode == TuiMode::Status && !self.is_root {
+            self.set_banner(
+                BannerTone::Warn,
+                format!(
+                    "Root privileges required to accept drift — re-run with sudo, or run: {hint}"
+                ),
+            );
+        } else {
+            self.set_banner(
+                BannerTone::Warn,
+                format!("Plan preview is read-only — apply first or run: {hint}"),
+            );
+        }
+    }
+
     fn action_restore_module(&mut self) -> UserAction {
         if self.is_running() {
             return UserAction::None;
@@ -2286,6 +2542,16 @@ impl AppState {
                 self.acknowledge_selected_drift_session_only();
                 UserAction::None
             }
+            KeyAction::AcceptDrift => self.action_accept_drift(),
+            KeyAction::AcceptModuleDrifts => self.action_accept_module_drifts(),
+            KeyAction::PrevDrift => {
+                self.step_drift_selection(false);
+                UserAction::None
+            }
+            KeyAction::NextDrift => {
+                self.step_drift_selection(true);
+                UserAction::None
+            }
             KeyAction::RestoreModule => self.action_restore_module(),
             KeyAction::RepairFailed => self.action_repair_failed(),
             KeyAction::Quit => self.action_quit(),
@@ -2331,6 +2597,7 @@ impl AppState {
                     self.selected_module_idx = self.modules.len().saturating_sub(1);
                 }
                 self.selected_option_idx = 0;
+                self.selected_drift_idx = 0;
                 self.inspector_scroll = 0;
                 self.drift_view_dismissed = false;
             }
@@ -2351,6 +2618,7 @@ impl AppState {
                     self.selected_module_idx = (self.selected_module_idx + 1) % self.modules.len();
                 }
                 self.selected_option_idx = 0;
+                self.selected_drift_idx = 0;
                 self.inspector_scroll = 0;
                 self.drift_view_dismissed = false;
             }
@@ -2420,16 +2688,34 @@ impl AppState {
         let target_mod = if self
             .drifts
             .iter()
-            .any(|d| d.module == current_mod && !d.acknowledged_session)
+            .any(|d| d.module == current_mod && d.resolution == DriftResolution::Unresolved)
         {
             current_mod
-        } else if let Some(first_unacked) = self.drifts.iter().find(|d| !d.acknowledged_session) {
+        } else if let Some(first_unacked) = self
+            .drifts
+            .iter()
+            .find(|d| d.resolution == DriftResolution::Unresolved)
+        {
             first_unacked.module
         } else {
             self.drifts[0].module
         };
+        let first_unresolved_idx = self
+            .drifts
+            .iter()
+            .filter(|d| d.module == target_mod)
+            .position(|d| d.resolution == DriftResolution::Unresolved)
+            .unwrap_or(0);
         if let Some(idx) = self.modules.iter().position(|m| m.id == target_mod) {
-            self.selected_module_idx = idx;
+            if self.selected_module_idx != idx {
+                self.selected_module_idx = idx;
+                self.selected_drift_idx = first_unresolved_idx;
+            } else if self
+                .selected_drift_for_current_module()
+                .is_some_and(|d| d.resolution != DriftResolution::Unresolved)
+            {
+                self.selected_drift_idx = first_unresolved_idx;
+            }
         }
         if !self.inspector_collapse.is_expanded() {
             self.inspector_collapse = CollapseState::PinnedExpanded;
@@ -2442,22 +2728,35 @@ impl AppState {
 
     fn acknowledge_selected_drift_session_only(&mut self) -> bool {
         let mid = self.selected_module_id();
-        let mut acknowledged_any = false;
+        let target_key = self
+            .selected_drift_for_current_module()
+            .filter(|d| d.resolution == DriftResolution::Unresolved)
+            .map(|d| d.key.clone());
+        let Some(target_key) = target_key else {
+            return false;
+        };
+        let mut acknowledged_resource = None;
         for drift in &mut self.drifts {
-            if drift.module == mid && !drift.acknowledged_session {
-                drift.acknowledged_session = true;
-                acknowledged_any = true;
+            if drift.module == mid
+                && drift.key == target_key
+                && drift.resolution == DriftResolution::Unresolved
+            {
+                drift.resolution = DriftResolution::KeptSession;
+                acknowledged_resource = Some(drift.resource.clone());
+                break;
             }
         }
-        if acknowledged_any {
+        if let Some(resource) = acknowledged_resource {
             self.set_banner(
                 BannerTone::Info,
                 format!(
-                    "Kept local drift on {mid} for this session only (baselines on disk unchanged)."
+                    "Kept local drift on {resource} for this session only (baselines on disk unchanged)."
                 ),
             );
+            true
+        } else {
+            false
         }
-        acknowledged_any
     }
 }
 

@@ -11,6 +11,10 @@ pub enum KeyAction {
     OpenEditor,
     FocusDrift,
     KeepDrift,
+    AcceptDrift,
+    AcceptModuleDrifts,
+    PrevDrift,
+    NextDrift,
     RestoreModule,
     RepairFailed,
     Quit,
@@ -39,6 +43,7 @@ pub enum HitTarget {
     ToggleAccount(String),
     ToggleSelectedModule,
     ToggleQuickOption(usize),
+    SelectDriftResource(usize),
     ShowSummary,
     TriggerKey(KeyAction),
 }

@@ -957,6 +957,7 @@ fn dispatch_user_action(
 ) -> Result<Option<i32>, TuiError> {
     match action {
         UserAction::None => {}
+        UserAction::AcceptDrift { .. } | UserAction::AcceptModuleDrifts(_) => {}
         UserAction::SetMouseCapture(enabled) => {
             guard.set_mouse_capture(enabled)?;
         }
