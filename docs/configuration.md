@@ -2,90 +2,108 @@
 
 ## Precedence and schema
 
-Configuration loads from the first available source:
+vm-init reads one configuration, in this order.
 
-1. `--config <path>`
-2. `/opt/vm-init/config/vm-init.yml`
-3. `./vm-init.yml`
-4. Embedded defaults (seeds first-run setup; legacy `/etc/vm-init/vm-init.yml` and
-   `<prefix>/vm-init.yml` remain readable until migrated)
+```text
+1  --config <path>              explicit choice
+2  <prefix>/config/vm-init.yml  saved by setup
+3  /etc/vm-init/vm-init.yml     legacy layout
+4  <prefix>/vm-init.yml         legacy managed install
+5  ./vm-init.yml                current directory
+6  Built-in defaults            guided setup on first apply
+```
 
-Export the full commented defaults with `vm-init write-default-config` (`-w`), which
-writes `./vm-init.yml` without overwriting an existing file. See [vm-init.yml](../vm-init.yml)
-for every supported key.
+The default `<prefix>` is `/opt/vm-init`. To edit an existing file
+in place, run `sudo vm-init setup --config ./team.yml`. A missing explicit
+file or unreadable selection stops the run.
+
+## Start with YAML
+
+Run `vm-init write-default-config` to export the [defaults](../vm-init.yml)
+to `./vm-init.yml` without overwriting an existing file.
+
+**Omitted modules are disabled.** Replacing an existing file with a shorter
+example can schedule [removals](operations.md#declarative-clean-removal).
+Use `--only` to limit a run without changing your file.
+
+For a new machine, save this example as `team.yml` to select Git, jq and Fish.
 
 ```yaml
-ui:
-  theme: midnight   # midnight | catppuccin | nord | ansi
-
-users: [root, alice, bob]
+users: []
 apt:
   enabled: true
   packages:
-    extra: [jq, git, curl]
+    extra: [git, jq]
 shell:
   enabled: true
-  default_shell: fish   # fish | bash
-  fisher: false
-  tide: false
-  zoxide: true
+  default_shell: fish
   aliases:
-    ll: ls -ahlF --group-directories-first
-docker:
-  enabled: true
+    ll: ls -ahlF
 ```
 
-- **Theme precedence:** `--theme <name>` > `VM_INIT_THEME` > `ui.theme` > `midnight`.
-  `NO_COLOR` and `VM_INIT_NO_COLOR=1` force monochrome unless `VM_INIT_FORCE_COLOR=1`.
-- **Accounts:** `--user root,alice` (or repeated `-U`) overrides `users: [...]`;
-  `--all-users` selects root and every human account with a login shell (mutually
-  exclusive with `--user`). Otherwise vm-init targets the invoking sudo user or
-  current account. Accounts must already exist; Docker group membership excludes root.
-- **Opt-in modules and declarative removal:** omitted or unmanaged modules with
-  `enabled: false` are untouched. Once `vm-init` manages a module, sub-option
-  (`github_tools.gh`, `github_tools.act`, `github_releases.custom.*`, `shell.fisher`,
-  `shell.tide`, `shell.direnv`, `shell.zoxide`), or list item (`apt.packages`,
-  `python.tools`, `github_releases.generic`, `users`), flipping it to `false` or
-  removing it schedules clean removal of only what `vm-init` recorded in
-  `<state_dir>/inventory.json`. Unknown root YAML keys are preserved across saves.
-  - Default removal uses `apt-get remove` and preserves service data such as
-    `/var/lib/docker`. Pass `--purge` (or set `VM_INIT_PURGE=1`) on `apply`, `setup`,
-    `plan`, or `repair failed` to run `apt-get purge --auto-remove` and delete managed
-    service data directories (`/var/lib/docker`, `/var/lib/containerd`, `/etc/docker`,
-    `/opt/pipx`, `/etc/default/grub.vm-init.bak`).
-  - Cross-module dependencies and essential OS packages are protected; reverse-dependency
-    cascades are blocked with a warning.
-  - **Legacy v2.0.x hosts:** when `inventory.json` is absent, existing state and
-    baselines bootstrap lazily in memory; pre-inventory `apt` packages are marked
-    `legacy_untracked` and are never auto-uninstalled.
+Check the selection and preview changes.
+
+```bash
+vm-init list-modules --config ./team.yml
+sudo vm-init plan --config ./team.yml
+```
+
+Unknown top-level keys produce a warning and survive setup saves.
+
+## Accounts
+
+```text
+--user or --all-users → YAML users → sudo user → current user
+```
+
+Use `--user alice,bob` or repeated `-U` for existing accounts. Alternatively,
+`--all-users` selects root and eligible login accounts. Docker excludes root
+from group membership.
+
+Changing `users: [alice, bob]` to `users: [alice]` removes Bob's managed shell
+settings and Docker membership on apply. Bob's account stays. `users: []`
+or a command-line account selection skips this cleanup.
 
 ## Modules
 
-| Module | Default | Manages |
+Defaults below apply to the bundled configuration.
+
+| Module | Default | What it manages |
 | --- | --- | --- |
-| `apt` | on | APT packages and dependencies |
-| `shell` | on | Fish or Bash, aliases, zoxide/direnv, Fisher/Tide |
-| `docker` | off | Engine, Buildx, Compose, group membership |
-| `python` | off | Shared pipx tools |
-| `github_tools` | off | GitHub CLI (`gh`) and `act` |
-| `github_releases` | off | Configured GitHub release binaries |
-| `yazi` | off | Yazi and its APT repository |
-| `ufw` | off | Firewall defaults and vm-init-owned rules |
-| `fail2ban` | off | Fail2ban and the `sshd` jail |
-| `dns` | off | Encrypted DNS (`dnsproxy`) and resolver routing |
-| `kernel` | off | `mitigations=off` GRUB boot parameter |
+| `apt` | On | Packages across all `apt.packages` groups |
+| `shell` | On | Fish or Bash, aliases, zoxide, direnv, Fisher and Tide |
+| `docker` | Off | Engine, Buildx, Compose and group membership |
+| `python` | Off | Shared pipx tools |
+| `github_tools` | Off | GitHub CLI (`gh`) and `act` |
+| `github_releases` | Off | Tools from release archives and custom installers |
+| `yazi` | Off | Yazi and its APT repository |
+| `ufw` | Off | Firewall defaults and tagged rules |
+| `fail2ban` | Off | Fail2ban and the `sshd` jail |
+| `dns` | Off | Encrypted DNS via `dnsproxy` and resolver settings |
+| `kernel` | Off | Optional `mitigations=off` in GRUB, effective after reboot |
 
-`--features` accepts `shell`, `docker`, `python`, and `tools` (`github_tools` /
-`github_releases`). Reopening with `setup` or `--features` preserves unrelated settings;
-YAML and the TUI expose all 11 modules.
+### Select features or limit a run
 
-Shell files live per account — Fish at `~/.config/fish/conf.d/90-vm-init.fish` and
-Bash at `~/.config/vm-init/bash.sh` (sourced from `.bashrc`) — leaving other startup
-files intact. Ubuntu's `batcat` is aliased automatically when `bat` is absent.
+Setup accepts `shell`, `docker`, `python` and `tools`.
+**`tools` selects only `github_releases`.**
+Configure `github_tools` separately in YAML or the terminal interface.
+
+| Option | Effect |
+| --- | --- |
+| `--features shell,docker` | Enables `shell` and `docker`, disables `python` and `tools` |
+| `--only shell,docker` | Limits this run, including removals, to those modules |
+| `--skip ufw,dns` | Leaves both modules untouched this run |
+
+### Shell files
+
+Fish reads `~/.config/fish/conf.d/90-vm-init.fish`. Bash sources
+`~/.config/vm-init/bash.sh` from `.bashrc`. Fisher requires Fish, and Tide
+requires Fisher. Aliases using `bat` fall back to Ubuntu's `batcat`.
 
 ## GitHub release binaries
 
-`github_releases.generic` installs declarative tarball or binary releases from GitHub:
+This **YAML fragment** shows one archive. Add the entry to your existing
+`generic` list, replace the sample names and enable the module.
 
 ```yaml
 github_releases:
@@ -94,55 +112,38 @@ github_releases:
     - repo: owner/tool
       asset_pattern: "tool_{version}_linux_{arch}.tar.gz"
       binary: tool
-      arch_map: {amd64: amd64, arm64: arm64}
+      arch_map: {amd64: x86_64, arm64: aarch64}
 ```
 
-Available checksum sidecars must match before installation; upstreams without checksums
-emit a warning. Set `GH_TOKEN` or `GITHUB_TOKEN` for private repositories. Pass
-`--no-upgrade` to skip updates for already-installed tools while still installing
-missing ones.
+The gzip-compressed tar archive must contain a file named `tool`.
+`{version}` drops the tag's leading `v`. Both `{arch}` and `{arch_suffix}`
+use the mapped architecture. For Forgejo, set `forge_url` on the entry.
+A missing `.sha256` file triggers a warning. A mismatch stops installation.
 
 ## Repeat runs and drift
 
-vm-init performs three-way reconciliation across YAML, live state, and the last
-verified baseline. Unchanged settings are skipped, safe changes apply automatically,
-and external edits are preserved and reported as drift with readable field comparisons
-and unified file diffs (in the TUI Inspector, plain CLI output, logs, and optional
-`key`/`details` fields in `status --json`):
+vm-init compares your YAML and the machine's current settings with the last
+verified state (the **baseline**). It preserves unexpected local edits and
+reports them as **drift**. Inspect the differences with `sudo vm-init status`.
 
-```bash
-sudo vm-init plan --only shell,ufw --restore-config --no-upgrade
-sudo vm-init --only shell,ufw --restore-config --no-upgrade
-sudo vm-init --only shell,ufw --accept-drift --no-upgrade
-sudo vm-init status --only shell,ufw
+```text
+Local edit to a managed setting
+├─ Keep for this session   k
+├─ Keep across runs        --accept-drift
+└─ Restore from YAML       --restore-config
 ```
 
-- **Restoring drift:** `--restore-config` scopes restoration to the selected modules
-  and accounts without touching unrelated settings; `--force` also permits restoration
-  and reinstalls software.
-- **Accepting drift persistently:** pass `--accept-drift` (or set
-  `VM_INIT_ACCEPT_DRIFT=1`, valid on `apply`, `setup`, `plan` preview, and
-  `repair failed`; mutually exclusive with `--restore-config` and `--force`, and
-  persisted as `last.accept_drift` for `repair failed`) or press `a` / `A` in the TUI
-  Inspector (available in mutable runs and root `status` TUI sessions; `plan` and
-  `setup` `p` previews remain strictly read-only). Accepting drift sets
-  `accepted_drift: true` on `<state_dir>/baselines/<key>.json`:
-  - Subsequent `apply`, `plan`, and `status` runs stay quiet (`ok` / `in_sync`) while
-    both the host state and the YAML setting remain unchanged.
-  - Further local host edits or future changes to the YAML setting automatically
-    re-trigger drift.
-  - `--restore-config` or `--force` overrides accepted drift, restores YAML state, and
-    clears `accepted_drift`.
-- **Enabled-module scope and removals:** drift protection applies during removal as
-  well — externally modified managed configs or firewall rules are preserved and
-  reported with full diffs unless `--restore-config` or `--force` is passed. Removal
-  drift on disabled modules or dropped accounts cannot be accepted;
-  re-enable the module/account to keep it or pass `--restore-config` to remove it.
-  `plan` and `status` CLI runs never advance baselines or write `inventory.json` (except
-  explicit interactive `a`/`A` acceptance in a root `status` TUI, which acquires
-  `run.lock` while updating the baseline and re-verifies the module).
+To preview either command, replace `apply` with `plan`.
 
-When `config.users` is non-empty and accounts are targeted from YAML (without explicit
-CLI `--user` / `--all-users`), removing a user from `users:` removes its managed Docker
-group membership and shell configuration on the next `apply`. When `users: []` (the
-default), dynamic `SUDO_USER` targeting never drops previously configured accounts.
+| Goal | Example for the shell module |
+| --- | --- |
+| Restore from YAML | `sudo vm-init apply --only shell --restore-config --no-upgrade` |
+| Accept local edits | `sudo vm-init apply --only shell --accept-drift --no-upgrade` |
+
+Acceptance updates the baseline and leaves YAML unchanged. A new difference
+on either side brings drift back. `--restore-config` and `--force` override
+acceptance. Neither combines with `--accept-drift`. `--force` also reinstalls software.
+
+**Removal drift cannot be accepted.** Re-enable the module or restore the
+account to keep its settings. To remove them, preview `--restore-config`
+on the affected module first. See [interactive drift controls](operations.md#inspect-local-changes).

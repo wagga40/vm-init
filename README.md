@@ -2,84 +2,66 @@
 
 [![CI](https://github.com/wagga40/vm-init/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/wagga40/vm-init/actions/workflows/ci.yml)
 
-Provision Ubuntu development machines with an integrated terminal UI or repeatable YAML.
-Ships as a single static Rust binary (`amd64` / `arm64`) with zero runtime prerequisites
-— defaults install core CLI packages and Fish, while Docker, Python, networking,
-security, and extra tools are opt-in.
+Set up an Ubuntu development machine in your terminal. Choose what to install,
+preview the changes, and reuse the saved YAML configuration on future runs.
 
-![vm-init terminal UI showing interactive setup, live progress, SSH firewall safety countdown, drift diff, and collapsible panes](docs/assets/tui-demo.gif)
+The default setup installs command-line tools and makes Fish your login shell.
+Docker, Python apps, the firewall and encrypted DNS are optional.
+
+![vm-init 2.0.0 showing module selection, progress, SSH confirmation and a local shell edit](docs/assets/tui-demo.gif)
 
 ## Install
 
+On Ubuntu (`amd64` or `arm64`), open a terminal with `sudo` access.
+You'll need Bash, `curl` and either `sha256sum` or `shasum`.
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/wagga40/vm-init/main/scripts/install.sh | sudo bash
-sudo vm-init
+sudo vm-init setup
 ```
 
-First run opens the interactive TUI and saves `/opt/vm-init/config/vm-init.yml` for
-subsequent runs. For air-gapped or source-only installs without `curl`:
+The installer verifies the static binary's checksum. For local files or
+source builds, see [offline installation](docs/operations.md#offline-and-source-upgrades).
 
-```bash
-sudo bash scripts/install.sh --from-file ./vm-init-linux-amd64
-sudo bash scripts/install.sh --from-repo .
+## Choose and preview
+
+```text
+Choose modules  →  Preview  →  Save and apply  →  Verify
+    Space             p            Enter           status
 ```
 
-See [Operations](docs/operations.md#installation-and-updates) for manual static binary
-downloads, v1.x in-place upgrades, and offline/vendored builds.
+1. Check the selected accounts. Press `u` to change them. Use the arrow keys
+   to select a module and `Space` to switch it on or off.
+2. Press `p` to preview. [Check removals](docs/operations.md#declarative-clean-removal)
+   before continuing. Change your choices or press `q` to quit.
+3. Press `Enter` to save and apply. **The v2.2.0 release starts immediately**,
+   even when the preview lists removals.
+4. When the run finishes, press `q` and run `sudo vm-init status` to verify.
+   Your new shell takes effect at the next login.
 
-## Commands
+**Using SSH?** If the firewall countdown appears, keep your session open.
+[Confirm from a new SSH session](docs/operations.md#firewall-over-ssh) before
+the timer expires or vm-init rolls back the firewall changes.
 
-| Command | Purpose | Aliases |
-| --- | --- | --- |
-| `sudo vm-init` | Configure on first run; apply saved settings afterward | `run`, `apply`, `--apply`, `-a` |
-| `sudo vm-init plan` | Preview changes without modifying the machine | `--plan`, `-p`, `--dry-run` |
-| `sudo vm-init status` | Verify settings and report configuration drift | `--status`, `-s`, `--verify` |
-| `sudo vm-init setup` | Reopen guided TUI configuration | `--setup`, `-S` |
-| `vm-init update --check` | Check for a newer release | `-u --check` |
-| `sudo vm-init update` | Upgrade from GitHub (verified SHA-256 + rollback) | `--update`, `-u` |
-| `sudo vm-init update --from-file <path>` | Upgrade offline from a local binary | `-u --from-file <path>` |
-| `sudo vm-init update --from-repo <dir>` | Build and upgrade from a local git checkout | `-u --from-repo <dir>` |
-| `sudo vm-init update --rollback` | Restore the previous binary offline | `-u --rollback` |
-| `sudo vm-init repair failed` | Retry failed or interrupted modules | `-r failed` |
-| `sudo vm-init repair dns` | Restore DNS offline | `-r dns` |
+## Everyday commands
 
-Flags work before or after the command word; run `vm-init help` for the full reference.
+Setup saves `/opt/vm-init/config/vm-init.yml` by default. **`sudo vm-init`
+applies an existing configuration without prompting.** It checks the saved
+file before `./vm-init.yml`. If it finds no configuration, it opens setup
+in an interactive terminal.
 
-```bash
-sudo vm-init --yes --user root,alice --features shell,docker   # unattended first run
-sudo vm-init plan --config ./team.yml --only shell,docker      # targeted dry run
-sudo vm-init apply --purge                                     # remove disabled items and managed data dirs
-sudo vm-init --only shell,ufw --restore-config --no-upgrade    # restore drifted configs
-sudo vm-init --only shell,ufw --accept-drift --no-upgrade      # accept local drift persistently
-sudo vm-init status --json                                     # machine-readable status
-```
+| Command | Purpose |
+| --- | --- |
+| `sudo vm-init setup` | Change accounts or modules |
+| `sudo vm-init plan` | Preview changes and removals |
+| `sudo vm-init apply` | Apply the selected configuration |
+| `sudo vm-init status` | Check for failures or local edits |
+| `sudo vm-init repair failed` | Retry unfinished work |
 
-External edits are preserved and reported as drift rather than silently overwritten.
-Disabling a previously managed module (`enabled: true` -> `false`), sub-option, package,
-or account cleanly removes only resources recorded in `<state_dir>/inventory.json`
-(pass `--purge` or `VM_INIT_PURGE=1` to also purge packages and managed data directories).
-CLI `--user` overrides YAML `users: [...]` (otherwise the invoking sudo user is used;
-`--all-users` selects root and all eligible human accounts).
+Run `vm-init help` for more commands.
 
-## Terminal UI
+## Guides
 
-Interactive TTYs render a responsive three-pane layout (auto-adapting across wide,
-medium, and compact terminals) with full keyboard and mouse navigation:
-
-- **Header:** mode, OS/accounts, outcome-tinted completion badge (`✔ DONE`, `▲ DONE · N DRIFT`, `✘ FAILED`), and elapsed timer.
-- **Inspector (left, top — `i` to fold):** selected module options, `REMOVE`/`PURGE` previews, live progress, SSH firewall countdown, drift diff with readable field and file diffs (`a`/`A` accept persistently in mutable runs and root `status` TUI, `[`/`]` cycle drifted resources, `r` restore, `k` keep for session, `Esc` summary), and a pinned Finish Banner with a one-shot completion sweep when a run ends.
-- **Live Activity / Run Log (left, bottom — `l` to fold):** auto-collapsed while idle, auto-expands on run, retitles to `Run Log (finished)` on completion, with follow (`f`) and live filter (`/`).
-- **Modules Rail (right — `m` overlay on compact terminals):** live status and progress for all 11 modules.
-- **Mouse & exit recap:** click panes, headers, module rows (double-click/right-click to toggle in setup), inline options, and footer buttons, or hover-scroll with the mouse wheel. Press `M` (or pass `--no-mouse` / `VM_INIT_NO_MOUSE=1`) to pause mouse capture for terminal text selection. After quitting a finished run, a concise exit recap is printed to your shell.
-
-Themes default to Midnight Cobalt (`--theme midnight|catppuccin|nord|ansi`, `VM_INIT_THEME`,
-or `ui.theme`) and degrade automatically to ANSI-16 and `NO_COLOR`. Non-TTY streams and
-`--progress plain|off` emit clean line-oriented logs without redraws.
-
-## Documentation
-
-- [Configuration](docs/configuration.md) — YAML schema, accounts, all 11 modules, and drift reconciliation
-- [Operations](docs/operations.md) — installation, offline/source upgrades, TUI keybinds, automation, env vars, and firewall/DNS recovery
-- [Development](docs/development.md) — building, testing, architecture, and release workflows
-
-Requires Ubuntu. System changes require root.
+- [Configuration](docs/configuration.md) covers YAML, all 11 modules and how to keep or restore local edits.
+- [Operations](docs/operations.md) covers updates, shortcuts, automation and recovery.
+- [Development](docs/development.md) covers offline tests, builds and architecture.
