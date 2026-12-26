@@ -5387,3 +5387,306 @@ fn tui_accept_drift_persists_inspected_snapshot_so_toctou_edit_redrifts() {
         "external edit O2 after accepting O1 must immediately re-drift"
     );
 }
+
+#[test]
+fn tui_restore_blocked_in_setup_and_after_plan_preview() {
+    let theme = Theme::midnight_cobalt();
+    let t0 = Instant::now();
+    let emit_shell_drift = |state: &mut AppState| {
+        state.apply_event(&AppEvent::ReconcileDiff {
+            module: ModuleId::Shell,
+            key: "shell.alice".to_string(),
+            resource: "alice shell".to_string(),
+            expected: "fish".to_string(),
+            observed: "bash".to_string(),
+            reason: "local change".to_string(),
+            acceptable: true,
+            details: DriftDetails::default(),
+        });
+    };
+    let shell_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::Shell)
+        .expect("shell");
+
+    // 1. Setup before any plan run (if a drift entry is present) blocks restore.
+    let mut setup_fresh = make_state(TuiMode::Setup);
+    emit_shell_drift(&mut setup_fresh);
+    setup_fresh.selected_module_idx = shell_idx;
+    setup_fresh.drift_view_active = true;
+    assert_eq!(setup_fresh.phase, RunPhase::Setup);
+    assert!(!setup_fresh.can_restore_module());
+    assert_eq!(
+        setup_fresh.handle_key(key(KeyCode::Char('r'))),
+        UserAction::None
+    );
+    let fresh_banner = setup_fresh.banner.as_ref().expect("setup fresh banner");
+    assert_eq!(fresh_banner.tone, BannerTone::Warn);
+    assert!(
+        fresh_banner.message.contains("Plan preview is read-only"),
+        "unexpected banner: {}",
+        fresh_banner.message
+    );
+    assert!(fresh_banner.message.contains("--restore-config"));
+    let _ = render_with_buffer(&setup_fresh, &theme, 130, 36);
+    assert!(
+        setup_fresh
+            .hit_map
+            .borrow()
+            .rects_for(|t| *t == HitTarget::TriggerKey(KeyAction::RestoreModule))
+            .is_empty(),
+        "Setup must not expose clickable Restore chips or footer pills"
+    );
+
+    // 2. Setup after `p` plan preview with unsaved config blocks `r`, click, chip, and footer pill.
+    let mut setup = make_state(TuiMode::Setup);
+    setup.config_dirty = true;
+    setup.prepare_for_run(RunPhase::Planning, None);
+    emit_shell_drift(&mut setup);
+    setup.apply_event(&AppEvent::Finished {
+        exit_code: 0,
+        summary: "Plan preview done".to_string(),
+    });
+    setup.apply_summary(&dummy_summary(RunMode::Plan, Vec::new(), 0));
+    assert_eq!(setup.phase, RunPhase::Setup);
+    assert_eq!(setup.last_run_mode, Some(RunMode::Plan));
+    assert!(setup.config_dirty);
+    setup.selected_module_idx = shell_idx;
+    setup.drift_view_active = true;
+    assert!(setup.is_showing_selected_drift());
+    assert!(!setup.can_restore_module());
+
+    assert_eq!(setup.handle_key(key(KeyCode::Char('r'))), UserAction::None);
+    let setup_banner = setup.banner.as_ref().expect("setup restore banner");
+    assert_eq!(setup_banner.tone, BannerTone::Warn);
+    assert!(
+        setup_banner.message.contains("Plan preview is read-only"),
+        "unexpected banner: {}",
+        setup_banner.message
+    );
+    assert!(setup_banner.message.contains("--restore-config"));
+
+    setup.banner = None;
+    let rendered_setup = render_to_string(&setup, &theme, 130, 36);
+    assert!(!rendered_setup.contains("r Restore config"));
+    assert!(!rendered_setup.contains("r Restore"));
+    let _ = render_with_buffer(&setup, &theme, 130, 36);
+    assert!(
+        setup
+            .hit_map
+            .borrow()
+            .rects_for(|t| *t == HitTarget::TriggerKey(KeyAction::RestoreModule))
+            .is_empty(),
+        "Setup after plan preview must hide Restore chip and footer pill"
+    );
+
+    setup.hit_map.borrow_mut().push(
+        Rect::new(0, 0, 1, 1),
+        HitTarget::TriggerKey(KeyAction::RestoreModule),
+    );
+    assert_eq!(
+        setup.handle_mouse_at(left_click(0, 0), t0),
+        UserAction::None
+    );
+    assert!(setup
+        .banner
+        .as_ref()
+        .is_some_and(|b| b.tone == BannerTone::Warn
+            && b.message.contains("Plan preview is read-only")
+            && b.message.contains("--restore-config")));
+
+    // 3. Apply allows restore after Apply run, then blocks it after `p` plan preview.
+    let mut apply_state = make_state(TuiMode::Apply);
+    apply_state.prepare_for_run(RunPhase::Applying, None);
+    emit_shell_drift(&mut apply_state);
+    apply_state.apply_event(&AppEvent::Finished {
+        exit_code: 0,
+        summary: "Apply done".to_string(),
+    });
+    apply_state.apply_summary(&dummy_summary(RunMode::Apply, Vec::new(), 0));
+    apply_state.selected_module_idx = shell_idx;
+    assert!(apply_state.can_restore_module());
+    let rendered_apply = render_to_string(&apply_state, &theme, 130, 36);
+    assert!(rendered_apply.contains("r Restore config"));
+    assert_eq!(
+        apply_state.handle_key(key(KeyCode::Char('r'))),
+        UserAction::RestoreModule(ModuleId::Shell)
+    );
+
+    apply_state.prepare_for_run(RunPhase::Planning, None);
+    emit_shell_drift(&mut apply_state);
+    apply_state.apply_event(&AppEvent::Finished {
+        exit_code: 0,
+        summary: "Plan preview done".to_string(),
+    });
+    apply_state.apply_summary(&dummy_summary(RunMode::Plan, Vec::new(), 0));
+    assert_eq!(apply_state.last_run_mode, Some(RunMode::Plan));
+    assert!(!apply_state.can_restore_module());
+
+    let rendered_apply_plan = render_to_string(&apply_state, &theme, 130, 36);
+    assert!(!rendered_apply_plan.contains("r Restore config"));
+    assert!(!rendered_apply_plan.contains("r Restore"));
+    let _ = render_with_buffer(&apply_state, &theme, 130, 36);
+    assert!(
+        apply_state
+            .hit_map
+            .borrow()
+            .rects_for(|t| *t == HitTarget::TriggerKey(KeyAction::RestoreModule))
+            .is_empty(),
+        "Apply after plan preview must hide Restore chip and footer pill"
+    );
+
+    assert_eq!(
+        apply_state.handle_key(key(KeyCode::Char('r'))),
+        UserAction::None
+    );
+    let plan_banner = apply_state.banner.as_ref().expect("apply plan banner");
+    assert_eq!(plan_banner.tone, BannerTone::Warn);
+    assert!(
+        plan_banner.message.contains("Plan preview is read-only"),
+        "unexpected banner: {}",
+        plan_banner.message
+    );
+    assert!(plan_banner.message.contains("--restore-config"));
+
+    apply_state.banner = None;
+    apply_state.hit_map.borrow_mut().push(
+        Rect::new(0, 0, 1, 1),
+        HitTarget::TriggerKey(KeyAction::RestoreModule),
+    );
+    assert_eq!(
+        apply_state.handle_mouse_at(left_click(0, 0), t0),
+        UserAction::None
+    );
+    assert!(apply_state
+        .banner
+        .as_ref()
+        .is_some_and(|b| b.tone == BannerTone::Warn
+            && b.message.contains("Plan preview is read-only")
+            && b.message.contains("--restore-config")));
+
+    // 4. RepairFailed after an Apply run keeps restore enabled.
+    let mut repair = make_state(TuiMode::RepairFailed);
+    repair.prepare_for_run(RunPhase::Applying, None);
+    emit_shell_drift(&mut repair);
+    repair.apply_event(&AppEvent::Finished {
+        exit_code: 0,
+        summary: "Repair done".to_string(),
+    });
+    repair.apply_summary(&dummy_summary(RunMode::Apply, Vec::new(), 0));
+    repair.selected_module_idx = shell_idx;
+    assert!(repair.can_restore_module());
+}
+
+#[test]
+fn tui_accept_drift_persists_raw_snapshot_without_redaction_or_ansi_stripping() {
+    let tmp = TempDir::new().expect("tempdir");
+    let layout = sample_layout(&tmp);
+    let theme = Theme::midnight_cobalt();
+    let mut log_sink: Option<LogFileSink> = None;
+
+    let raw_expected =
+        "\x1b[31mIPV6=yes\x1b[0m\n# hook https://cfg.example/?token=expsecret\n".to_string();
+    let raw_observed = concat!(
+        "\x1b[32mStatus: active\x1b[0m\n",
+        "# hook https://u:p@ex.io/?token=obssecret\n",
+        "# env super_secret_token_12345\n",
+    )
+    .to_string();
+
+    let mut state = make_state(TuiMode::Apply);
+    state.prepare_for_run(RunPhase::Applying, None);
+    state.apply_event(&AppEvent::ReconcileDiff {
+        module: ModuleId::Ufw,
+        key: "ufw.rules".to_string(),
+        resource: "ufw status".to_string(),
+        expected: raw_expected.clone(),
+        observed: raw_observed.clone(),
+        reason: "local change".to_string(),
+        acceptable: true,
+        details: DriftDetails::default(),
+    });
+    state.apply_event(&AppEvent::Finished {
+        exit_code: 0,
+        summary: "Apply done".to_string(),
+    });
+    state.apply_summary(&dummy_summary(RunMode::Apply, Vec::new(), 0));
+    state.tick(Duration::from_millis(1600));
+    state.selected_module_idx = ModuleId::ALL
+        .iter()
+        .position(|&m| m == ModuleId::Ufw)
+        .expect("ufw index");
+    state.activity_collapse = CollapseState::PinnedCollapsed;
+
+    let entry = state
+        .selected_drift_for_current_module()
+        .expect("ufw drift entry");
+    assert_eq!(entry.raw_expected, raw_expected);
+    assert_eq!(entry.raw_observed, raw_observed);
+    assert!(!entry.expected.contains('\x1b'));
+    assert!(!entry.expected.contains("expsecret"));
+    assert!(entry.expected.contains("[redacted]"));
+    assert!(!entry.observed.contains('\x1b'));
+    assert!(!entry.observed.contains("obssecret"));
+    assert!(!entry.observed.contains("u:p@"));
+    assert!(!entry.observed.contains("super_secret_token_12345"));
+    assert!(entry.observed.contains("[redacted]"));
+
+    let rendered = render_to_string(&state, &theme, 130, 36);
+    assert!(
+        rendered.contains("[redacted]"),
+        "expected redacted diff lines in rendered TUI:\n{rendered}"
+    );
+    let compact = rendered.replace('\n', "");
+    for secret in [
+        "\x1b[31m",
+        "\x1b[32m",
+        "expsecret",
+        "obssecret",
+        "u:p@",
+        "super_secret_token_12345",
+    ] {
+        assert!(
+            !compact.contains(secret),
+            "rendered TUI leaked raw value {secret:?}"
+        );
+    }
+
+    let res = execute_accept_drift_action(
+        &mut state,
+        &layout,
+        "run-raw-snapshot",
+        true,
+        &mut log_sink,
+        ModuleId::Ufw,
+        Some("ufw.rules"),
+    );
+    assert_eq!(res, Some(RunMode::Apply));
+
+    let saved: Baseline = serde_json::from_str(
+        &fs::read_to_string(layout.state_dir.join("baselines").join("ufw.rules.json"))
+            .expect("read baseline"),
+    )
+    .expect("parse baseline");
+    assert!(saved.accepted_drift);
+    assert_eq!(saved.desired, raw_expected);
+    assert_eq!(saved.observed, raw_observed);
+
+    let mut reconciler = Reconciler::new(layout.state_dir.clone(), ReconcileOptions::default());
+    let action = reconciler
+        .decide_with_details(
+            ModuleId::Ufw,
+            "ufw.rules",
+            Some("ufw status"),
+            &raw_expected,
+            &raw_observed,
+            false,
+            DriftDetails::default(),
+        )
+        .expect("reconcile decide");
+    assert_eq!(
+        action,
+        ReconcileAction::AcceptedDrift,
+        "persisting raw snapshot must match immediately without re-drifting"
+    );
+}

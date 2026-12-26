@@ -390,7 +390,7 @@ fn push_drift_footer_pills(pills: &mut Vec<FooterPill>, state: &AppState, theme:
             theme,
         ));
     }
-    if !state.mode.is_readonly() && state.phase != RunPhase::Setup {
+    if state.can_restore_module() {
         pills.push(FooterPill::standard(
             "r",
             "Restore",

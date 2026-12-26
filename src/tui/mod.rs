@@ -976,8 +976,8 @@ pub fn execute_accept_drift_action(
             (
                 d.key.clone(),
                 d.resource.clone(),
-                d.expected.clone(),
-                d.observed.clone(),
+                d.raw_expected.clone(),
+                d.raw_observed.clone(),
             )
         })
         .collect();

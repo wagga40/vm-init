@@ -168,6 +168,9 @@ pub struct DriftEntry {
     pub resource: String,
     pub expected: String,
     pub observed: String,
+    /// Unsanitized snapshot values for baseline persistence only; never render.
+    pub raw_expected: String,
+    pub raw_observed: String,
     pub reason: String,
     pub baseline_status: String,
     pub acceptable: bool,
@@ -782,6 +785,13 @@ impl AppState {
         self.can_accept_drift()
             && entry.acceptable
             && entry.resolution != DriftResolution::AcceptedPersisted
+    }
+
+    pub fn can_restore_module(&self) -> bool {
+        !self.is_running()
+            && !self.mode.is_readonly()
+            && self.phase != RunPhase::Setup
+            && self.last_run_mode != Some(RunMode::Plan)
     }
 
     pub fn selected_drift_for_current_module(&self) -> Option<&DriftEntry> {
@@ -1612,6 +1622,8 @@ impl AppState {
                     existing.resource = clean_resource.clone();
                     existing.expected = clean_expected;
                     existing.observed = clean_observed;
+                    existing.raw_expected = expected.clone();
+                    existing.raw_observed = observed.clone();
                     existing.reason = clean_reason.clone();
                     existing.baseline_status = baseline_status;
                     existing.acceptable = *acceptable;
@@ -1624,6 +1636,8 @@ impl AppState {
                         resource: clean_resource.clone(),
                         expected: clean_expected,
                         observed: clean_observed,
+                        raw_expected: expected.clone(),
+                        raw_observed: observed.clone(),
                         reason: clean_reason.clone(),
                         baseline_status,
                         acceptable: *acceptable,
@@ -2478,12 +2492,19 @@ impl AppState {
             return UserAction::None;
         }
         let mid = self.selected_module_id();
-        if self.mode.is_readonly() {
+        if !self.can_restore_module() {
             let hint = self.format_restore_hint(mid);
-            self.set_banner(
-                BannerTone::Warn,
-                format!("Read-only mode — restore config with: {hint}"),
-            );
+            if self.mode.is_readonly() {
+                self.set_banner(
+                    BannerTone::Warn,
+                    format!("Read-only mode — restore config with: {hint}"),
+                );
+            } else {
+                self.set_banner(
+                    BannerTone::Warn,
+                    format!("Plan preview is read-only — apply first or run: {hint}"),
+                );
+            }
             return UserAction::None;
         }
         if !self.drifts_for_module(mid).is_empty() {

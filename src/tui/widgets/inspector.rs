@@ -1267,31 +1267,25 @@ fn build_drift_lines(
             hit: Some(HitTarget::TriggerKey(KeyAction::AcceptModuleDrifts)),
         });
     }
-    if !state.mode.is_readonly() {
+    let can_restore = state.can_restore_module();
+    if can_restore {
         action_chips.push(ChipSpec {
             label: "[ r Restore config ]".to_string(),
             style: theme.pill_style(theme.warn),
             gap_after: 1,
             hit: Some(HitTarget::TriggerKey(KeyAction::RestoreModule)),
         });
-        action_chips.push(ChipSpec {
-            label: "[ k Keep for session ]".to_string(),
-            style: theme.key_pill_style(),
-            gap_after: 0,
-            hit: Some(HitTarget::TriggerKey(KeyAction::KeepDrift)),
-        });
-    } else {
-        action_chips.push(ChipSpec {
-            label: if can_accept_mode {
-                "[ k Keep for session ]".to_string()
-            } else {
-                "[ k Keep for session (read-only) ]".to_string()
-            },
-            style: theme.key_pill_style(),
-            gap_after: 0,
-            hit: Some(HitTarget::TriggerKey(KeyAction::KeepDrift)),
-        });
     }
+    action_chips.push(ChipSpec {
+        label: if can_restore || can_accept_mode {
+            "[ k Keep for session ]".to_string()
+        } else {
+            "[ k Keep for session (read-only) ]".to_string()
+        },
+        style: theme.key_pill_style(),
+        gap_after: 0,
+        hit: Some(HitTarget::TriggerKey(KeyAction::KeepDrift)),
+    });
 
     if let Ok(start_y) = u16::try_from(body_lines.len()) {
         let (action_lines, action_hits) = layout_chip_lines(None, action_chips, width, start_y, 0);
