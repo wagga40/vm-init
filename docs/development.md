@@ -31,7 +31,7 @@ vm-init compiles into a single static musl binary for `x86_64-unknown-linux-musl
 - `src/cli.rs` — clap parser, action aliases, theme/update/purge/mouse flags, help rendering.
 - `src/config/` — YAML validation, account resolution, `$EDITOR` handoff.
 - `src/layout.rs` — canonical paths, `.vm-init-managed` (`key=value` + v1 parser), migration.
-- `src/state.rs`, `src/inventory.rs`, `src/reconcile/` — run checkpoints, owned-resource inventory for clean removal, baselines, drift detection, `status --json`.
+- `src/state.rs`, `src/inventory.rs`, `src/reconcile/` — run checkpoints (`last.accept_drift`), owned-resource inventory for clean removal, baselines with persistent drift acceptance (`accepted_drift`), `src/reconcile/diff.rs` (LCS unified file diffs and structured field comparisons), drift detection, `status --json`.
 - `src/runtime/` — supervised process groups, timeouts, signals, file locks, secret redaction.
 - `src/forge/` — release client, redirect discovery, SHA-256 verification, rate-limit handling.
 - `src/update.rs` — online, `--from-file`, and `--from-repo` self-update, atomic swap, `.bin-previous` rollback, v1 retirement.

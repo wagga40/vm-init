@@ -133,8 +133,11 @@ Live Activity auto-collapses while idle and expands automatically when a run sta
 | `u` | Cycle target accounts (setup) |
 | `Left`/`Right`, `o`, `1`–`5` | Select or toggle quick module options (setup / plan) |
 | `d` | Open drift diff in Inspector |
-| `k` | Acknowledge selected drift for this session (when viewing drift) |
-| `r` | Restore drifted module to YAML (mutable modes) |
+| `[` / `]` | Cycle drifted resources in selected module (when viewing drift) |
+| `a` | Accept selected drift persistently (mutable runs and root `status` TUI) |
+| `A` | Accept all acceptable drifts in module (mutable runs and root `status` TUI) |
+| `k` | Keep selected drift for this session only (when viewing drift) |
+| `r` | Restore drifted module to YAML (mutable modes; disabled in `status` and `plan`) |
 | `R` | Retry failed modules (mutable modes) |
 | `p` | Run dry-run plan |
 | `Enter` | Save configuration and apply (setup) |
@@ -145,6 +148,11 @@ Live Activity auto-collapses while idle and expands automatically when a run sta
 Select a theme with `--theme midnight|catppuccin|nord|ansi`, `VM_INIT_THEME`, or
 `ui.theme`. Truecolor terminals default to Midnight Cobalt and degrade cleanly to
 ANSI-16 or `NO_COLOR`.
+
+In a root `status` TUI, `a` and `A` take `run.lock`, persist `accepted_drift: true` on
+the inspected baseline, and auto-re-verify the module without modifying host configs
+(`r` remains disabled; `plan` and `setup` `p` previews stay strictly read-only). Removal
+drift on disabled modules or dropped accounts cannot be accepted.
 
 When a run finishes, the TUI plays a brief one-shot completion sweep, settles into a
 persistent Finish Banner pinned at the top of the Inspector (with outcome-colored
@@ -179,9 +187,10 @@ sudo vm-init repair failed
   log files strip ANSI sequences and redact tokens.
 - `status --json` writes schema v1 to stdout (`configuration_state`: `in_sync`,
   `pending`, `drifted`, `unknown`, `not_checked`) and diagnostics to stderr.
-  Pending removals for disabled managed modules emit `status: "pending_removal"`
-  (`desired_state: "absent"`) and exit `1` on `status` (`plan` exits `0`); completed
-  removals emit `status: "removed"`.
+  Drifted entries may include additive optional `key` and `details` fields (field
+  comparisons, unified file diffs, and notes). Pending removals for disabled managed
+  modules emit `status: "pending_removal"` (`desired_state: "absent"`) and exit `1` on
+  `status` (`plan` exits `0`); completed removals emit `status: "removed"`.
 - If `<state_dir>/inventory.json` is unreadable (for example, running `status`
   without `sudo`) or corrupt, `apply` and `plan` fail with an error rather than
   guessing ownership, while `status --json` emits valid schema v1 JSON with
@@ -260,6 +269,7 @@ sudo vm-init status                  # exits 1 if pending removals remain
 | `VM_INIT_CURL_CONNECT_TIMEOUT` / `VM_INIT_CURL_MAX_TIME` | `15`s / `300`s |
 | `VM_INIT_RETRIES` / `VM_INIT_RETRY_DELAY` | `3` (1–10) / `2`s (0–99) |
 | `VM_INIT_FORCE` / `VM_INIT_NO_UPGRADE` / `VM_INIT_RESTORE_CONFIG` / `VM_INIT_PURGE` | `0`; set `1` as default for matching CLI flags |
+| `VM_INIT_ACCEPT_DRIFT` | `0`; set `1` to accept enabled-module drift (`--accept-drift`; mutually exclusive with `--restore-config` and `--force`) |
 | `GH_TOKEN` / `GITHUB_TOKEN` | Token for private GitHub repositories |
 | `NO_COLOR` / `VM_INIT_NO_COLOR` / `VM_INIT_FORCE_COLOR` | Color overrides |
 | `VM_INIT_NO_MOUSE` | `0`; set `1` to disable TUI mouse capture (same as `--no-mouse`) |

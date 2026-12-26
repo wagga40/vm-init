@@ -50,6 +50,7 @@ sudo vm-init --yes --user root,alice --features shell,docker   # unattended firs
 sudo vm-init plan --config ./team.yml --only shell,docker      # targeted dry run
 sudo vm-init apply --purge                                     # remove disabled items and managed data dirs
 sudo vm-init --only shell,ufw --restore-config --no-upgrade    # restore drifted configs
+sudo vm-init --only shell,ufw --accept-drift --no-upgrade      # accept local drift persistently
 sudo vm-init status --json                                     # machine-readable status
 ```
 
@@ -66,7 +67,7 @@ Interactive TTYs render a responsive three-pane layout (auto-adapting across wid
 medium, and compact terminals) with full keyboard and mouse navigation:
 
 - **Header:** mode, OS/accounts, outcome-tinted completion badge (`✔ DONE`, `▲ DONE · N DRIFT`, `✘ FAILED`), and elapsed timer.
-- **Inspector (left, top — `i` to fold):** selected module options, `REMOVE`/`PURGE` previews, live progress, SSH firewall countdown, drift diff (`r` restore, `k` keep, `Esc` summary), and a pinned Finish Banner with a one-shot completion sweep when a run ends.
+- **Inspector (left, top — `i` to fold):** selected module options, `REMOVE`/`PURGE` previews, live progress, SSH firewall countdown, drift diff with readable field and file diffs (`a`/`A` accept persistently in mutable runs and root `status` TUI, `[`/`]` cycle drifted resources, `r` restore, `k` keep for session, `Esc` summary), and a pinned Finish Banner with a one-shot completion sweep when a run ends.
 - **Live Activity / Run Log (left, bottom — `l` to fold):** auto-collapsed while idle, auto-expands on run, retitles to `Run Log (finished)` on completion, with follow (`f`) and live filter (`/`).
 - **Modules Rail (right — `m` overlay on compact terminals):** live status and progress for all 11 modules.
 - **Mouse & exit recap:** click panes, headers, module rows (double-click/right-click to toggle in setup), inline options, and footer buttons, or hover-scroll with the mouse wheel. Press `M` (or pass `--no-mouse` / `VM_INIT_NO_MOUSE=1`) to pause mouse capture for terminal text selection. After quitting a finished run, a concise exit recap is printed to your shell.

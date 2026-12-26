@@ -106,20 +106,41 @@ missing ones.
 
 vm-init performs three-way reconciliation across YAML, live state, and the last
 verified baseline. Unchanged settings are skipped, safe changes apply automatically,
-and external edits are preserved and reported as drift:
+and external edits are preserved and reported as drift with readable field comparisons
+and unified file diffs (in the TUI Inspector, plain CLI output, logs, and optional
+`key`/`details` fields in `status --json`):
 
 ```bash
 sudo vm-init plan --only shell,ufw --restore-config --no-upgrade
 sudo vm-init --only shell,ufw --restore-config --no-upgrade
+sudo vm-init --only shell,ufw --accept-drift --no-upgrade
 sudo vm-init status --only shell,ufw
 ```
 
-`--restore-config` scopes restoration to the selected modules and accounts without
-touching unrelated settings; `--force` also permits restoration and reinstalls
-software. Drift protection also applies during removal: externally modified managed
-configs or firewall rules are preserved and reported as drift unless `--restore-config`
-or `--force` is passed. `plan` and `status` are read-only and never advance baselines
-or write `inventory.json`.
+- **Restoring drift:** `--restore-config` scopes restoration to the selected modules
+  and accounts without touching unrelated settings; `--force` also permits restoration
+  and reinstalls software.
+- **Accepting drift persistently:** pass `--accept-drift` (or set
+  `VM_INIT_ACCEPT_DRIFT=1`, valid on `apply`, `setup`, `plan` preview, and
+  `repair failed`; mutually exclusive with `--restore-config` and `--force`, and
+  persisted as `last.accept_drift` for `repair failed`) or press `a` / `A` in the TUI
+  Inspector (available in mutable runs and root `status` TUI sessions; `plan` and
+  `setup` `p` previews remain strictly read-only). Accepting drift sets
+  `accepted_drift: true` on `<state_dir>/baselines/<key>.json`:
+  - Subsequent `apply`, `plan`, and `status` runs stay quiet (`ok` / `in_sync`) while
+    both the host state and the YAML setting remain unchanged.
+  - Further local host edits or future changes to the YAML setting automatically
+    re-trigger drift.
+  - `--restore-config` or `--force` overrides accepted drift, restores YAML state, and
+    clears `accepted_drift`.
+- **Enabled-module scope and removals:** drift protection applies during removal as
+  well — externally modified managed configs or firewall rules are preserved and
+  reported with full diffs unless `--restore-config` or `--force` is passed. Removal
+  drift on disabled modules or dropped accounts cannot be accepted;
+  re-enable the module/account to keep it or pass `--restore-config` to remove it.
+  `plan` and `status` CLI runs never advance baselines or write `inventory.json` (except
+  explicit interactive `a`/`A` acceptance in a root `status` TUI, which acquires
+  `run.lock` while updating the baseline and re-verifies the module).
 
 When `config.users` is non-empty and accounts are targeted from YAML (without explicit
 CLI `--user` / `--all-users`), removing a user from `users:` removes its managed Docker
